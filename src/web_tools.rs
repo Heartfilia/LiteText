@@ -528,11 +528,13 @@ mod tests {
                 let start = prefix.chars().count();
                 app.active_mut().unwrap().editor_state.cursor = Some(egui::text::CCursorRange::two(
                     egui::text::CCursor::new(start + input.chars().count()), egui::text::CCursor::new(start)));
+                let conversions = crate::text_conversion::ACTIONS.len();
+                let curl_base = 4 + conversions;
                 match *operation {
                     0 => app.format_active_json(&ctx),
                     1..=3 => app.apply_web_tool(&ctx, [Action::Html, Action::Header, Action::Cookie][operation - 1]),
-                    4..=9 => app.convert_active_text(&ctx, crate::text_conversion::ACTIONS[operation - 4]),
-                    _ => app.convert_active_curl(&ctx, crate::curl_plugin::TARGETS[operation - 10]),
+                    op if op < curl_base => app.convert_active_text(&ctx, crate::text_conversion::ACTIONS[op - 4]),
+                    op => app.convert_active_curl(&ctx, crate::curl_plugin::TARGETS[op - curl_base]),
                 }
                 assert!(app.plugin_error.is_none(), "op={operation} {:?}", app.plugin_error);
                 assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(format!("{prefix}{expected}{suffix}").as_str()), "op={operation} large={large}");

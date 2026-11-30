@@ -10,14 +10,20 @@ pub(crate) enum Action {
     UrlEncode,
     UrlDecode,
     UrlParse,
+    CjkLatinSpacing,
+    PunctuationFullwidth,
+    PunctuationNarrow,
 }
-pub(crate) const ACTIONS: [Action; 6] = [
+pub(crate) const ACTIONS: [Action; 9] = [
     Action::Md5,
     Action::Base64Encode,
     Action::Base64Decode,
     Action::UrlEncode,
     Action::UrlDecode,
     Action::UrlParse,
+    Action::CjkLatinSpacing,
+    Action::PunctuationFullwidth,
+    Action::PunctuationNarrow,
 ];
 
 impl Action {
@@ -33,6 +39,12 @@ impl Action {
             (Self::UrlDecode, _) => "urldecode",
             (Self::UrlParse, true) => "url解析",
             (Self::UrlParse, false) => "Parse URL",
+            (Self::CjkLatinSpacing, true) => "中英文加空格",
+            (Self::CjkLatinSpacing, false) => "Space CJK and Latin",
+            (Self::PunctuationFullwidth, true) => "标点转全角",
+            (Self::PunctuationFullwidth, false) => "Full-width punctuation",
+            (Self::PunctuationNarrow, true) => "标点转半角",
+            (Self::PunctuationNarrow, false) => "Half-width punctuation",
         }
     }
 }
@@ -84,7 +96,103 @@ pub(crate) fn convert(text: &str, action: Action) -> Result<String, String> {
             }
             String::from_utf8(result).map_err(|e| format!("Decoded data is not UTF-8 text: {e}"))
         }
+        Action::CjkLatinSpacing => Ok(cjk_latin_spacing(text)),
+        Action::PunctuationFullwidth => Ok(punctuation_fullwidth(text)),
+        Action::PunctuationNarrow => Ok(punctuation_narrow(text)),
     }
+}
+
+/// CJK script letters (Han, kana, Hangul) whose boundary with an ASCII
+/// alphanumeric run gets a spacing space. Punctuation and symbols are excluded.
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{1100}'..='\u{11FF}'   // Hangul Jamo
+        | '\u{3040}'..='\u{309F}' // Hiragana
+        | '\u{30A0}'..='\u{30FF}' // Katakana
+        | '\u{3130}'..='\u{318F}' // Hangul compatibility Jamo
+        | '\u{31F0}'..='\u{31FF}' // Katakana phonetic extensions
+        | '\u{3400}'..='\u{4DBF}' // CJK unified ideographs extension A
+        | '\u{4E00}'..='\u{9FFF}' // CJK unified ideographs
+        | '\u{A960}'..='\u{A97F}' // Hangul Jamo extended-A
+        | '\u{AC00}'..='\u{D7AF}' // Hangul syllables
+        | '\u{F900}'..='\u{FAFF}' // CJK compatibility ideographs
+        | '\u{FF66}'..='\u{FF9D}' // Halfwidth katakana
+        | '\u{20000}'..='\u{2FA1F}' // CJK extensions B-F and compatibility supplement
+    )
+}
+
+/// Inserts exactly one space at every CJK/alphanumeric boundary. Existing
+/// whitespace is left alone, so the transformation is idempotent and never
+/// touches newlines; CJK-punctuation and ASCII-punctuation boundaries are out
+/// of scope and unchanged.
+fn cjk_latin_spacing(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut previous: Option<char> = None;
+    for c in text.chars() {
+        if let Some(prev) = previous
+            && ((is_cjk(prev) && c.is_ascii_alphanumeric())
+                || (prev.is_ascii_alphanumeric() && is_cjk(c)))
+        {
+            out.push(' ');
+        }
+        out.push(c);
+        previous = Some(c);
+    }
+    out
+}
+
+fn fullwidth_punctuation(c: char) -> Option<char> {
+    Some(match c {
+        ',' => '，',
+        '.' => '。',
+        ';' => '；',
+        ':' => '：',
+        '!' => '！',
+        '?' => '？',
+        '(' => '（',
+        ')' => '）',
+        _ => return None,
+    })
+}
+
+/// Widens only punctuation that directly touches a CJK character. ASCII runs
+/// such as code or URLs never touch CJK at the punctuation itself, so they are
+/// preserved. Quotes are deliberately not handled.
+fn punctuation_fullwidth(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (index, &c) in chars.iter().enumerate() {
+        let adjacent_cjk = index
+            .checked_sub(1)
+            .and_then(|before| chars.get(before))
+            .is_some_and(|&before| is_cjk(before))
+            || chars.get(index + 1).is_some_and(|&after| is_cjk(after));
+        match fullwidth_punctuation(c) {
+            Some(wide) if adjacent_cjk => out.push(wide),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn narrow_punctuation(c: char) -> Option<char> {
+    Some(match c {
+        '，' => ',',
+        '。' => '.',
+        '；' => ';',
+        '：' => ':',
+        '！' => '!',
+        '？' => '?',
+        '（' => '(',
+        '）' => ')',
+        _ => return None,
+    })
+}
+
+fn punctuation_narrow(text: &str) -> String {
+    text.chars()
+        .map(|c| narrow_punctuation(c).unwrap_or(c))
+        .collect()
 }
 
 impl crate::LiteTextApp {
@@ -139,7 +247,7 @@ mod tests {
                 let ctx = eframe::egui::Context::default();
                 let temp = tempfile::tempdir().unwrap();
                 let path = temp.path().join("original.txt");
-                let source = "中文🙂 + /?=\r\n".repeat(if large { 20000 } else { 1 });
+                let source = "中文abc,中， 🙂 + /?=中\r\n".repeat(if large { 20000 } else { 1 });
                 let original = match action {
                     Action::Base64Decode => convert(&source, Action::Base64Encode).unwrap(),
                     Action::UrlDecode => convert(&source, Action::UrlEncode).unwrap(),
@@ -330,6 +438,127 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn cjk_latin_spacing_is_idempotent_and_preserves_layout() {
+        for (input, expected) in [
+            ("中文abc", "中文 abc"),
+            ("abc中文", "abc 中文"),
+            ("中文abc中文", "中文 abc 中文"),
+            ("中1文2", "中 1 文 2"),
+            ("日本語abc", "日本語 abc"),
+            ("한글abc", "한글 abc"),
+            ("中文 abc", "中文 abc"),
+            ("中文  abc", "中文  abc"),
+            ("中文\tabc", "中文\tabc"),
+            ("中文\r\nabc", "中文\r\nabc"),
+            ("中文\nabc", "中文\nabc"),
+            ("中文🙂abc", "中文🙂abc"),
+            ("🙂中文", "🙂中文"),
+            ("abc🙂中文", "abc🙂中文"),
+            // CJK punctuation and ASCII punctuation boundaries are out of scope.
+            ("中文,abc", "中文,abc"),
+            ("中文。abc", "中文。abc"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                convert(input, Action::CjkLatinSpacing).unwrap(),
+                expected,
+                "input {input:?}"
+            );
+            assert_eq!(
+                convert(expected, Action::CjkLatinSpacing).unwrap(),
+                expected,
+                "not idempotent for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fullwidth_punctuation_only_touches_cjk_adjacent_punctuation() {
+        for (input, expected) in [
+            ("你好,世界", "你好，世界"),
+            ("你好.世界", "你好。世界"),
+            ("你好;世界:你好!你好?", "你好；世界：你好！你好？"),
+            ("中文(括号)", "中文（括号）"),
+            ("(中文)", "（中文）"),
+            (",中文", "，中文"),
+            ("中文,", "中文，"),
+            ("中文,\n", "中文，\n"),
+            ("中文\n,", "中文\n,"),
+            // URLs and code must keep their ASCII punctuation.
+            (
+                "访问https://example.com/a?b=1,c(2)",
+                "访问https://example.com/a?b=1,c(2)",
+            ),
+            ("let x = (1, 2);", "let x = (1, 2);"),
+            ("\"中文\"", "\"中文\""),
+            ("中文🙂,abc", "中文🙂,abc"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                convert(input, Action::PunctuationFullwidth).unwrap(),
+                expected,
+                "input {input:?}"
+            );
+            assert_eq!(
+                convert(expected, Action::PunctuationFullwidth).unwrap(),
+                expected,
+                "not idempotent for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_punctuation_converts_the_fullwidth_subset_everywhere() {
+        for (input, expected) in [
+            (
+                "你好，世界。测试；完成：是的！对吗？（好）",
+                "你好,世界.测试;完成:是的!对吗?(好)",
+            ),
+            ("，。；：！？（）", ",.;:!?()"),
+            ("中文, mixed 中文。\r\n", "中文, mixed 中文.\r\n"),
+            ("🙂，中文", "🙂,中文"),
+            ("\"中文\"", "\"中文\""),
+            ("", ""),
+        ] {
+            assert_eq!(
+                convert(input, Action::PunctuationNarrow).unwrap(),
+                expected,
+                "input {input:?}"
+            );
+            assert_eq!(
+                convert(expected, Action::PunctuationNarrow).unwrap(),
+                expected,
+                "not idempotent for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_action_labels_are_bilingual() {
+        for (action, zh, en) in [
+            (
+                Action::CjkLatinSpacing,
+                "中英文加空格",
+                "Space CJK and Latin",
+            ),
+            (
+                Action::PunctuationFullwidth,
+                "标点转全角",
+                "Full-width punctuation",
+            ),
+            (
+                Action::PunctuationNarrow,
+                "标点转半角",
+                "Half-width punctuation",
+            ),
+        ] {
+            assert_eq!(action.label(true), zh);
+            assert_eq!(action.label(false), en);
+        }
+        assert_eq!(ACTIONS.len(), 9);
+    }
+
     #[test]
     fn vectors_unicode_roundtrips_and_invalid_input() {
         assert_eq!(

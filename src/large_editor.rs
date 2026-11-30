@@ -667,6 +667,7 @@ pub(crate) fn show(
     focus: bool,
     t: &Strings,
 ) -> bool {
+    let _timing = crate::timing::phase("editor.large");
     state.large.active = true;
     state.large.undo_limit = crate::undo_settings::limit(ui.ctx());
     state.large.trim_history();
@@ -716,8 +717,9 @@ pub(crate) fn show(
         .update(&state.large.fingerprints, state.large.revision);
     let count = state.large.ranges.len();
     let number_w = editor::gutter_number_width(count, number_digit_w);
+    let wrap_reserve = if state.minimap_enabled && state.minimap_persistent { crate::minimap::WIDTH } else { 0.0 };
     let wrap_width =
-        (bounds.width() - number_w - fold_w - 38.0 - if tools.whitespace { 12.0 } else { 0.0 }).max(24.0);
+        (bounds.width() - number_w - fold_w - 38.0 - if tools.whitespace { 12.0 } else { 0.0 } - wrap_reserve).max(24.0);
     state
         .large
         .visual_index(ui, text, &font, pal, wrap_width, tools.wrap);
@@ -819,6 +821,7 @@ pub(crate) fn show(
     }
     let scroll_output = egui::ScrollArea::both()
         .id_salt(("draft_scroll", file_id))
+        .drag_to_scroll(false)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .scroll_bar_rect(egui::Rect::from_min_max(
             egui::pos2(gutter.right() + 1.0, bounds.top()),
@@ -1046,6 +1049,57 @@ pub(crate) fn show(
                 egui::pos2(gutter.right() + 1.0, viewport_clip.top()), viewport_clip.max);
             let rule_painter = ui.painter().with_clip_rect(rule_viewport);
             let rule_slot = crate::notebook::slot(&rule_painter, tools.workspace.as_ref());
+            let block_allowed = !tools.wrap;
+            if !block_allowed {
+                state.block = None;
+                state.block_carets.clear();
+                state.caret_active = false;
+            }
+            let alt_press = ui.input(|input| input.events.iter().any(|event| matches!(
+        event,
+        egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, modifiers, .. }
+            if modifiers.alt
+    )));
+            if ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary)
+                || (input.pointer.button_pressed(egui::PointerButton::Primary) && !alt_press))
+            {
+                state.block = None;
+                state.block_carets.clear();
+                state.caret_active = false;
+            }
+            let mut block_command = None;
+            if state.block.is_some() || state.caret_active {
+                block_command = crate::block_select::take_command(ui);
+                if block_command.is_none()
+                    && (state.caret_active || state.block.is_some_and(crate::block_select::is_caret))
+                    && let Some(arrow) = crate::block_select::take_arrow(ui)
+                {
+                    crate::block_select::move_carets(text, &mut state.block_carets, arrow);
+                }
+                if block_command.is_none()
+                    && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                {
+                    state.block_input = "\n".into();
+                    block_command = Some(crate::block_select::Command::Insert);
+                }
+                if block_command.is_none()
+                    && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+                {
+                    state.block_input = "\t".into();
+                    block_command = Some(crate::block_select::Command::Insert);
+                }
+                if block_command.is_none()
+                    && let Some(text) = crate::block_select::take_text(ui)
+                {
+                    state.block_input = text;
+                    block_command = Some(crate::block_select::Command::Insert);
+                }
+                if crate::block_select::cancelled(ui) {
+                    state.block = None;
+                    state.block_carets.clear();
+                    state.caret_active = false;
+                }
+            }
             let mut output = ui
                 .allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(
@@ -1054,6 +1108,7 @@ pub(crate) fn show(
                     )));
                     let mut output = egui::TextEdit::multiline(&mut state.large.window)
                         .id(id)
+                        .interactive(state.block.is_none() && !state.caret_active)
                         .font(font.clone())
                         .text_color(colors.map_or(pal.text_main, |c| c.text))
                         .frame(false)
@@ -1072,6 +1127,97 @@ pub(crate) fn show(
                     output
                 })
                 .inner;
+            if block_allowed {
+                let text_rect = egui::Rect::from_min_size(output.galley_pos, output.galley.size())
+                    .intersect(ui.clip_rect());
+                let clamp = |pos: egui::Pos2| egui::pos2(
+                    pos.x.clamp(text_rect.left(), text_rect.right()),
+                    pos.y.clamp(text_rect.top(), text_rect.bottom()),
+                );
+                let to_galley = |pos: egui::Pos2| egui::pos2(pos.x - output.galley_pos.x, pos.y - output.galley_pos.y);
+                let pointer = ui.input(|input| input.pointer.interact_pos());
+                let middle_pressed = ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Middle));
+                let middle_down = ui.input(|input| input.pointer.middle_down());
+                if alt_press
+                    && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
+                    && let Some(pos) = pointer.filter(|pos| text_rect.contains(*pos))
+                {
+                    let cursor = output.galley.cursor_from_pos(to_galley(pos).to_vec2());
+                    let base = state.large.char_starts.get(window.start).copied().unwrap_or(0);
+                    state.block = None;
+                    state.caret_active = true;
+                    state.block_carets.push(base + cursor.ccursor.index);
+                    state.block_carets.sort_unstable();
+                    state.block_carets.dedup();
+                    output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor.ccursor)));
+                    output.state.clone().store(ui.ctx(), id);
+                } else if middle_pressed
+                    && let Some(pos) = pointer.filter(|pos| text_rect.contains(*pos))
+                {
+                    let at = to_galley(pos);
+                    state.block = Some(crate::block_select::Block { anchor: at, current: at });
+                    state.caret_active = false;
+                    state.selection = None;
+                    state.anchor = None;
+                } else if middle_down
+                    && let Some(block) = state.block.as_mut()
+                    && let Some(pos) = pointer
+                {
+                    block.current = to_galley(clamp(pos));
+                }
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| data.insert_temp(
+                    egui::Id::new(("block_geometry", file_id)),
+                    (output.galley_pos, output.galley.rows.iter()
+                        .map(|row| (row.rect.top(), row.glyphs.iter().map(|glyph| glyph.pos.x).collect::<Vec<_>>()))
+                        .collect::<Vec<_>>()),
+                ));
+                    // Dragging past the visible edge keeps extending the block by
+                    // scrolling the viewport instead of clamping at the edge.
+                    if middle_down
+                        && let Some(pos) = pointer
+                    {
+                        let edge = 24.0;
+                        let speed = 18.0;
+                        let dy = if pos.y < text_rect.top() + edge {
+                            ((text_rect.top() + edge - pos.y).min(edge) / edge) * speed
+                        } else if pos.y > text_rect.bottom() - edge {
+                            -(((pos.y - (text_rect.bottom() - edge)).min(edge) / edge) * speed)
+                        } else { 0.0 };
+                        if dy != 0.0 {
+                            ui.scroll_with_delta(egui::vec2(0.0, dy));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                if let Some(block) = state.block {
+                    let base = state.large.char_starts.get(window.start).copied().unwrap_or(0);
+                    let thin = crate::block_select::is_caret(block);
+                    let carets = crate::block_select::caret_positions_for(&output.galley, block, base);
+                    if middle_down || state.block_carets.is_empty() {
+                        state.block_carets = carets.clone();
+                    }
+                    if !thin {
+                        crate::block_select::paint(ui, output.galley_pos, &output.galley, block,
+                            crate::block_select::selection_fill(ui));
+                    }
+                    crate::block_select::paint_carets(ui, output.galley_pos, &output.galley,
+                        &state.block_carets, base, ui.visuals().text_cursor.stroke.color);
+                    if let Some(command) = block_command {
+                        state.block_edits = crate::block_select::edits_for(text, &output.galley, block,
+                            &state.block_carets, base, command);
+                        state.block_action = Some(command);
+                    }
+                } else if state.caret_active {
+                    let base = state.large.char_starts.get(window.start).copied().unwrap_or(0);
+                    crate::block_select::paint_carets(ui, output.galley_pos, &output.galley,
+                        &state.block_carets, base, ui.visuals().text_cursor.stroke.color);
+                    if let Some(command) = block_command {
+                        state.block_edits = crate::block_select::edits_for_carets(
+                            text, &state.block_carets, command);
+                        state.block_action = Some(command);
+                    }
+                }
+            }
             let minimap_pointer = state.minimap_enabled && editor::minimap_pointer(ui, viewport_clip, file_id, tools.find_open);
             if minimap_pointer && let Some(saved) = previous {
                 output.state.cursor.set_char_range(Some(saved)); output.state.clone().store(ui.ctx(), id);
@@ -1514,6 +1660,7 @@ pub(crate) fn show(
             .filter(|_| tools.find_open)
             && rect.intersects(find) { rect.min.y = rect.min.y.max(find.bottom() + 4.0); }
         let visual_total = state.large.visual_starts.last().copied().unwrap_or(0).max(1);
+        state.minimap.narrow_trigger = tools.wrap;
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("text_minimap", file_id)).with("persistent"), state.minimap_persistent));
         if let Some(y) = state.minimap.show(ui, egui::Id::new(("text_minimap", file_id)), rect,
             visual_total, scroll_output.state.offset.y, scroll_output.content_size.y, viewport.height(), pal,

@@ -1,6 +1,40 @@
 use crate::*;
 
 #[test]
+fn persistent_preview_reserves_the_wrap_width() {
+    let mut widths = Vec::new();
+    for persistent in [false, true] {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut app = LiteTextApp { minimap_persistent: persistent, ..Default::default() };
+        app.new_document();
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some("wrapped text ".repeat(200));
+        file.editor_state.tools.wrap = true;
+        file.sync_draft();
+        let id = file.id;
+        for _ in 0..4 {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                ..Default::default()
+            }, |ctx| {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("preview_view_persistent"), persistent));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draft_editor(ui, app.active_mut().unwrap(), &DARK, false, Lang::En);
+                });
+            });
+        }
+        let (_, content) = ctx.data(|d| {
+            d.get_temp::<(egui::Rect, egui::Vec2)>(egui::Id::new(("editor_content_geometry", id)))
+        }).unwrap();
+        widths.push(content);
+    }
+    assert!(widths[1].y > widths[0].y + 20.0,
+        "persistent preview must wrap into more, narrower lines: {widths:?}");
+    assert!(widths[1].x <= widths[0].x + 0.1, "reserving space must not widen the content");
+}
+
+#[test]
 fn persistent_preview_is_visible_without_pointer_and_setting_is_selectable() {
     let ctx = egui::Context::default(); setup_fonts(&ctx);
     let mut app = LiteTextApp { minimap_persistent: true, ..Default::default() }; app.new_document();
@@ -45,7 +79,7 @@ fn text_minimap_navigates_both_editors_without_touching_content_and_skips_markdo
         let scroll_geometry = ctx.data(|d| d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new(("editor_scroll_geometry", id)))).unwrap();
         let content_geometry = ctx.data(|d| d.get_temp::<(egui::Rect, egui::Vec2)>(egui::Id::new(("editor_content_geometry", id)))).unwrap();
         assert!(content_geometry.1.x > scroll_geometry.2.width(), "exercise a real horizontal scroll range, large={large}");
-        for _ in 0..8 { draw(&mut app, vec![egui::Event::PointerMoved(rect.center())]); }
+        for _ in 0..16 { draw(&mut app, vec![egui::Event::PointerMoved(rect.center())]); }
         assert_eq!(ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))), Some(1.0));
         assert_eq!(ctx.data(|d| d.get_temp::<egui::Rect>(map.with("minimap_rect"))), Some(rect));
         assert_eq!(ctx.data(|d| d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new(("editor_scroll_geometry", id)))).unwrap(), scroll_geometry);
@@ -71,7 +105,7 @@ fn text_minimap_navigates_both_editors_without_touching_content_and_skips_markdo
         assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(original.as_str()));
         let before_leave_scroll = ctx.data(|d| d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new(("editor_scroll_geometry", id)))).unwrap();
         draw(&mut app, vec![egui::Event::PointerGone]);
-        for _ in 0..8 { draw(&mut app, vec![]); }
+        for _ in 0..12 { draw(&mut app, vec![]); }
         assert_eq!(ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))), Some(0.0));
         assert_eq!(ctx.data(|d| d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new(("editor_scroll_geometry", id)))).unwrap(), before_leave_scroll);
         assert_eq!(ctx.data(|d| d.get_temp::<(egui::Rect, egui::Vec2)>(egui::Id::new(("editor_content_geometry", id)))).unwrap(), content_geometry);

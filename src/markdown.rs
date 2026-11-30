@@ -58,6 +58,8 @@ pub(crate) struct State {
     pub(crate) reveal_frames: u8,
     /// Decoded local images, keyed by the Markdown source string.
     images: std::collections::HashMap<String, ImageEntry>,
+    /// Parsed blocks reused while the source text is unchanged.
+    parse_cache: Option<(u64, usize, std::sync::Arc<Vec<Block>>)>,
 }
 
 #[derive(Clone)]
@@ -598,7 +600,24 @@ pub(crate) fn live_editor(
         .as_ref()
         .filter(|edit| !edit.code)
         .map(|edit| mask_editing_fences(&text, &edit.range));
-    let blocks = parse(masked.as_deref().unwrap_or(&text));
+    let revision = file.content_revision ^ (file.editor_state.large.revision << 1);
+    let masked_len = masked.as_ref().map_or(text.len(), |masked| masked.len());
+    let _parse_timing = crate::timing::phase("markdown.parse");
+    let blocks = match file.markdown.parse_cache.clone() {
+        Some((cached_revision, cached_len, cached))
+            if masked.is_none() && cached_revision == revision && cached_len == masked_len =>
+        {
+            cached
+        }
+        _ => {
+            let parsed = std::sync::Arc::new(parse(masked.as_deref().unwrap_or(&text)));
+            if masked.is_none() {
+                file.markdown.parse_cache = Some((revision, masked_len, parsed.clone()));
+            }
+            parsed
+        }
+    };
+    drop(_parse_timing);
     let headings: Vec<(usize, u8, String)> = blocks
         .iter()
         .filter_map(|block| match block.kind {
@@ -677,6 +696,7 @@ pub(crate) fn live_editor(
                 ui.vertical(|ui| {
                     ui.set_width(content);
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    let _blocks_timing = crate::timing::phase("markdown.blocks");
                     for (index, block) in blocks.iter().enumerate() {
                         let raw = &text[block.range.clone()];
                         // While editing, the text box owns its whole byte range.

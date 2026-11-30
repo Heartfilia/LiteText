@@ -67,6 +67,18 @@ fn executable(path: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
+const WINDOWS_PROGRAMS: &[(&str, &str)] = &[
+    ("Windows Terminal", "wt.exe"),
+    ("PowerShell 7", "pwsh.exe"),
+    ("Windows PowerShell", "powershell.exe"),
+    ("Command Prompt", "cmd.exe"),
+    ("WezTerm", "wezterm.exe"),
+    ("Alacritty", "alacritty.exe"),
+    // Otty ships a command-line launcher named `otty` on PATH.
+    ("Otty", "otty.exe"),
+];
+
 pub(crate) fn discover() -> Vec<Installed> {
     #[cfg(not(target_os = "macos"))]
     let mut found = Vec::new();
@@ -83,14 +95,7 @@ pub(crate) fn discover() -> Vec<Installed> {
         discover_macos(&roots)
     }
     #[cfg(windows)]
-    let programs = [
-        ("Windows Terminal", "wt.exe"),
-        ("PowerShell 7", "pwsh.exe"),
-        ("Windows PowerShell", "powershell.exe"),
-        ("Command Prompt", "cmd.exe"),
-        ("WezTerm", "wezterm.exe"),
-        ("Alacritty", "alacritty.exe"),
-    ];
+    let programs = WINDOWS_PROGRAMS;
     #[cfg(not(any(windows, target_os = "macos")))]
     let programs = [
         ("System terminal", "x-terminal-emulator"),
@@ -464,6 +469,14 @@ pub(crate) fn button(ui: &mut egui::Ui, pal: &Palette, lang: Lang) -> egui::Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detection_includes_otty() {
+        assert!(WINDOWS_PROGRAMS
+            .iter()
+            .any(|(name, exe)| *name == "Otty" && *exe == "otty.exe"));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

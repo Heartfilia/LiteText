@@ -217,6 +217,44 @@ fn language_popup_and_selected_row_are_opaque_from_the_first_painted_frame() {
 }
 
 #[test]
+fn general_rows_share_one_uniform_gap() {
+    let ctx = egui::Context::default();
+    crate::setup_fonts(&ctx);
+    let mut app = LiteTextApp { lang: Lang::ZhCn, show_settings: true, ..Default::default() };
+    let mut output = draw(&ctx, &mut app, &DARK, vec![]);
+    for _ in 0..3 { output = draw(&ctx, &mut app, &DARK, vec![]); }
+    let labels = [
+        "界面语言", "标签栏排布", "预览视图常驻", "启动时恢复上次会话",
+        "本地文件改动自动保存", "撤销步数",
+    ];
+    let mut ys: Vec<f32> = labels.iter().map(|label| option_text(&output, label).y).collect();
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let gaps: Vec<f32> = ys.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let min = gaps.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = gaps.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(max - min < 0.6, "row gaps must match: {gaps:?}");
+    assert!(max <= 32.0, "row pitch must stay tight: {gaps:?}");
+}
+
+#[test]
+fn general_page_toggles_preview_persistence_and_startup_restore() {
+    let ctx = egui::Context::default();
+    crate::setup_fonts(&ctx);
+    let mut app = LiteTextApp { lang: Lang::ZhCn, show_settings: true, ..Default::default() };
+    for _ in 0..3 { draw(&ctx, &mut app, &DARK, vec![]); }
+    for (id, next) in [("settings_minimap_persistent", true), ("settings_restore_session", false)] {
+        let chip = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with("button_rect"))).unwrap();
+        click(&ctx, &mut app, &DARK, chip.center());
+        for _ in 0..3 { draw(&ctx, &mut app, &DARK, vec![]); }
+        let wanted = if next { "是" } else { "否" };
+        let option = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with(("option_rect", wanted)))).unwrap();
+        click(&ctx, &mut app, &DARK, option.center());
+        let actual = if id == "settings_minimap_persistent" { app.minimap_persistent } else { app.restore_session_on_startup };
+        assert_eq!(actual, next, "{id} must switch to the picked value");
+    }
+}
+
+#[test]
 fn font_page_lists_system_fonts_and_applies_the_choice() {
     let ctx = egui::Context::default();
     crate::setup_fonts(&ctx);
@@ -250,6 +288,18 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
     let mut output = draw(&ctx, &mut app, &DARK, vec![]);
     for _ in 0..3 {
         output = draw(&ctx, &mut app, &DARK, vec![]);
+    }
+    // Rows are taller now; scroll the card so the font entry is clickable.
+    let home = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect"))).unwrap();
+    for _ in 0..4 {
+        output = draw(&ctx, &mut app, &DARK, vec![
+            egui::Event::PointerMoved(home.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -300.0),
+                modifiers: Default::default(),
+            },
+        ]);
     }
     let entry = option_text(&output, "工作区字体    ›");
     let _ = click(&ctx, &mut app, &DARK, entry);

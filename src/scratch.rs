@@ -156,6 +156,11 @@ pub(crate) fn scan(root: Option<&Path>) -> Vec<Draft> {
             continue;
         }
         if !entry.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
+        // A user-chosen cache directory may contain ordinary documents. Only
+        // files this application created — recorded in our metadata, or still
+        // carrying our untitled draft name — may be adopted as drafts. Claiming
+        // unknown files would also create lock sidecars next to them.
+        if !meta.contains_key(file_name) && untitled_number(file_name).is_none() { continue; }
         let Ok(metadata) = entry.metadata() else { continue };
         if metadata.len() == 0 || metadata.len() > MAX_SCAN_BYTES { continue; }
         let path = entry.path();
@@ -816,8 +821,8 @@ impl LiteTextApp {
 
     /// Apply the metadata stored alongside a session. Version 1 kept untitled
 /// drafts outside the file records; version 2 stores them as records, so this
-/// mainly fills in state for older snapshots. A draft whose mirror is missing
-/// is reopened as a blank tab instead of being lost.
+/// mainly fills in state for older snapshots. Metadata whose mirror is gone
+/// is ignored rather than reopened as an empty tab.
 pub(crate) fn restore_scratch_meta(&mut self, meta: &[recovery::ScratchMeta]) {
     for entry in meta {
         let stem = draft_stem(&entry.file_name);
@@ -826,61 +831,19 @@ pub(crate) fn restore_scratch_meta(&mut self, meta: &[recovery::ScratchMeta]) {
             .iter()
             .position(|file| file.is_untitled() && (draft_stem(&file.name) == stem
                 || file.scratch_path.as_ref().and_then(|path| path.file_name()).is_some_and(|name| name == entry.file_name.as_str())));
-        if let Some(index) = found {
-            let file = &mut self.files[index];
-            file.pinned = entry.pinned;
-            if let Some(language) = &entry.language {
-                file.language_override = Some(language.clone());
-            }
-            if let Some(mode) = entry.markdown_mode
-                && crate::markdown::is_markdown(file)
-            {
-                file.markdown_mode = mode;
-            }
-            continue;
+        // A missing mirror must not resurrect a blank tab: older snapshots
+        // could leave metadata behind after the draft itself was deleted.
+        let Some(index) = found else { continue; };
+        let file = &mut self.files[index];
+        file.pinned = entry.pinned;
+        if let Some(language) = &entry.language {
+            file.language_override = Some(language.clone());
         }
-        // The mirror may have been removed after an older snapshot or never
-        // written. Preserve the tab itself with an empty buffer.
-        let id = self.next_file_id;
-        self.next_file_id += 1;
-        let language_override = entry
-            .language
-            .clone()
-            .or_else(|| markdown_override(Path::new(&entry.file_name)));
-        let mut file = LoadedFile {
-            pinned: entry.pinned,
-            id,
-            path: PathBuf::new(),
-            name: stem.to_owned(),
-            bytes: Vec::new(),
-            is_binary: false,
-            lines: Vec::new(),
-            view: ViewMode::Text,
-            language_override,
-            draft_text: Some(String::new()),
-            editor_state: crate::editor::EditorState::default(),
-            encoding: recovery::Encoding::default(),
-            saved_bytes: Vec::new(),
-            character_count: 0,
-            saved_large_revision: None,
-            bytes_dirty: false,
-            content_revision: 0,
-            saved_encoding: recovery::Encoding::default(),
-            source_path: None,
-            disk: crate::linkage::DiskState::default(),
-            line_ending: crate::line_endings::LineEnding::default(),
-            markdown_mode: crate::markdown::Mode::Source,
-            markdown: crate::markdown::State::default(),
-            saved_generation: 0,
-            scratch_path: None,
-        };
-        file.sync_draft();
         if let Some(mode) = entry.markdown_mode
-            && crate::markdown::is_markdown(&file)
+            && crate::markdown::is_markdown(file)
         {
             file.markdown_mode = mode;
         }
-        self.files.push(file);
     }
     // Pinned tabs belong to the leading region. Drafts come back from the
     // directory in path order, so move them into the order the session stored
@@ -1216,24 +1179,29 @@ mod tests {
     }
 
     #[test]
-    fn startup_opens_every_text_file_as_an_untitled_tab() {
+    fn startup_adopts_only_drafts_created_by_this_app() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("未命名 3.txt"), "draft body").unwrap();
-        std::fs::write(dir.path().join("notes.md"), "# Heading").unwrap();
+        std::fs::write(dir.path().join("notes.md"), "# Not a draft").unwrap();
+        std::fs::write(dir.path().join("笔记.md"), "renamed draft").unwrap();
+        std::fs::write(dir.path().join(".litetext-drafts.json"),
+            br#"{"\u7b14\u8bb0.md":{"name":"\u7b14\u8bb0","pinned":true}}"#).unwrap();
         std::fs::write(dir.path().join("ignored.bin"), [0u8, 159, 146, 150]).unwrap();
         std::fs::write(dir.path().join(".hidden"), "hidden").unwrap();
 
         let mut app = test_app(dir.path());
         app.open_scratch_files();
-        assert_eq!(app.files.len(), 2);
+        assert_eq!(app.files.len(), 2, "ordinary documents in a cache directory stay closed");
         let draft = app.files.iter().find(|file| file.name == "未命名 3").unwrap();
         assert!(draft.path.as_os_str().is_empty());
         assert!(draft.source_path.is_none());
         assert_eq!(draft.draft_text.as_deref(), Some("draft body"));
         assert!(draft.scratch_path.is_some());
-        let notes = app.files.iter().find(|file| file.name == "notes.md").unwrap();
-        assert_eq!(notes.language_override.as_deref(), Some("Markdown"));
-        assert!(crate::markdown::is_markdown(notes));
+        let renamed = app.files.iter().find(|file| file.name == "笔记").unwrap();
+        assert_eq!(renamed.draft_text.as_deref(), Some("renamed draft"));
+        assert!(renamed.pinned);
+        assert!(!dir.path().join(".notes.md.litetext-lock").exists(),
+            "unrelated files must not gain lock sidecars");
     }
 
     #[test]
@@ -1702,7 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn version_one_missing_mirror_still_reopens_a_blank_pinned_tab() {
+    fn missing_mirrors_do_not_resurrect_blank_tabs() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("recovery")).unwrap();
         std::fs::write(
@@ -1713,11 +1681,7 @@ mod tests {
                 "scratch_active": "未命名 1.txt",
                 "scratch_meta": [
                     { "file_name": "未命名 1.txt", "pinned": true },
-                    {
-                        "file_name": "笔记.md",
-                        "pinned": true,
-                        "markdown_mode": "Split"
-                    }
+                    { "file_name": "笔记.md", "pinned": true, "markdown_mode": "Split" }
                 ],
                 "scratch_pinned": [],
                 "files": []
@@ -1727,16 +1691,7 @@ mod tests {
         .unwrap();
         let mut app = test_app(dir.path());
         app.restore_session();
-        assert_eq!(app.files.len(), 2, "missing mirrors must not drop tabs");
-        assert_eq!(app.files[0].name, "未命名 1");
-        assert!(app.files[0].pinned);
-        assert_eq!(app.files[0].draft_text.as_deref(), Some(""));
-        assert!(app.files[0].scratch_path.is_none());
-        assert_eq!(app.files[1].name, "笔记");
-        assert!(app.files[1].pinned);
-        assert!(crate::markdown::is_markdown(&app.files[1]));
-        assert_eq!(app.files[1].markdown_mode, crate::markdown::Mode::Split);
-        assert_eq!(app.active_id, Some(app.files[0].id));
+        assert!(app.files.is_empty(), "metadata without a mirror must not reopen an empty tab");
     }
 
     #[test]

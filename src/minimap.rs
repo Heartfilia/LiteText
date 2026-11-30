@@ -45,6 +45,9 @@ impl MiniLine {
 #[derive(Clone, Default)]
 pub struct Preview {
     cache: Vec<MiniLine>,
+    /// Soft-wrapped editors only reveal from the outermost strip so text near
+    /// the wrap edge stays clickable.
+    pub(crate) narrow_trigger: bool,
     cache_key: Option<(Id, usize, usize, usize)>,
     grab_offset: Option<f32>,
 }
@@ -73,6 +76,7 @@ impl Preview {
         pal: &Palette,
         mut sample: impl FnMut(usize) -> MiniLine,
     ) -> Option<f32> {
+        let _timing = crate::timing::phase("minimap.show");
         let mut rect = rect
             .intersect(ui.clip_rect())
             .intersect(ui.ctx().screen_rect());
@@ -105,9 +109,38 @@ impl Preview {
         let end = start + span_rows;
         ui.ctx().data_mut(|data| data.insert_temp(id.with("minimap_sample_range"), start..end));
         let persistent = ui.ctx().data(|d| d.get_temp::<bool>(id.with("persistent"))).unwrap_or(false);
-        let pointer_near = persistent || ui.input(|input| input.pointer.hover_pos().is_some_and(|pos|
-            rect.expand2(Vec2::new(18.0, 0.0)).contains(pos)));
+        let (trigger_left, trigger_right) = if self.narrow_trigger {
+            (rect.right() - 10.0, rect.right() + 12.0)
+        } else {
+            (rect.left() - 18.0, rect.right() + 18.0)
+        };
+        let hover_in = ui.input(|input| input.pointer.hover_pos().is_some_and(|pos|
+            pos.x >= trigger_left && pos.x <= trigger_right
+                && pos.y >= rect.top() && pos.y <= rect.bottom()));
+        let now = ui.input(|input| input.time);
+        let dwell_key = id.with("minimap_dwell");
+        let dwell_ok = if !hover_in || persistent {
+            if !hover_in { ui.ctx().data_mut(|data| data.remove::<f64>(dwell_key)); }
+            persistent
+        } else {
+            let start = ui.ctx().data(|data| data.get_temp::<f64>(dwell_key));
+            match start {
+                Some(start) if now - start >= 0.35 => true,
+                Some(start) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((0.35 - (now - start)).max(0.01)));
+                    false
+                }
+                None => {
+                    ui.ctx().data_mut(|data| data.insert_temp(dwell_key, now));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(350));
+                    false
+                }
+            }
+        };
+        // Dragging a selection or clicking text must never raise the overlay.
+        let selecting = ui.input(|input| input.pointer.any_down());
         let dragging = self.grab_offset.is_some() && ui.input(|input| input.pointer.primary_down());
+        let pointer_near = persistent || (dwell_ok && !selecting) || dragging;
         let progress = ui.ctx().animate_bool_with_time(id.with("minimap_reveal"), pointer_near || dragging, 0.18);
         ui.ctx().data_mut(|data| data.insert_temp(id.with("minimap_visibility"), progress));
         let clip = rect;
@@ -476,7 +509,7 @@ mod tests {
     }
 
     fn reveal(ctx: &egui::Context, preview: &mut Preview, count: usize, samples: &mut usize) {
-        for _ in 0..8 {
+        for _ in 0..18 {
             frame(ctx, preview, 400.0, vec![egui::Event::PointerMoved(rect().center())], count, samples);
         }
         assert_eq!(visibility(ctx), 1.0);
@@ -561,6 +594,22 @@ mod tests {
     }
 
     #[test]
+    fn a_pressed_button_suppresses_the_reveal() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::default();
+        let mut samples = 0;
+        let center = rect().center();
+        let press = vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ];
+        for _ in 0..16 {
+            frame(&ctx, &mut preview, 400.0, press.clone(), 1000, &mut samples);
+        }
+        assert_eq!(visibility(&ctx), 0.0, "dragging a selection must not raise the preview");
+    }
+
+    #[test]
     fn million_rows_use_ten_screen_window_and_global_drag() {
         let ctx = egui::Context::default();
         let id = Id::new("million-row-minimap");
@@ -601,7 +650,7 @@ mod tests {
         assert_eq!(end_thumb.bottom(), rect().bottom());
         // Real egui pointer capture: retain the grab offset and map the whole
         // track, including positions beyond its boundaries, to global scroll.
-        for _ in 0..8 {
+        for _ in 0..16 {
             run(0.0, vec![egui::Event::PointerMoved(rect().center())]);
         }
         let pos = Pos2::new(240.0, rect().top() + 7.0);
@@ -631,8 +680,17 @@ mod tests {
         assert_eq!(samples, 0, "hidden preview must not warm its cache");
         assert!(!idle.shapes.iter().any(|shape| matches!(shape.shape, egui::Shape::LineSegment { .. })));
         let track = ctx.data(|data| data.get_temp::<Rect>(Id::new("test").with("minimap_rect"))).unwrap();
-        frame(&ctx, &mut preview, 400.0, vec![egui::Event::PointerMoved(rect().center())], 1000, &mut samples);
-        frame(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples);
+        // The reveal waits for hover intent, so the first frames stay hidden.
+        for _ in 0..4 {
+            frame(&ctx, &mut preview, 400.0, vec![egui::Event::PointerMoved(rect().center())], 1000, &mut samples);
+        }
+        assert_eq!(visibility(&ctx), 0.0, "hover dwell must complete before revealing");
+        for _ in 0..12 {
+            frame(&ctx, &mut preview, 400.0, vec![egui::Event::PointerMoved(rect().center())], 1000, &mut samples);
+            if visibility(&ctx) > 0.0 {
+                break;
+            }
+        }
         assert!(visibility(&ctx) > 0.0 && visibility(&ctx) < 1.0);
         assert_eq!(samples, (rect().height() / MINI_ROW_HEIGHT) as usize,
             "sampling starts during hover reveal, not only once fully visible");

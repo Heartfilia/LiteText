@@ -199,21 +199,23 @@ impl Runtime {
         Ok(Self { root, id, lock: Some(lock), restore, finished: false })
     }
 
-    fn finish(&mut self, files: &[crate::LoadedFile], active: Option<u64>) -> std::io::Result<()> {
+    fn finish(&mut self, files: &[crate::LoadedFile], active: Option<u64>, persist: bool) -> std::io::Result<()> {
         if self.finished { return Ok(()); }
         let _registry = registry_lock(&self.root)?;
         let live = live_windows(&self.root)?;
         let others = live.iter().any(|id| id != &self.id);
         // Publish the final snapshot before releasing membership. Concurrent
         // closes are serialized, so exactly the last window wins.
-        if !others {
+        if persist && !others {
             crate::recovery::store_buffers(&self.root.join("recovery/session.json"), files, active, true)?;
         }
         // Keep this window's own snapshot. The next cold launch merges every
         // surviving snapshot, so closing a window before the last one no
         // longer drops its tabs. The merged copy is written before these are
         // retired, so a crash cannot lose them.
-        crate::recovery::store_buffers(&self.root.join("windows").join(&self.id).join("recovery/session.json"), files, active, true)?;
+        if persist {
+            crate::recovery::store_buffers(&self.root.join("windows").join(&self.id).join("recovery/session.json"), files, active, true)?;
+        }
         self.finished = true;
         self.lock.take();
         Ok(())
@@ -239,8 +241,8 @@ pub(crate) fn other_windows_running() -> std::io::Result<bool> {
     Ok(live_windows(&runtime.root)?.into_iter().any(|id| id != runtime.id))
 }
 
-pub(crate) fn finish(files: &[crate::LoadedFile], active: Option<u64>) -> std::io::Result<()> {
-    if let Some(runtime) = RUNTIME.get() { runtime.lock().unwrap().finish(files, active)?; }
+pub(crate) fn finish(files: &[crate::LoadedFile], active: Option<u64>, persist: bool) -> std::io::Result<()> {
+    if let Some(runtime) = RUNTIME.get() { runtime.lock().unwrap().finish(files, active, persist)?; }
     Ok(())
 }
 
@@ -310,7 +312,9 @@ impl crate::LiteTextApp {
     }
 
     pub(crate) fn needs_window_confirmation(&self, others: bool) -> bool {
-        others && !self.dirty_local_ids().is_empty()
+        // With startup restore disabled there is no recovery snapshot to fall
+        // back on, so closing the last window must ask before dropping edits.
+        (!self.restore_session_on_startup || others) && !self.dirty_local_ids().is_empty()
     }
 
     pub(crate) fn request_window_close(&mut self, ctx: &eframe::egui::Context) {
@@ -342,7 +346,7 @@ impl crate::LiteTextApp {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             return;
         }
-        if let Err(error) = finish(&self.files, self.active_id) {
+        if let Err(error) = finish(&self.files, self.active_id, self.restore_session_on_startup) {
             self.window_close_ready = false;
             self.io_error = Some(format!("Unable to save final window session: {error}"));
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -462,10 +466,10 @@ mod tests {
         assert!(crate::recovery::load(&own).unwrap().unwrap().has_files());
         let second_session = root.join("windows/second/recovery/session.json");
         crate::recovery::store_buffers(&second_session, &app.files, app.active_id, true).unwrap();
-        first.finish(&[], None).unwrap();
+        first.finish(&[], None, true).unwrap();
         // A non-last close no longer clears another window's snapshot.
         assert!(crate::recovery::load(&second_session).unwrap().unwrap().has_files());
-        second.finish(&app.files, app.active_id).unwrap();
+        second.finish(&app.files, app.active_id, true).unwrap();
         let cold = Runtime::start(root.to_owned(), None).unwrap();
         let restored = crate::recovery::load(cold.restore.as_ref().unwrap()).unwrap().unwrap();
         assert!(restored.has_files());
@@ -516,7 +520,7 @@ mod tests {
                     app.active_mut().unwrap().draft_text = Some(content.into());
                     app.active_mut().unwrap().sync_draft();
                     barrier.wait();
-                    runtime.finish(&app.files, app.active_id).unwrap();
+                    runtime.finish(&app.files, app.active_id, true).unwrap();
                 });
             }
         });
@@ -532,11 +536,11 @@ mod tests {
         let root = temp.path().to_owned();
         let mut runtime = Runtime::start(root.clone(), None).unwrap();
         std::fs::write(root.join("recovery"), "blocked").unwrap();
-        assert!(runtime.finish(&[], None).is_err());
+        assert!(runtime.finish(&[], None, true).is_err());
         assert!(!runtime.finished);
         assert_eq!(live_windows(&root).unwrap(), vec![runtime.id.clone()]);
         std::fs::remove_file(root.join("recovery")).unwrap();
-        runtime.finish(&[], None).unwrap();
+        runtime.finish(&[], None, true).unwrap();
         assert!(runtime.finished);
         assert!(live_windows(&root).unwrap().is_empty());
     }
@@ -577,7 +581,7 @@ mod tests {
         // A second window crashes during this run, before the clean close.
         let stale = root.join("windows/stale/recovery/session.json");
         crate::recovery::store_buffers(&stale, &app.files, app.active_id, true).unwrap();
-        cold.finish(&[], None).unwrap();
+        cold.finish(&[], None, true).unwrap();
         let next = Runtime::start(root, None).unwrap();
         let files = crate::recovery::load(next.restore.as_ref().unwrap()).unwrap().unwrap().restore();
         assert_eq!(files.len(), 1);
@@ -625,11 +629,11 @@ mod tests {
             app_b.active_mut().unwrap().draft_text = Some("temporary B".into());
             app_b.active_mut().unwrap().sync_draft();
             if first_is_a {
-                a.finish(&app_a.files, app_a.active_id).unwrap();
-                b.finish(&app_b.files, app_b.active_id).unwrap();
+                a.finish(&app_a.files, app_a.active_id, true).unwrap();
+                b.finish(&app_b.files, app_b.active_id, true).unwrap();
             } else {
-                b.finish(&app_b.files, app_b.active_id).unwrap();
-                a.finish(&app_a.files, app_a.active_id).unwrap();
+                b.finish(&app_b.files, app_b.active_id, true).unwrap();
+                a.finish(&app_a.files, app_a.active_id, true).unwrap();
             }
             assert!(live_windows(&root).unwrap().is_empty());
             // Every normal close keeps its own snapshot until the next launch.
@@ -690,6 +694,11 @@ mod tests {
         app.active_mut().unwrap().draft_text = Some("modified".into());
         app.active_mut().unwrap().sync_draft();
         assert!(app.needs_window_confirmation(true));
+        assert!(!app.needs_window_confirmation(false), "recovery still covers the last window");
+        app.restore_session_on_startup = false;
+        assert!(app.needs_window_confirmation(false),
+            "without a recovery snapshot the last window must ask before dropping edits");
+        app.restore_session_on_startup = true;
         assert!(!app.needs_window_confirmation(false));
         app.pending_window_close = true;
         app.resolve_window_close(&ctx, 3);

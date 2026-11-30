@@ -35,6 +35,7 @@ pub(crate) enum Action {
     DimZeros,
     Ascii,
     Invisible,
+    Palette,
 }
 
 pub(crate) const ACTIONS: &[Action] = &[
@@ -67,6 +68,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::DimZeros,
     Action::Ascii,
     Action::Invisible,
+    Action::Palette,
 ];
 
 impl Action {
@@ -111,6 +113,7 @@ impl Action {
             DimZeros => (tool, Key::Num0),
             Ascii => (tool, Key::A),
             Invisible => (tool, Key::I),
+            Palette => (shift, Key::P),
         };
         KeyboardShortcut::new(modifiers, key)
     }
@@ -122,6 +125,7 @@ impl Action {
             Undo | Redo | Cut | Copy | Paste | SelectAll | DeleteLine | Comment => 1,
             Find | FocusReplace | NextMatch | PreviousMatch | Replace | ReplaceAll | Count => 2,
             HexCase | DimZeros | Ascii | Invisible => 3,
+            Palette => 0,
         }
     }
 
@@ -158,6 +162,7 @@ impl Action {
             DimZeros => t.dim_zeros,
             Ascii => t.toggle_ascii,
             Invisible => t.show_invisible,
+            Palette => if zh { "命令面板" } else { "Command palette" },
             NextTab => {
                 if zh {
                     "下一个标签页"
@@ -367,7 +372,7 @@ pub(crate) fn take_binding(
 }
 
 impl LiteTextApp {
-    fn zoom_workspace(&mut self, delta: f32, ctx: &egui::Context) {
+    pub(crate) fn zoom_workspace(&mut self, delta: f32, ctx: &egui::Context) {
         self.workspace_font_size = (self.workspace_font_size + delta).round().clamp(
             crate::MIN_WORKSPACE_FONT_SIZE,
             crate::MAX_WORKSPACE_FONT_SIZE,
@@ -487,6 +492,7 @@ impl LiteTextApp {
 
     pub(crate) fn shortcuts_blocked(&self) -> bool {
         self.show_settings
+            || self.command_palette.open
             || self.text_diff.open
             || self.rename_draft.is_some()
             || self.restoring()
@@ -529,6 +535,17 @@ impl LiteTextApp {
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("app_keymap_managed"), true));
         if self.shortcuts_blocked() {
+            return false;
+        }
+        if self.active().is_some_and(|file| file.editor_state.block.is_some() || file.editor_state.caret_active)
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if let Some(file) = self.active_mut() {
+                file.editor_state.block = None;
+                file.editor_state.block_carets.clear();
+                file.editor_state.caret_active = false;
+            }
+            ctx.request_repaint();
             return false;
         }
         if self.active().is_some_and(|file| file.editor_state.tools.pen.is_some() || file.editor_state.tools.pen_menu)
@@ -608,6 +625,7 @@ impl LiteTextApp {
                         }
                     }
                 }
+                Palette => self.open_command_palette(),
                 HexCase => self.hex_upper = !self.hex_upper,
                 DimZeros => self.dim_zeros = !self.dim_zeros,
                 Ascii => self.show_ascii = !self.show_ascii,

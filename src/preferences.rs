@@ -23,6 +23,10 @@ struct Preferences {
     undo_limit: usize,
     #[serde(default)]
     minimap_persistent: bool,
+    #[serde(default = "restore_default")]
+    restore_session_on_startup: bool,
+    #[serde(default)]
+    auto_save_seconds: u32,
     workspace_font: Option<crate::fonts::Choice>,
     terminal: crate::terminal::Settings,
     updates: crate::updater::Settings,
@@ -33,6 +37,8 @@ struct Preferences {
     show_invisible: bool,
     inspector_width: f32,
 }
+
+fn restore_default() -> bool { crate::restore_session_default() }
 
 impl Default for Preferences {
     fn default() -> Self { Self::capture(&LiteTextApp::default()) }
@@ -50,6 +56,8 @@ impl Preferences {
             vertical_tabs: app.vertical_tabs,
             undo_limit: app.undo_limit.clamp(20, 500),
             minimap_persistent: app.minimap_persistent,
+            restore_session_on_startup: app.restore_session_on_startup,
+            auto_save_seconds: app.auto_save_seconds,
             workspace_font: app.workspace_font.clone(),
             terminal: app.terminal.clone(), updates: app.updates.clone(),
             shortcut_keys: app.shortcut_keys.clone(), hex_case_upper: app.hex_upper,
@@ -71,6 +79,9 @@ impl Preferences {
         app.vertical_tabs = self.vertical_tabs;
         app.undo_limit = self.undo_limit.clamp(20, 500);
         app.minimap_persistent = self.minimap_persistent;
+        app.restore_session_on_startup = self.restore_session_on_startup;
+        app.auto_save_seconds = self.auto_save_seconds;
+        app.auto_save_state.clear();
         app.undo_limit_input = None;
         app.undo_limit_error = None;
         app.workspace_font = self.workspace_font;
@@ -272,6 +283,35 @@ mod tests {
             let prefs: Preferences = serde_json::from_slice(&bytes).unwrap();
             let mut restored = LiteTextApp::default(); prefs.apply(&mut restored);
             assert_eq!(restored.minimap_persistent, enabled);
+        }
+    }
+
+    #[test]
+    fn auto_save_interval_defaults_off_and_round_trips() {
+        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+        let mut app = LiteTextApp::default(); legacy.apply(&mut app);
+        assert_eq!(app.auto_save_seconds, 0);
+        for seconds in [1, 3, 10, 0] {
+            app.auto_save_seconds = seconds;
+            let bytes = serde_json::to_vec(&Preferences::capture(&app)).unwrap();
+            let prefs: Preferences = serde_json::from_slice(&bytes).unwrap();
+            let mut restored = LiteTextApp::default(); prefs.apply(&mut restored);
+            assert_eq!(restored.auto_save_seconds, seconds);
+            assert!(restored.auto_save_state.is_empty());
+        }
+    }
+
+    #[test]
+    fn startup_restore_defaults_on_for_legacy_settings_and_round_trips() {
+        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+        let mut app = LiteTextApp::default(); legacy.apply(&mut app);
+        assert!(app.restore_session_on_startup);
+        for enabled in [false, true] {
+            app.restore_session_on_startup = enabled;
+            let bytes = serde_json::to_vec(&Preferences::capture(&app)).unwrap();
+            let prefs: Preferences = serde_json::from_slice(&bytes).unwrap();
+            let mut restored = LiteTextApp::default(); prefs.apply(&mut restored);
+            assert_eq!(restored.restore_session_on_startup, enabled);
         }
     }
 

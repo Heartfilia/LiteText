@@ -62,6 +62,51 @@ fn each_launch_hides_diagnostics_and_ignores_legacy_enabled_settings() {
 }
 
 #[test]
+fn performance_section_samples_and_copies_a_report() {
+    let ctx = egui::Context::default();
+    crate::setup_fonts(&ctx);
+    crate::perf::set_enabled(true);
+    crate::perf::record_frame(std::time::Duration::from_millis(7));
+    crate::perf::record_phase("editor.show", std::time::Duration::from_millis(3));
+    let mut app = LiteTextApp {
+        show_settings: true,
+        diagnostics_settings: Settings { unlocked: true, enabled: true },
+        ..Default::default()
+    };
+    app.diagnostics.page = true;
+    app.new_document();
+    let mut output = draw(&ctx, &mut app, vec![]);
+    for _ in 0..3 { output = draw(&ctx, &mut app, vec![]); }
+    let painted = |text: &str| output.shapes.iter().any(|shape|
+        matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == text));
+    assert!(painted("性能"));
+    assert!(painted("启用采样"));
+    assert!(painted("复制报告"));
+    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) => text.galley.text().starts_with("now 7.00 ms"),
+        _ => false,
+    }), "frame stats must be rendered");
+    let copy = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("performance_copy_rect"))).unwrap();
+    for pressed in [true, false] {
+        output = draw(&ctx, &mut app, vec![
+            egui::Event::PointerMoved(copy.center()),
+            egui::Event::PointerButton {
+                pos: copy.center(), button: egui::PointerButton::Primary, pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    let copied = output.platform_output.commands.iter().find_map(|command| match command {
+        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    }).unwrap();
+    assert!(copied.contains("LiteText performance report"));
+    assert!(copied.contains("editor.show:"));
+    assert!(copied.contains("document: bytes="));
+    crate::perf::set_enabled(false);
+}
+
+#[test]
 fn bounded_buffer_redacts_secrets_and_disabled_recording_preserves_existing_logs() {
     let mut app = LiteTextApp {
         diagnostics_settings: Settings {

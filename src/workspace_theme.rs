@@ -45,7 +45,7 @@ pub(crate) enum Preset {
 }
 
 impl Preset {
-    const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::Auto,
         Self::DarkPlus,
         Self::LightPlus,
@@ -72,7 +72,7 @@ impl Preset {
         Self::RosePine,
         Self::RosePineDawn,
     ];
-    fn label(self, zh: bool) -> &'static str {
+    pub(crate) fn label(self, zh: bool) -> &'static str {
         match self {
             Self::Auto => {
                 if zh {
@@ -381,6 +381,13 @@ impl Preset {
             property: c[14],
         }
     }
+}
+
+/// Warm the syntax set on a background thread so the first highlighted file
+/// does not pay the dump-loading cost on the UI thread.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn preload_syntaxes() {
+    let _ = syntaxes();
 }
 
 fn syntaxes() -> &'static SyntaxSet {
@@ -755,6 +762,7 @@ impl Render {
                     scopes: ScopeStack::new(),
                 },
             ));
+        let _prefix_timing = crate::timing::phase("highlight.prefix");
         let started = std::time::Instant::now();
         for (line_number, line) in full[position..offset].split_inclusive('\n').enumerate() {
             // No token output is needed for offscreen prefix lines.
@@ -1906,6 +1914,16 @@ mod tests {
                     output = Some(ctx.run(raw(vec![], egui::vec2(1080.0, 720.0)), |ctx| {
                         app.settings_window(ctx, pal)
                     }));
+                }
+                if !page {
+                    // The general card can outgrow the window; scroll to the footer entries.
+                    let home = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect"))).unwrap();
+                    for _ in 0..4 {
+                        output = Some(ctx.run(raw(vec![
+                            egui::Event::PointerMoved(home.center()),
+                            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -300.0), modifiers: egui::Modifiers::NONE },
+                        ], egui::vec2(1080.0, 720.0)), |ctx| app.settings_window(ctx, pal)));
+                    }
                 }
                 let labels: Vec<_> = output
                     .as_ref()

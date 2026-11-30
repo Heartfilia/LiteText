@@ -598,6 +598,20 @@ fn settings_shortcuts_entry_opens_secondary_page_and_back_preserves_settings() {
         };
         run(&mut app, vec![]);
         run(&mut app, vec![]);
+        // The general card can grow past the first screen; scroll as a user would.
+        let home = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
+            .unwrap();
+        for _ in 0..4 {
+            run(&mut app, vec![
+                egui::Event::PointerMoved(home.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -300.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
         let entry = ctx
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_shortcuts_rect")))
             .unwrap();

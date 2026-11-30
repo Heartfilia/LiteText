@@ -50,6 +50,11 @@ mod vertical_tabs;
 mod tab_close_button;
 mod minimap;
 mod plugin_menu;
+mod auto_save;
+mod command_palette;
+mod markdown_export;
+mod block_select;
+mod perf;
 #[cfg(test)]
 mod minimap_hex_tests;
 #[cfg(test)]
@@ -150,6 +155,8 @@ fn main() -> eframe::Result {
                 let _timing = timing::phase("startup.queue_open");
                 app.open_paths(paths);
             }
+            #[cfg(not(test))]
+            std::thread::spawn(crate::workspace_theme::preload_syntaxes);
             Ok(Box::new(app))
         }),
     )
@@ -163,6 +170,8 @@ fn app_icon() -> egui::IconData {
 // ---------------------------------------------------------------------------
 // 主题与调色板
 // ---------------------------------------------------------------------------
+
+pub(crate) fn restore_session_default() -> bool { true }
 
 /// Legacy configuration only; active themes live in workspace_theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -510,6 +519,18 @@ struct LiteTextApp {
     /// Preview minimap behavior: false reveals on hover, true stays visible.
     #[serde(default)]
     minimap_persistent: bool,
+    /// Restore the tabs of the previous session on launch. Disabling it opens a
+    /// blank page and leaves the previous snapshot untouched.
+    #[serde(default = "restore_session_default")]
+    restore_session_on_startup: bool,
+    /// Seconds of idle editing before a real file is written automatically;
+    /// zero (the default) keeps manual saving only.
+    #[serde(default)]
+    auto_save_seconds: u32,
+    #[serde(skip)]
+    auto_save_state: std::collections::HashMap<u64, (u64, std::time::Instant)>,
+    #[serde(skip)]
+    command_palette: command_palette::State,
     terminal: terminal::Settings,
     updates: updater::Settings,
     #[serde(skip)]
@@ -685,6 +706,10 @@ impl Default for LiteTextApp {
             undo_limit_input: None,
             undo_limit_error: None,
             minimap_persistent: false,
+            restore_session_on_startup: true,
+            auto_save_seconds: 0,
+            auto_save_state: Default::default(),
+            command_palette: Default::default(),
             terminal: Default::default(),
             updates: Default::default(),
             diagnostics_settings: Default::default(),
@@ -960,6 +985,7 @@ enum TabAction {
 enum MenuAction {
     Open,
     SaveAs,
+    ExportHtml,
     NewWindow,
     ReopenClosed,
     CompareText,
@@ -1049,6 +1075,10 @@ impl LiteTextApp {
         self.invalidate_recovery_worker();
         self.prune_io_caches();
         if new_window::finished() { return Ok(()); }
+        // With startup restore disabled, keep the previous snapshot intact so
+        // re-enabling the setting resumes where the user left off. Draft
+        // mirrors were already flushed above and remain authoritative.
+        if !self.restore_session_on_startup { return Ok(()); }
         let path = self.recovery_path().ok_or_else(|| std::io::Error::other("Application storage directory unavailable"))?;
         let key = (self.active_id, self.files.iter().map(|f| (f.id, f.path.clone(), f.name.clone(), f.view,
             f.content_revision, f.editor_state.large.revision, f.language_override.clone(), f.pinned,
@@ -1068,6 +1098,25 @@ impl LiteTextApp {
         }
         self.last_recovery = Some(std::time::Instant::now());
         Ok(())
+    }
+
+    fn export_markdown_html(&mut self) {
+        let Some(file) = self.active() else { return };
+        let Some(text) = file.draft_text.as_deref() else { return };
+        let title = file.name.clone();
+        let mut dialog = rfd::FileDialog::new().add_filter("HTML", &["html", "htm"]);
+        let stem = std::path::Path::new(&file.name).file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
+        dialog = dialog.set_file_name(format!("{stem}.html"));
+        if !file.path.as_os_str().is_empty()
+            && let Some(parent) = file.path.parent() {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(target) = dialog.save_file() else { return };
+        match std::fs::write(&target, markdown_export::to_html(text, &title)) {
+            Ok(()) => { self.io_error = None; }
+            Err(error) => self.io_error = Some(format!("{}: {error}", tr(self.lang).save_failed)),
+        }
     }
 
     fn recovery_path(&self) -> Option<PathBuf> {
@@ -1387,6 +1436,12 @@ impl LiteTextApp {
 
     /// 启动时恢复上次会话：从磁盘重读文件内容，磁盘上已不存在的标签丢弃。
     fn restore_session(&mut self) {
+        if !self.restore_session_on_startup {
+            // Explicit files from the command line still open; only the
+            // automatic snapshot is skipped, and it stays on disk untouched.
+            if self.files.is_empty() { self.new_document(); }
+            return;
+        }
         #[cfg(not(test))]
         let source = new_window::restore_path();
         #[cfg(test)]
@@ -1834,11 +1889,12 @@ impl eframe::App for LiteTextApp {
             eprintln!("Recovery save on exit failed: {error}");
         }
         if !self.update_restarting
-            && let Err(error) = new_window::finish(&self.files, self.active_id)
+            && let Err(error) = new_window::finish(&self.files, self.active_id, self.restore_session_on_startup)
         { eprintln!("Unable to finalize window session: {error}"); }
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let perf_started = std::time::Instant::now();
         let diagnostic_started = self.diagnostics_settings.enabled.then(std::time::Instant::now);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         // Sizes are whole points: the shortcuts step by 1 and the settings
@@ -1856,6 +1912,7 @@ impl eframe::App for LiteTextApp {
         self.schedule_update_check(ctx);
         self.poll_background_io(ctx);
         self.poll_search(ctx);
+        self.auto_save_tick(ctx);
         // 跟踪窗口几何（外框），供退出时持久化
         if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
             self.window_size = Some([rect.width(), rect.height()]);
@@ -1914,9 +1971,20 @@ impl eframe::App for LiteTextApp {
             .is_some_and(|f| f.view == ViewMode::Hex && !f.bytes.is_empty());
         let active_id = self.active_id;
         let shortcuts_blocked = self.shortcuts_blocked();
+        for file in &mut self.files {
+            if Some(file.id) != self.active_id
+                && (file.editor_state.block.is_some() || file.editor_state.caret_active)
+            {
+                file.editor_state.block = None;
+                file.editor_state.block_carets.clear();
+                file.editor_state.caret_active = false;
+            }
+        }
         if let Some(file) = self.files.iter_mut().find(|f| Some(f.id) == active_id) {
             file.editor_state.font_size = self.workspace_font_size;
+            let configure_timing = timing::phase("theme.configure");
             workspace_theme::configure(file, &self.workspace_theme, pal.dark);
+            drop(configure_timing);
         }
 
         // Reserve bottom panels before the central editor; otherwise they cover its horizontal scrollbar.
@@ -1966,6 +2034,7 @@ impl eframe::App for LiteTextApp {
 
         self.execute_context_plugin(ctx);
         self.observe_diagnostics();
+        self.command_palette(ctx, pal);
         self.settings_window(ctx, pal);
         self.plugin_error_window(ctx);
         self.curl_target_menu(ctx, pal);
@@ -1997,6 +2066,7 @@ impl eframe::App for LiteTextApp {
         self.observe_diagnostics();
         self.capture_gui_diagnostics(ctx);
         if let Some(started) = diagnostic_started { self.diagnostic_frame(started.elapsed()); }
+        crate::perf::record_frame(perf_started.elapsed());
     }
 }
 
@@ -2059,7 +2129,8 @@ impl LiteTextApp {
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         // Including the frame, longest label + one character on each side.
-                        let labels = [t.menu_open, t.save_as, new_window_label, &recent_label, &plugins_label, t.settings,
+                        let export_width_label = if self.lang == Lang::ZhCn { "Markdown导出HTML" } else { "Export Markdown as HTML" };
+                        let labels = [t.menu_open, t.save_as, export_width_label, new_window_label, &recent_label, &plugins_label, t.settings,
                             if self.lang == Lang::ZhCn { "恢复最近关闭的标签" } else { "Reopen closed tab" }];
                         let width = app_menu_width(ui, &labels, pal);
                         ui.set_width(width);
@@ -2070,6 +2141,11 @@ impl LiteTextApp {
                         let enabled = self.active().is_some() && !self.shortcuts_blocked();
                         let save_as = ui.add_enabled_ui(enabled, |ui| app_menu_row(ui, t.save_as, false, pal)).inner;
                         if save_as.clicked() { action = Some(MenuAction::SaveAs); }
+                        let export_enabled = self.active().is_some_and(markdown::is_markdown)
+                            && !self.shortcuts_blocked();
+                        let export_label = if self.lang == Lang::ZhCn { "Markdown导出HTML" } else { "Export Markdown as HTML" };
+                        let export = ui.add_enabled_ui(export_enabled, |ui| app_menu_row(ui, export_label, false, pal)).inner;
+                        if export.clicked() { action = Some(MenuAction::ExportHtml); }
                         app_menu_separator(ui, pal);
                         if app_menu_row(ui, new_window_label, false, pal).clicked() {
                             action = Some(MenuAction::NewWindow);
@@ -2312,6 +2388,7 @@ impl LiteTextApp {
         match action {
             Some(MenuAction::Open) => OPEN_REQUEST.store(true, Ordering::Relaxed),
             Some(MenuAction::SaveAs) => { self.save_as(); },
+            Some(MenuAction::ExportHtml) => self.export_markdown_html(),
             Some(MenuAction::NewWindow) => self.open_new_window(),
             Some(MenuAction::ReopenClosed) => self.reopen_closed_tab(),
             Some(MenuAction::CompareText) => self.text_diff.open = true,
@@ -2876,7 +2953,7 @@ impl LiteTextApp {
                     (ctx.screen_rect().width() - 56.0).clamp(320.0, 560.0),
                     (ctx.screen_rect().height() - 80.0).clamp(260.0, 640.0),
                 )
-            } else { egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 460.0), (ctx.screen_rect().height() - 80.0).clamp(180.0, 620.0)) })
+            } else { egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 460.0), (ctx.screen_rect().height() - 60.0).clamp(180.0, 660.0)) })
             .frame(
                 egui::Frame::new()
                     .fill(pal.bg_panel)
@@ -2903,11 +2980,13 @@ impl LiteTextApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             settings_card(ui, pal, |ui| {
+                                // Rows already carry the full rhythm; the default
+                                // 6pt item spacing would double the gap.
+                                ui.spacing_mut().item_spacing.y = SETTINGS_ROW_GAP;
                                 section_header(ui, pal, t.general);
                                 ui.add_space(4.0);
                                 // 标签与控件两端对齐，明暗主题共用自研下拉组件。
-                                ui.horizontal(|ui| {
-                                    ui.set_min_width(ui.available_width());
+                                settings_row(ui, |ui| {
                                     ui.label(RichText::new(t.language).size(13.0));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let options = Lang::ALL.iter()
@@ -2923,9 +3002,7 @@ impl LiteTextApp {
                                         }
                                     });
                                 });
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.set_min_width(ui.available_width());
+                                settings_row(ui, |ui| {
                                     let zh = self.lang == Lang::ZhCn;
                                     ui.label(RichText::new(if zh { "标签栏排布" } else { "Tab bar layout" }).size(13.0));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2943,9 +3020,7 @@ impl LiteTextApp {
                                         }
                                     });
                                 });
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.set_min_width(ui.available_width());
+                                settings_row(ui, |ui| {
                                     let zh = self.lang == Lang::ZhCn;
                                     ui.label(RichText::new(if zh { "预览视图常驻" } else { "Persistent preview" }).size(13.0));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2956,9 +3031,45 @@ impl LiteTextApp {
                                         }
                                     });
                                 });
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.set_min_width(ui.available_width());
+                                settings_row(ui, |ui| {
+                                    let zh = self.lang == Lang::ZhCn;
+                                    ui.label(RichText::new(if zh { "启动时恢复上次会话" } else { "Restore last session" }).size(13.0));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let options = vec![(if zh { "否" } else { "No" }.to_owned(), false), (if zh { "是" } else { "Yes" }.to_owned(), true)];
+                                        if let Some(value) = dropdown(ui, pal, egui::Id::new("settings_restore_session"),
+                                            if self.restore_session_on_startup { options[1].0.clone() } else { options[0].0.clone() }, options, SETTINGS_SELECT_WIDTH) {
+                                            self.restore_session_on_startup = value; ui.ctx().request_repaint();
+                                        }
+                                    });
+                                });
+                                if !self.restore_session_on_startup {
+                                    let zh = self.lang == Lang::ZhCn;
+                                    ui.label(RichText::new(if zh {
+                                        "关闭恢复后不会自动打开上次标签；关闭窗口前会提示保存未保存的修改。"
+                                    } else {
+                                        "With restore off, the previous tabs stay closed and closing the window asks before dropping edits."
+                                    }).size(11.0).color(pal.text_faint));
+                                }
+                                settings_row(ui, |ui| {
+                                    let zh = self.lang == Lang::ZhCn;
+                                    ui.label(RichText::new(if zh { "本地文件改动自动保存" } else { "Auto-save local file changes" }).size(13.0));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let options = vec![
+                                            ((if zh { "关闭" } else { "Off" }).to_owned(), 0u32),
+                                            ((if zh { "1 秒" } else { "1 second" }).to_owned(), 1u32),
+                                            ((if zh { "3 秒" } else { "3 seconds" }).to_owned(), 3u32),
+                                            ((if zh { "10 秒" } else { "10 seconds" }).to_owned(), 10u32),
+                                        ];
+                                        let current = options.iter().find(|(_, value)| *value == self.auto_save_seconds)
+                                            .map(|(label, _)| label.clone()).unwrap_or_else(|| options[0].0.clone());
+                                        if let Some(value) = dropdown(ui, pal, egui::Id::new("settings_auto_save"), current, options, SETTINGS_SELECT_WIDTH) {
+                                            self.auto_save_seconds = value;
+                                            self.auto_save_state.clear();
+                                            ui.ctx().request_repaint();
+                                        }
+                                    });
+                                });
+                                settings_row(ui, |ui| {
                                     let zh = self.lang == Lang::ZhCn;
                                     ui.label(RichText::new(if zh { "撤销步数" } else { "Undo steps" }).size(13.0));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3031,7 +3142,7 @@ impl LiteTextApp {
                                     ui.label(RichText::new(error).size(11.0).color(pal.danger));
                                 }
                             });
-                            ui.add_space(8.0);
+                            ui.add_space(SETTINGS_ROW_GAP);
                             settings_card(ui, pal, |ui| {
                                 section_header(ui, pal, if self.lang == Lang::ZhCn { "终端" } else { "Terminal" });
                                 self.terminal_settings_ui(ui, pal);
@@ -3882,6 +3993,23 @@ fn inspector_value_row(
 /// 自研下拉选择框：芯片按钮 + 自绘弹层，颜色全部取自调色板（明暗主题一致）。
 /// 返回用户点选的新值。
 pub(crate) const SETTINGS_SELECT_WIDTH: f32 = 190.0;
+/// Uniform rhythm for every settings row.
+const SETTINGS_ROW_HEIGHT: f32 = 26.0;
+const SETTINGS_ROW_GAP: f32 = 5.0;
+
+/// Every settings row keeps the same height and label/control alignment, so
+/// short and long rows no longer alternate between cramped and airy spacing.
+fn settings_row(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, SETTINGS_ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            body(ui);
+        },
+    );
+}
 
 fn dropdown<S: Clone + PartialEq + 'static>(
     ui: &mut egui::Ui,
@@ -4241,8 +4369,14 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
         || file.draft_text.as_ref().is_some_and(|text| large_editor::needs_windowing(text));
     if !large && markdown::is_markdown(file) && file.markdown_mode != markdown::Mode::Source {
         let changed = match file.markdown_mode {
-            markdown::Mode::Live => markdown::live_editor(ui, file, pal, focus, lang),
-            markdown::Mode::Split => markdown::split_editor(ui, file, pal, focus, lang),
+            markdown::Mode::Live => {
+                let _timing = timing::phase("markdown.live");
+                markdown::live_editor(ui, file, pal, focus, lang)
+            }
+            markdown::Mode::Split => {
+                let _timing = timing::phase("markdown.split");
+                markdown::split_editor(ui, file, pal, focus, lang)
+            }
             markdown::Mode::Source => false,
         };
         if changed {
@@ -4264,7 +4398,8 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
     file.editor_state.line_ending = ending;
     file.editor_state.large.set_encoding(file.draft_text.as_ref().expect("text buffer"), file.encoding);
     let before_selection = (file.editor_state.selected_characters, file.editor_state.cursor_line);
-    if editor::show(
+    let editor_timing = timing::phase("editor.show");
+    let changed = editor::show(
         ui,
         file.draft_text.as_mut().expect("草稿编辑器需要文本缓冲区"),
         &mut file.editor_state,
@@ -4272,7 +4407,53 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
         pal,
         focus,
         tr(lang),
-    ) {
+    );
+    drop(editor_timing);
+    if let Some(action) = file.editor_state.block_action.take() {
+        use block_select::Command::*;
+        let edits = std::mem::take(&mut file.editor_state.block_edits);
+        let input = std::mem::take(&mut file.editor_state.block_input);
+        let caret_mode = file.editor_state.caret_active
+            || file.editor_state.block.is_some_and(block_select::is_caret);
+        let current = file.draft_text.clone().unwrap_or_default();
+        if matches!(action, Copy | Cut) {
+            ui.ctx().copy_text(block_select::copy_edits(&current, &edits));
+        }
+        if !matches!(action, Copy) {
+            let replacement = if action == Insert { input.clone() } else { String::new() };
+            let updated = block_select::apply_edits(&current, &edits, &replacement);
+            text_tools::replace_range(file, ui.ctx(), 0..current.len(), updated);
+            if caret_mode {
+                // Every earlier row's edit shifts this caret by the same delta;
+                // an insertion at the caret itself moves past the new text.
+                let inserted = replacement.chars().count() as isize;
+                let carets = std::mem::take(&mut file.editor_state.block_carets);
+                file.editor_state.block_carets = carets.iter().map(|&caret| {
+                    let shift: isize = edits.iter()
+                        .filter(|&&(start, _)| start < caret || (start == caret && matches!(action, Insert)))
+                        .map(|&(start, end)| inserted - (end - start) as isize)
+                        .sum();
+                    (caret as isize + shift).max(0) as usize
+                }).collect();
+            } else {
+                // Type or delete over a rectangular selection, then keep one
+                // caret per line so multi-line input continues.
+                let inserted = replacement.chars().count() as isize;
+                let mut shift = 0isize;
+                let mut carets = Vec::with_capacity(edits.len());
+                for &(start, end) in &edits {
+                    let caret = start as isize + shift + if action == Insert { inserted } else { 0 };
+                    carets.push(caret.max(0) as usize);
+                    shift += inserted - (end - start) as isize;
+                }
+                file.editor_state.block = None;
+                file.editor_state.block_carets = carets;
+                file.editor_state.caret_active = !file.editor_state.block_carets.is_empty();
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+    if changed {
         ui.ctx().request_repaint();
         file.editor_state.tools.current = None;
         if !file.editor_state.large.active && file.draft_text.as_ref().is_some_and(|t| large_editor::needs_windowing(t)) {
@@ -4794,6 +4975,31 @@ mod tests {
         }
         assert_eq!(pixel(200, 300), pixel(310, 300));
         assert_eq!(pixel(200, 300), pixel(256, 100));
+    }
+
+    #[test]
+    fn disabled_startup_restore_opens_a_blank_tab_and_keeps_the_old_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("notes.txt");
+        std::fs::write(&real, "hello").unwrap();
+        let snapshot = dir.path().join("session.json");
+        let mut source = LiteTextApp { recovery_path_override: Some(snapshot.clone()), ..Default::default() };
+        source.open_paths(vec![real]);
+        source.write_recovery().unwrap();
+        let before = std::fs::read(&snapshot).unwrap();
+
+        let mut app = LiteTextApp {
+            recovery_path_override: Some(snapshot.clone()),
+            restore_session_on_startup: false,
+            ..Default::default()
+        };
+        app.restore_session();
+        assert_eq!(app.files.len(), 1, "a disabled restore opens exactly one blank page");
+        assert!(app.active().unwrap().is_untitled());
+        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(""));
+        app.write_recovery().unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before,
+            "the snapshot must stay untouched while automatic restore is disabled");
     }
 
     #[test]

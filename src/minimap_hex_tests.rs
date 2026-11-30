@@ -54,12 +54,12 @@ fn hex_minimap_excludes_header_and_scrollbar_and_navigates_without_editing() {
     let ctx = egui::Context::default();
     let mut selection = Some((17, 23));
     let mut anchor = None;
-    for _ in 0..8 { frame(&ctx, file, &mut selection, &mut anchor, vec![]); }
+    for _ in 0..12 { frame(&ctx, file, &mut selection, &mut anchor, vec![]); }
     let (idle, id) = frame(&ctx, file, &mut selection, &mut anchor, vec![]);
     assert_eq!(ctx.data(|data| data.get_temp::<f32>(id.with("minimap_visibility"))), Some(0.0));
     assert!(!idle.shapes.iter().any(|shape| matches!(shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color.a() == 24)));
     let rect = ctx.data(|data| data.get_temp::<egui::Rect>(id.with("minimap_rect"))).unwrap();
-    for _ in 0..8 {
+    for _ in 0..16 {
         frame(&ctx, file, &mut selection, &mut anchor, vec![egui::Event::PointerMoved(rect.center())]);
     }
     assert_eq!(ctx.data(|data| data.get_temp::<f32>(id.with("minimap_visibility"))), Some(1.0));

@@ -454,6 +454,72 @@ impl LiteTextApp {
                 self.diagnostics.buffer.lines.len()
             ));
         });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.heading(if zh { "性能" } else { "Performance" });
+            let mut sampling = crate::perf::enabled();
+            if ui.checkbox(&mut sampling, if zh { "启用采样" } else { "Enable sampling" }).changed() {
+                crate::perf::set_enabled(sampling);
+            }
+        });
+        if crate::perf::enabled() {
+            let document = self.active().map(|file| crate::perf::DocumentInfo {
+                bytes: file.byte_len(),
+                lines: file.draft_text.as_ref().map_or(file.lines.len(), |text| text.lines().count()),
+                view: match file.view {
+                    crate::ViewMode::Text => "Text".to_owned(),
+                    crate::ViewMode::Hex => "Hex".to_owned(),
+                },
+                large: file.editor_state.large.active,
+            });
+            let frame = crate::perf::frame_stats();
+            egui::Grid::new("performance_grid").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                let mono = |ui: &mut egui::Ui, text: String| {
+                    ui.label(egui::RichText::new(text).monospace().size(11.0));
+                };
+                match frame {
+                    Some(stats) => {
+                        ui.label(if zh { "帧耗时" } else { "Frame" });
+                        mono(ui, format!("now {:.2} ms · avg {:.2} · p95 {:.2} · max {:.2}  (n={})",
+                            stats.current, stats.average, stats.p95, stats.max, stats.samples));
+                        ui.end_row();
+                    }
+                    None => {
+                        ui.label(if zh { "帧耗时" } else { "Frame" });
+                        mono(ui, if zh { "暂无样本".into() } else { "no samples".into() });
+                        ui.end_row();
+                    }
+                }
+                for (name, stats) in crate::perf::phase_stats().into_iter().take(8) {
+                    ui.label(egui::RichText::new(name).monospace().size(11.0));
+                    mono(ui, format!("now {:.2} ms · avg {:.2} · p95 {:.2} · max {:.2}",
+                        stats.current, stats.average, stats.p95, stats.max));
+                    ui.end_row();
+                }
+                if let Some(document) = &document {
+                    ui.label(if zh { "文档" } else { "Document" });
+                    mono(ui, format!("{} · {} lines · {} · large={}",
+                        crate::format_size(document.bytes as u64), document.lines, document.view, document.large));
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button(if zh { "重置" } else { "Reset" }).clicked() {
+                    crate::perf::reset();
+                }
+                let copy = ui.button(if zh { "复制报告" } else { "Copy report" });
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("performance_copy_rect"), copy.rect));
+                if copy.clicked() {
+                    ui.ctx().copy_text(crate::perf::report_text(document.as_ref()));
+                }
+            });
+        } else {
+            ui.label(egui::RichText::new(if zh {
+                "开启后仅在本机内存中统计帧耗时与各阶段耗时，不写磁盘、不记录正文或路径。"
+            } else {
+                "Counts frame and phase timings in memory only; nothing is written, no text or paths are recorded."
+            }).small().color(pal.text_faint));
+        }
         let text = self.diagnostics.buffer.text();
         egui::ScrollArea::both()
             .id_salt("diagnostics_log_scroll")

@@ -13,12 +13,14 @@ pub(crate) fn phase(name: &'static str) -> Phase {
 
 impl Drop for Phase {
     fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        crate::perf::record_phase(self.name, elapsed);
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ENABLED.get_or_init(|| std::env::var_os("LITETEXT_TIMINGS").is_some()) {
             eprintln!(
                 "LiteText phase={} elapsed_ms={:.3}",
                 self.name,
-                self.started.elapsed().as_secs_f64() * 1000.0
+                elapsed.as_secs_f64() * 1000.0
             );
         }
     }
