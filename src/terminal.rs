@@ -110,7 +110,7 @@ pub(crate) fn discover() -> Vec<Installed> {
     ];
     #[cfg(not(target_os = "macos"))]
     {
-        for (name, command) in programs {
+        for &(name, command) in programs.iter() {
             if let Some(path) = in_path(command) {
                 found.push(Installed { name: name.to_owned(), path });
             }
