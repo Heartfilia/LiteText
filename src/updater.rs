@@ -16,6 +16,7 @@ use std::{
 };
 
 pub(crate) const VERSION: &str = env!("LITETEXT_VERSION");
+pub(crate) const BUILD_COMMIT: &str = env!("LITETEXT_COMMIT");
 const REPOSITORY: &str = "https://github.com/Heartfilia/LiteText";
 /// Release discovery uses the repository's Atom feed instead of the REST API:
 /// it is not subject to the per-IP API quota, so no authentication token is
@@ -1378,7 +1379,9 @@ impl LiteTextApp {
             if response.clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(REPOSITORY));
             }
-            let version = ui.add(egui::Label::new(egui::RichText::new(format!("LiteText  {VERSION}")).color(pal.text_faint)).sense(egui::Sense::click()));
+            let version = ui.add(egui::Label::new(egui::RichText::new(format!("LiteText  {VERSION}")).color(pal.text_faint)).sense(egui::Sense::click()))
+                .on_hover_text(format!("Build: {}\nExecutable: {}", BUILD_COMMIT,
+                    std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_else(|_| "unavailable".into())));
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings_version_rect"), version.rect));
             if version.clicked() {
                 self.diagnostics_version_click(ui.input(|i| i.time));

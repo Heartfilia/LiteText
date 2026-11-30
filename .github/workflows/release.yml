@@ -30,6 +30,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       LITETEXT_VERSION: ${{ github.ref_name }}
+      LITETEXT_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,6 +56,47 @@ jobs:
       - run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - run: python scripts/package_release.py --os ${{ matrix.os }} --arch ${{ matrix.arch }} --target ${{ matrix.target }}
+      - name: Verify packaged macOS bundle version
+        if: matrix.os == 'macos'
+        run: |
+          binary="dist/stage-macos-${{ matrix.arch }}/LiteText.app/Contents/MacOS/litetext"
+          "$binary" --litetext-print-version "$RUNNER_TEMP/macos-version.txt"
+          reported="$(cat "$RUNNER_TEMP/macos-version.txt")"
+          if [ "$reported" != "$LITETEXT_VERSION" ]; then echo "packaged version mismatch: $reported"; exit 1; fi
+          expected="${LITETEXT_VERSION#v}"; core="${expected%%[-+]*}"
+          plist="dist/stage-macos-${{ matrix.arch }}/LiteText.app/Contents/Info.plist"
+          short="$(plutil -extract CFBundleShortVersionString raw "$plist")"
+          build="$(plutil -extract CFBundleVersion raw "$plist")"
+          if [ "$short" != "$core" ] || [ "$build" != "$core" ]; then
+            echo "Info.plist version mismatch: $short / $build (expected $core)"; exit 1
+          fi
+      - name: Verify packaged Linux executable version
+        if: matrix.os == 'linux'
+        run: |
+          rm -rf "$RUNNER_TEMP/litetext-check" && mkdir -p "$RUNNER_TEMP/litetext-check"
+          unzip -q "dist/LiteText-linux-${{ matrix.arch }}.zip" -d "$RUNNER_TEMP/litetext-check"
+          chmod +x "$RUNNER_TEMP/litetext-check/litetext"
+          "$RUNNER_TEMP/litetext-check/litetext" --litetext-print-version "$RUNNER_TEMP/linux-version.txt"
+          reported="$(cat "$RUNNER_TEMP/linux-version.txt")"
+          if [ "$reported" != "$LITETEXT_VERSION" ]; then echo "packaged version mismatch: $reported"; exit 1; fi
+      - name: Verify packaged Windows executable version
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "dist/LiteText-windows-${{ matrix.arch }}.exe").Path
+          $output = Join-Path $env:RUNNER_TEMP "litetext-packaged-version.txt"
+          $process = Start-Process -FilePath $exe -ArgumentList @('--litetext-print-version', ('"' + $output + '"')) -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Packaged version helper failed: $($process.ExitCode)" }
+          $reported = (Get-Content -Raw $output).Trim()
+          if ($reported -cne $env:LITETEXT_VERSION) { throw "Packaged version mismatch: $reported" }
+          $expected = $env:LITETEXT_VERSION -replace '^v', ''
+          $info = (Get-Item $exe).VersionInfo
+          $pattern = '^' + [regex]::Escape($expected) + '(\.0)?$'
+          if ($info.FileVersion -notmatch $pattern -or $info.ProductVersion -notmatch $pattern) { throw "VERSIONINFO string mismatch: $($info.FileVersion) / $($info.ProductVersion)" }
+          $core = ($expected -split '[-+]')[0]
+          $fixedFile = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+          $fixedProduct = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart).$($info.ProductPrivatePart)"
+          if ($fixedFile -ne "$core.0" -or $fixedProduct -ne "$core.0") { throw "VERSIONINFO fixed mismatch: $fixedFile / $fixedProduct" }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.os }}-${{ matrix.arch }}
@@ -62,6 +104,7 @@ jobs:
             dist/*.zip
             dist/*.dmg
             dist/*.exe
+            dist/build-info-*.json
           if-no-files-found: error
   publish:
     needs: build
@@ -69,10 +112,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Verify release version, commit, platforms and artifact hashes
+        run: python scripts/verify_release.py --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+          RELEASE_COMMIT: ${{ github.sha }}
       - name: SHA-256 manifest
         working-directory: dist
         run: find . -maxdepth 1 -type f \( -name '*.zip' -o -name '*.dmg' -o -name '*.exe' \) -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
@@ -86,4 +138,5 @@ jobs:
             dist/*.zip
             dist/*.dmg
             dist/*.exe
+            dist/build-info-*.json
             dist/SHA256SUMS

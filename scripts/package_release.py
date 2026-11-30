@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Package only our CI binary/resources; no recursive archive extraction."""
 import argparse
+import hashlib
+import json
 import os
 import pathlib
 import plistlib
@@ -18,6 +20,9 @@ args = parser.parse_args()
 tag = os.environ.get("LITETEXT_VERSION", "")
 if not re.fullmatch(r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", tag):
     raise SystemExit("LITETEXT_VERSION must be a semver release tag")
+commit = os.environ.get("LITETEXT_COMMIT") or os.environ.get("GITHUB_SHA", "")
+if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+    raise SystemExit("LITETEXT_COMMIT or GITHUB_SHA must contain a full commit SHA")
 out = pathlib.Path("dist")
 out.mkdir(exist_ok=True)
 staging = out / f"stage-{args.os}-{args.arch}"
@@ -70,3 +75,15 @@ if args.os == "macos":
     os.symlink("/Applications", staging / "Applications")
     subprocess.run(["hdiutil", "create", "-volname", "LiteText", "-srcfolder", str(staging),
                     "-format", "UDZO", str(out / f"LiteText-macos-{args.arch}.dmg")], check=True)
+
+extension = {"macos": "dmg", "windows": "exe", "linux": "zip"}[args.os]
+artifact = out / f"LiteText-{args.os}-{args.arch}.{extension}"
+metadata = {
+    "version": tag, "tag": tag, "commit": commit,
+    "os": args.os, "arch": args.arch, "target": args.target,
+    "artifact": artifact.name,
+    "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+}
+(out / f"build-info-{args.os}-{args.arch}.json").write_text(
+    json.dumps(metadata, indent=2) + "\n", encoding="utf-8",
+)
