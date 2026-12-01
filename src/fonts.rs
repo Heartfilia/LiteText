@@ -699,6 +699,7 @@ pub(crate) fn apply(ctx: &egui::Context, choice: Option<&Choice>) {
         }
     }
     ctx.set_fonts(definitions);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("cjktext_fonts"), true));
 }
 
 #[cfg(test)]

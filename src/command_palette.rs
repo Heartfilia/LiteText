@@ -31,6 +31,7 @@ pub(crate) enum Command {
     Recent(std::path::PathBuf),
     ExportHtml,
     Json,
+    Sql,
     Web(crate::web_tools::Action),
     Curl(crate::curl_plugin::Target),
     Conversion(crate::text_conversion::Action),
@@ -90,6 +91,7 @@ impl LiteTextApp {
             push(&l(&format!("打开最近：{name}"), &format!("Open recent: {name}")), "recent 最近", Command::Recent(path.clone()));
         }
         push(&l("插件：格式化 JSON", "Plugin: Format JSON"), "plugin json 格式化", Command::Json);
+        push(&l("插件：格式化 SQL", "Plugin: Format SQL"), "plugin sql 格式化", Command::Sql);
         for tool in [crate::web_tools::Action::Html, crate::web_tools::Action::Header, crate::web_tools::Action::Cookie] {
             push(&l(&format!("插件：{}", tool.label()), tool.label()), "plugin web", Command::Web(tool));
         }
@@ -276,6 +278,7 @@ impl LiteTextApp {
                 if zh { format!("打开最近：{name}") } else { format!("Open recent: {name}") }
             }
             Command::Json => l("插件：格式化 JSON", "Plugin: Format JSON"),
+            Command::Sql => l("插件：格式化 SQL", "Plugin: Format SQL"),
             Command::Web(tool) => format!("{}: {}", if zh { "插件" } else { "Plugin" }, tool.label()),
             Command::Curl(target) => {
                 if zh { format!("插件：curl 解析（{}）", target.name()) } else { format!("Plugin: cURL to {}", target.name()) }
@@ -341,6 +344,7 @@ impl LiteTextApp {
             Command::Theme(preset) => { self.workspace_theme.preset = preset; }
             Command::Recent(path) => self.queue_open(vec![path]),
             Command::Json => self.format_active_json(ctx),
+            Command::Sql => self.format_active_sql(ctx),
             Command::Web(tool) => self.apply_web_tool(ctx, tool),
             Command::Curl(target) => self.convert_active_curl(ctx, target),
             Command::Conversion(action) => self.convert_active_text(ctx, action),
@@ -377,6 +381,10 @@ mod tests {
         let zh = app.filtered_commands(true);
         assert_eq!(zh.len(), 1);
         assert!(matches!(zh[0], Command::Save));
+        app.command_palette.query = "sql".into();
+        let sql = app.filtered_commands(true);
+        assert_eq!(sql.len(), 1);
+        assert!(matches!(sql[0], Command::Sql));
         app.command_palette.query = "theme".into();
         assert!(app.filtered_commands(true).len() >= 25, "every theme stays searchable");
         app.command_palette.query = "zzz".into();

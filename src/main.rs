@@ -53,6 +53,7 @@ mod plugin_menu;
 mod auto_save;
 mod command_palette;
 mod markdown_export;
+mod sql_plugin;
 mod block_select;
 mod perf;
 #[cfg(test)]
@@ -316,6 +317,7 @@ fn apply_style(ctx: &egui::Context, pal: &Palette) {
 /// 剩余的微小偏差（中文墨迹中心 0.376em vs 数字 0.313em）用 y_offset_factor 光学校正。
 fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_font_definitions());
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("cjktext_fonts"), true));
 }
 
 /// The base font definitions: built-in HarmonyOS Sans, the CJK and symbol
@@ -357,8 +359,10 @@ fn build_font_definitions() -> egui::FontDefinitions {
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", // Debian/Ubuntu
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",      // Arch
     ];
+    let mut cjk_loaded = false;
     for path in CJK_CANDIDATES {
         if let Some(data) = load_validated_cjk(path) {
+            cjk_loaded = true;
             fonts
                 .font_data
                 .insert("cjk".to_owned(), std::sync::Arc::new(data));
@@ -401,6 +405,15 @@ fn build_font_definitions() -> egui::FontDefinitions {
         }
     }
     let _ = CONTROL_PICTURES.set(symbols_ok);
+    // Digits and CJK units in one label must share one font's metrics;
+    // the mixed proportional fallback makes "3 秒" look vertically misaligned.
+    let mut cjk_text = Vec::new();
+    if cjk_loaded { cjk_text.push("cjk".to_owned()); }
+    cjk_text.push("harmonyos".to_owned());
+    if symbols_ok { cjk_text.push("symbols".to_owned()); }
+    fonts
+        .families
+        .insert(FontFamily::Name("cjktext".into()), cjk_text);
     fonts
 }
 
@@ -992,6 +1005,7 @@ enum MenuAction {
     Recent(PathBuf),
     Settings,
     FormatJson,
+    FormatSql,
     Whitespace(whitespace::Action),
     Conversion(text_conversion::Action),
     WebTool(web_tools::Action),
@@ -2196,13 +2210,17 @@ impl LiteTextApp {
                         .stroke(Stroke::new(1.0_f32, pal.text_faint.gamma_multiply(0.55)))
                         .corner_radius(8.0).inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
+                            let sql_label = "Format SQL";
                             let curl_label = if self.lang == Lang::ZhCn { "curl解析  ›" } else { "Parse cURL  ›" };
                             let compare_label = if self.lang == Lang::ZhCn { "文本对比…" } else { "Compare text…" };
-                            ui.set_width(app_menu_width(ui, &["Format JSON", "Format HTML", "Format Header", "Format Cookie", curl_label, compare_label, &conversion_label, &whitespace_label], pal));
+                            ui.set_width(app_menu_width(ui, &["Format JSON", sql_label, "Format HTML", "Format Header", "Format Cookie", curl_label, compare_label, &conversion_label, &whitespace_label], pal));
                             let enabled = !self.shortcuts_blocked() && self.active().is_some_and(|f| f.view == ViewMode::Text && !f.is_binary && f.draft_text.is_some());
                             ui.add_enabled_ui(enabled, |ui| {
                                 if app_menu_row(ui, "Format JSON", false, pal).clicked() {
                                     action = Some(MenuAction::FormatJson);
+                                }
+                                if app_menu_row(ui, sql_label, false, pal).clicked() {
+                                    action = Some(MenuAction::FormatSql);
                                 }
                                 for tool in [web_tools::Action::Html, web_tools::Action::Header, web_tools::Action::Cookie] {
                                     if app_menu_row(ui, tool.label(), false, pal).clicked() { action = Some(MenuAction::WebTool(tool)); }
@@ -2396,6 +2414,8 @@ impl LiteTextApp {
             Some(MenuAction::Settings) => { self.show_settings = true; self.shortcuts_page = false; self.workspace_theme_page = false; self.font_page = false; self.font_previews.clear(); },
             Some(MenuAction::FormatJson) if !self.shortcuts_blocked() => self.format_active_json(ctx),
             Some(MenuAction::FormatJson) => {},
+            Some(MenuAction::FormatSql) if !self.shortcuts_blocked() => self.format_active_sql(ctx),
+            Some(MenuAction::FormatSql) => {},
             Some(MenuAction::Whitespace(operation)) if !self.shortcuts_blocked() => {
                 let mode = self.tab_mode;
                 if let Some(file) = self.active_mut() { whitespace::apply(file, ctx, operation, mode); }
@@ -3062,7 +3082,7 @@ impl LiteTextApp {
                                         ];
                                         let current = options.iter().find(|(_, value)| *value == self.auto_save_seconds)
                                             .map(|(label, _)| label.clone()).unwrap_or_else(|| options[0].0.clone());
-                                        if let Some(value) = dropdown(ui, pal, egui::Id::new("settings_auto_save"), current, options, SETTINGS_SELECT_WIDTH) {
+                                        if let Some(value) = dropdown_with_font(ui, pal, egui::Id::new("settings_auto_save"), current, options, SETTINGS_SELECT_WIDTH, cjk_text_font(ui, 13.0)) {
                                             self.auto_save_seconds = value;
                                             self.auto_save_state.clear();
                                             ui.ctx().request_repaint();
@@ -4011,6 +4031,18 @@ fn settings_row(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     );
 }
 
+/// Digits and Chinese units share this family so mixed labels keep one
+/// baseline. Falls back to the default proportional stack without a CJK face.
+fn cjk_text_font(ui: &egui::Ui, size: f32) -> FontId {
+    let registered = ui.ctx().data(|data| data.get_temp::<bool>(egui::Id::new("cjktext_fonts")))
+        .unwrap_or(false);
+    if registered {
+        FontId::new(size, egui::FontFamily::Name("cjktext".into()))
+    } else {
+        FontId::proportional(size)
+    }
+}
+
 fn dropdown<S: Clone + PartialEq + 'static>(
     ui: &mut egui::Ui,
     pal: &Palette,
@@ -4018,6 +4050,18 @@ fn dropdown<S: Clone + PartialEq + 'static>(
     selected: String,
     options: Vec<(String, S)>,
     width: f32,
+) -> Option<S> {
+    dropdown_with_font(ui, pal, id, selected, options, width, FontId::proportional(13.0))
+}
+
+fn dropdown_with_font<S: Clone + PartialEq + 'static>(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    id: egui::Id,
+    selected: String,
+    options: Vec<(String, S)>,
+    width: f32,
+    font: FontId,
 ) -> Option<S> {
     let mut picked: Option<S> = None;
     let open = ui.memory(|m| m.is_popup_open(id));
@@ -4038,7 +4082,7 @@ fn dropdown<S: Clone + PartialEq + 'static>(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         &selected,
-        FontId::proportional(13.0),
+        font.clone(),
         pal.text_main,
     );
     let tri = egui::Rect::from_center_size(
@@ -4105,7 +4149,7 @@ fn dropdown<S: Clone + PartialEq + 'static>(
                                 r.center(),
                                 egui::Align2::CENTER_CENTER,
                                 name,
-                                FontId::proportional(12.5),
+                                FontId::new(12.5, font.family.clone()),
                                 if is_selected { pal.accent } else { pal.text_main },
                             );
                             if rresp.clicked() {

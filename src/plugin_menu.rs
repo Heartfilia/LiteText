@@ -3,13 +3,14 @@
 use eframe::egui;
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
-    Json, Web(crate::web_tools::Action), Curl(crate::curl_plugin::Target),
+    Json, Sql, Web(crate::web_tools::Action), Curl(crate::curl_plugin::Target),
     Conversion(crate::text_conversion::Action), Whitespace(crate::whitespace::Action), Compare,
 }
 pub(crate) fn submenu(ui: &mut egui::Ui, file: u64, enabled: bool, zh: bool) -> Option<Action> {
     let mut picked = None;
     let response = ui.add_enabled_ui(enabled, |ui| ui.menu_button(if zh { "插件" } else { "Plugins" }, |ui| {
         if ui.button("Format JSON").clicked() { picked = Some(Action::Json); }
+        if ui.button("Format SQL").clicked() { picked = Some(Action::Sql); }
         for tool in [crate::web_tools::Action::Html, crate::web_tools::Action::Header, crate::web_tools::Action::Cookie] {
             if ui.button(tool.label()).clicked() { picked = Some(Action::Web(tool)); }
         }
@@ -35,6 +36,7 @@ impl crate::LiteTextApp {
         if self.active_id != Some(id) || self.shortcuts_blocked() { return; }
         match action {
             Action::Json => self.format_active_json(ctx),
+            Action::Sql => self.format_active_sql(ctx),
             Action::Web(tool) => self.apply_web_tool(ctx, tool),
             Action::Curl(target) => self.convert_active_curl(ctx, target),
             Action::Conversion(action) => self.convert_active_text(ctx, action),
