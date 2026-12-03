@@ -285,7 +285,14 @@ impl LiteTextApp {
                     }
                 }
                 let drafts = crate::scratch::scan(scratch_root.as_deref());
-                Ok(Restored { files, active, scratch_active, scratch_meta, drafts, leases })
+                Ok(Restored {
+                    files,
+                    active,
+                    scratch_active,
+                    scratch_meta,
+                    drafts,
+                    leases,
+                })
             });
             let _ = sender.send(result);
         });
@@ -302,16 +309,24 @@ impl LiteTextApp {
                 self.restore_scratch_meta(&restored.scratch_meta);
                 // Restored tabs keep the Markdown view recorded with them;
                 // only newly opened files follow the global last-used mode.
-                let active = restored.active
+                let active = restored
+                    .active
                     .filter(|id| self.files.iter().any(|file| file.id == *id))
-                    .or_else(|| restored.scratch_active.and_then(|name| {
-                        self.files.iter().find(|file| {
-                            file.scratch_path
-                                .as_ref()
-                                .and_then(|path| path.file_name())
-                                .is_some_and(|file_name| file_name.to_string_lossy() == name)
-                        }).map(|file| file.id)
-                    }));
+                    .or_else(|| {
+                        restored.scratch_active.and_then(|name| {
+                            self.files
+                                .iter()
+                                .find(|file| {
+                                    file.scratch_path
+                                        .as_ref()
+                                        .and_then(|path| path.file_name())
+                                        .is_some_and(|file_name| {
+                                            file_name.to_string_lossy() == name
+                                        })
+                                })
+                                .map(|file| file.id)
+                        })
+                    });
                 self.active_id = active.or_else(|| self.files.first().map(|file| file.id));
                 self.remember_recovered_versions();
                 self.last_recovery = Some(std::time::Instant::now());
@@ -321,7 +336,9 @@ impl LiteTextApp {
                 self.io_error = Some(format!("{}: {error}", tr(self.lang).recovery_failed));
                 // A damaged session must not hide drafts that are safely on disk.
                 self.open_scratch_files();
-                self.active_id = self.active_id.or_else(|| self.files.first().map(|file| file.id));
+                self.active_id = self
+                    .active_id
+                    .or_else(|| self.files.first().map(|file| file.id));
                 self.scratch_maintenance();
             }
         }
@@ -565,12 +582,16 @@ impl LiteTextApp {
                         Ok(mut file) => {
                             // Recheck identity: another operation may have opened/saved this target meanwhile.
                             // A scratch draft may already represent the same file.
-                            let existing = self.files.iter().find(|other| {
-                                other.path == file.path
-                                    || other.scratch_path.as_deref().is_some_and(|scratch| {
-                                        linkage::resolved(scratch) == file.path
-                                    })
-                            }).map(|other| other.id);
+                            let existing = self
+                                .files
+                                .iter()
+                                .find(|other| {
+                                    other.path == file.path
+                                        || other.scratch_path.as_deref().is_some_and(|scratch| {
+                                            linkage::resolved(scratch) == file.path
+                                        })
+                                })
+                                .map(|other| other.id);
                             if let Some(existing) = existing {
                                 if job.activate && self.active_id == job.active_at_start {
                                     self.active_id = Some(existing);

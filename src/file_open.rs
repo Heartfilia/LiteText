@@ -35,7 +35,12 @@ pub(crate) mod macos {
     use objc2_foundation::{
         MainThreadMarker, NSAppleEventDescriptor, NSAppleEventManager, NSObject, NSObjectProtocol,
     };
-    use std::sync::Mutex;
+    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+    static ABOUT_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static ABOUT_BOUND: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static ABOUT_HANDLER: std::cell::RefCell<Option<Retained<OpenHandler>>> = const { std::cell::RefCell::new(None) };
+    }
 
     static REQUESTS: Mutex<(Vec<PathBuf>, Option<eframe::egui::Context>)> =
         Mutex::new((Vec::new(), None));
@@ -62,6 +67,11 @@ pub(crate) mod macos {
         pub(crate) struct OpenHandler;
         unsafe impl NSObjectProtocol for OpenHandler {}
         impl OpenHandler {
+            #[unsafe(method(showLiteTextAbout:))]
+            fn show_about(&self, _sender: Option<&NSObject>) {
+                ABOUT_REQUESTED.store(true, Ordering::Relaxed);
+                if let Some(ctx) = &REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).1 { ctx.request_repaint(); }
+            }
             #[unsafe(method(willFinishLaunching:))]
             fn will_finish_launching(&self, _notification: &objc2_foundation::NSNotification) {
                 self.register();
@@ -111,6 +121,44 @@ pub(crate) mod macos {
         }
         handler.register();
         handler
+    }
+
+    /// Winit creates the native app menu after our startup handler. Rebind
+    /// only its standard About action once the menu exists; keep file events intact.
+    pub(crate) fn poll_about() -> bool {
+        if !ABOUT_BOUND.load(Ordering::Relaxed)
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            unsafe {
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                let menu: Option<Retained<NSObject>> = msg_send![&app, mainMenu];
+                if let Some(menu) = menu {
+                    let count: isize = msg_send![&menu, numberOfItems];
+                    if count > 0 {
+                        let root: Retained<NSObject> = msg_send![&menu, itemAtIndex: 0isize];
+                        let submenu: Option<Retained<NSObject>> = msg_send![&root, submenu];
+                        if let Some(submenu) = submenu {
+                            let count: isize = msg_send![&submenu, numberOfItems];
+                            for index in 0..count {
+                                let item: Retained<NSObject> = msg_send![&submenu, itemAtIndex: index];
+                                let action: Option<objc2::runtime::Sel> = msg_send![&item, action];
+                                if action == Some(sel!(orderFrontStandardAboutPanel:)) {
+                                    // Application lifetime owns this target. NSMenuItem's
+                                    // target is non-retaining, so keep the handler alive.
+                                    let handler = OpenHandler::new(mtm);
+                                    let _: () = msg_send![&item, setTarget: &*handler];
+                                    let _: () = msg_send![&item, setAction: sel!(showLiteTextAbout:)];
+                                    ABOUT_HANDLER.with(|target| *target.borrow_mut() = Some(handler));
+                                    ABOUT_BOUND.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ABOUT_REQUESTED.swap(false, Ordering::Relaxed)
     }
 
     pub(crate) fn bind(ctx: &eframe::egui::Context) {

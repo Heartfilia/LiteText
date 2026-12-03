@@ -45,7 +45,7 @@ jobs:
         if: matrix.os == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev xvfb
       - run: python -m unittest discover -s scripts -p "test_*.py"
       - name: Compile tests
         timeout-minutes: 20
@@ -55,6 +55,24 @@ jobs:
         run: cargo test --locked --target ${{ matrix.target }} -- --test-threads=2 --nocapture
       - run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Native window and feature smoke
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          binary="target/${{ matrix.target }}/release/litetext"
+          if [ "${{ matrix.os }}" = "windows" ]; then binary="$binary.exe"; fi
+          arch=x86_64
+          if [ "${{ matrix.arch }}" = "arm64" ]; then arch=aarch64; fi
+          launcher=()
+          if [ "${{ matrix.os }}" = "linux" ]; then launcher=(xvfb-run -a); fi
+          "${launcher[@]}" python scripts/smoke_binary.py --binary "$binary" --output smoke-results --version "$LITETEXT_VERSION" --commit "$LITETEXT_COMMIT" --os "${{ matrix.os }}" --arch "$arch"
+      - name: Keep native smoke report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.os }}-${{ matrix.arch }}
+          path: smoke-results/
+          if-no-files-found: warn
       - run: python scripts/package_release.py --os ${{ matrix.os }} --arch ${{ matrix.arch }} --target ${{ matrix.target }}
       - name: Verify packaged macOS bundle version
         if: matrix.os == 'macos'
@@ -119,6 +137,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: "{macos-arm64,linux-x64,windows-x64}"
           merge-multiple: true
       - name: Verify release version, commit, platforms and artifact hashes
         run: python scripts/verify_release.py --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"

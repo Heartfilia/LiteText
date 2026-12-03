@@ -89,7 +89,8 @@ impl Changes {
             let mut previous = None;
             for (i, hash) in new.iter().enumerate() {
                 if let Some(Some(position)) = positions.get(hash)
-                    && previous.is_none_or(|last| last < *position) {
+                    && previous.is_none_or(|last| last < *position)
+                {
                     self.marked[prefix + i] = false;
                     previous = Some(*position);
                 }

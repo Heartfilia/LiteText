@@ -91,7 +91,11 @@ pub(crate) fn phase_stats() -> Vec<(&'static str, Stats)> {
             .iter()
             .filter_map(|(name, values)| Stats::of(values).map(|stats| (*name, stats)))
             .collect();
-        stats.sort_by(|a, b| b.1.average.partial_cmp(&a.1.average).unwrap_or(std::cmp::Ordering::Equal));
+        stats.sort_by(|a, b| {
+            b.1.average
+                .partial_cmp(&a.1.average)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         stats
     })
 }
@@ -174,7 +178,12 @@ mod tests {
         record_phase("editor", Duration::from_millis(4));
         record_phase("minimap", Duration::from_millis(1));
         record_frame(Duration::from_millis(8));
-        let document = DocumentInfo { bytes: 2048, lines: 120, view: "Source".into(), large: false };
+        let document = DocumentInfo {
+            bytes: 2048,
+            lines: 120,
+            view: "Source".into(),
+            large: false,
+        };
         let report = report_text(Some(&document));
         assert!(report.contains("frame: n=1"));
         let editor = report.find("editor:").unwrap();

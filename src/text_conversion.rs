@@ -211,7 +211,10 @@ impl crate::LiteTextApp {
         };
         let range = match crate::web_tools::tool_input_range(file, text) {
             Ok(range) => range,
-            Err(error) => { self.plugin_error = Some(error); return; }
+            Err(error) => {
+                self.plugin_error = Some(error);
+                return;
+            }
         };
         let whole_document = range == (0..text.len());
         let input = &text[range.clone()];
@@ -401,7 +404,11 @@ mod tests {
             );
             let curl = find(
                 &output,
-                if lang == crate::Lang::ZhCn { "curl解析  ›" } else { "Parse cURL  ›" },
+                if lang == crate::Lang::ZhCn {
+                    "curl解析  ›"
+                } else {
+                    "Parse cURL  ›"
+                },
             );
             assert!(entry.top() > curl.bottom());
             assert!(whitespace.top() > entry.bottom());
@@ -410,8 +417,12 @@ mod tests {
             }
             assert!(app.menu_plugins_open && app.menu_conversion_open && !app.menu_whitespace_open);
             let output = draw(&mut app, vec![]);
-            let plugin = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("app_plugins_submenu_rect"))).unwrap();
-            let child = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("app_conversion_submenu_rect"))).unwrap();
+            let plugin = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("app_plugins_submenu_rect")))
+                .unwrap();
+            let child = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("app_conversion_submenu_rect")))
+                .unwrap();
             assert!(child.right() <= plugin.left(), "{child:?} / {plugin:?}");
             for action in ACTIONS {
                 find(&output, action.label(lang == crate::Lang::ZhCn));

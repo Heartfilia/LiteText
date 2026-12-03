@@ -253,8 +253,12 @@ pub(crate) fn picker(
                             + 2.0 * ui.spacing().button_padding.x;
                         ui.set_width(width);
                         for choice in [TabMode::Default, TabMode::Spaces2, TabMode::Spaces4] {
-                            let row = ui.add_sized([width, 26.0], egui::Button::new(choice.label(zh))
-                                .selected(mode == choice).frame(mode == choice));
+                            let row = ui.add_sized(
+                                [width, 26.0],
+                                egui::Button::new(choice.label(zh))
+                                    .selected(mode == choice)
+                                    .frame(mode == choice),
+                            );
                             ui.ctx().data_mut(|d| {
                                 d.insert_temp(id.with(choice.label(false)), row.rect)
                             });
@@ -482,13 +486,25 @@ mod tests {
                 .data(|d| d.get_temp::<egui::Rect>(id.with("popup_rect")))
                 .unwrap();
             for mode in [TabMode::Default, TabMode::Spaces2, TabMode::Spaces4] {
-                let row = ctx.data(|d| d.get_temp::<egui::Rect>(id.with(mode.label(false)))).unwrap();
-                let text = output.shapes.iter().find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == mode.label(lang == Lang::ZhCn) =>
-                        Some(egui::Rect::from_min_size(t.pos, t.galley.size())),
-                    _ => None,
-                }).unwrap();
-                assert!((text.center().x - row.center().x).abs() < 1.0, "{row:?}: {text:?}");
+                let row = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(id.with(mode.label(false))))
+                    .unwrap();
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t)
+                            if t.galley.text() == mode.label(lang == Lang::ZhCn) =>
+                        {
+                            Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(
+                    (text.center().x - row.center().x).abs() < 1.0,
+                    "{row:?}: {text:?}"
+                );
                 assert!((row.center().x - popup.center().x).abs() < 1.0);
             }
             let longest = [TabMode::Default, TabMode::Spaces2, TabMode::Spaces4]
@@ -548,7 +564,11 @@ mod tests {
             );
             let conversion = find(
                 &output,
-                if lang == Lang::ZhCn { "‹  文本转换" } else { "‹  Text conversion" },
+                if lang == Lang::ZhCn {
+                    "‹  文本转换"
+                } else {
+                    "‹  Text conversion"
+                },
             );
             assert!(entry.top() > conversion.bottom());
             for _ in 0..3 {
@@ -556,8 +576,12 @@ mod tests {
             }
             assert!(app.menu_plugins_open && app.menu_whitespace_open && !app.menu_conversion_open);
             let output = run_menu(&mut app, vec![]);
-            let plugin = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("app_plugins_submenu_rect"))).unwrap();
-            let child = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("app_whitespace_submenu_rect"))).unwrap();
+            let plugin = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("app_plugins_submenu_rect")))
+                .unwrap();
+            let child = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("app_whitespace_submenu_rect")))
+                .unwrap();
             assert!(child.right() <= plugin.left(), "{child:?} / {plugin:?}");
             for action in ACTIONS {
                 find(&output, action.label(lang == Lang::ZhCn));

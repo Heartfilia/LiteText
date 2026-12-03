@@ -35,7 +35,10 @@ pub(crate) struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { proxy_enabled: false, proxy_url: "http://127.0.0.1:1081".into() }
+        Self {
+            proxy_enabled: false,
+            proxy_url: "http://127.0.0.1:1081".into(),
+        }
     }
 }
 
@@ -78,7 +81,9 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub(crate) fn diagnostic_status(&self) -> &str { &self.message }
+    pub(crate) fn diagnostic_status(&self) -> &str {
+        &self.message
+    }
 }
 
 struct Prepared {
@@ -129,9 +134,13 @@ fn is_newer(tag: &str, current: &str) -> Result<bool> {
 fn validate_proxy(value: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(value.trim())?;
     if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
-        || url.host_str().is_none() || url.path() != "" && url.path() != "/"
-        || url.query().is_some() || url.fragment().is_some()
-    { return Err("代理需填写 HTTP(S)/SOCKS5 代理地址，不是 GitHub 镜像前缀".into()); }
+        || url.host_str().is_none()
+        || url.path() != "" && url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("代理需填写 HTTP(S)/SOCKS5 代理地址，不是 GitHub 镜像前缀".into());
+    }
     Ok(url)
 }
 fn client(settings: &Settings, timeout: Duration) -> Result<Client> {
@@ -628,7 +637,11 @@ struct CheckHistory {
 
 fn claim_update_check(root: &Path, now: u64, cooldown: Option<Duration>) -> Result<bool> {
     fs::create_dir_all(root)?;
-    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
         .open(root.join("update-check.lock"))?;
     if let Err(error) = FileExt::try_lock_exclusive(&lock) {
         // Windows reports ERROR_LOCK_VIOLATION rather than Unix EWOULDBLOCK.
@@ -640,18 +653,23 @@ fn claim_update_check(root: &Path, now: u64, cooldown: Option<Duration>) -> Resu
         return Err(error.into());
     }
     let path = root.join("update-check.json");
-    let history = fs::read(&path).ok()
+    let history = fs::read(&path)
+        .ok()
         .and_then(|bytes| serde_json::from_slice::<CheckHistory>(&bytes).ok());
     if let (Some(cooldown), Some(history)) = (cooldown, history) {
         // Treat a future timestamp as clock rollback; don't suppress forever.
-        if now >= history.last_attempt_unix
-            && now - history.last_attempt_unix < cooldown.as_secs()
+        if now >= history.last_attempt_unix && now - history.last_attempt_unix < cooldown.as_secs()
         {
             return Ok(false);
         }
     }
     let mut file = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(file.as_file_mut(), &CheckHistory { last_attempt_unix: now })?;
+    serde_json::to_writer(
+        file.as_file_mut(),
+        &CheckHistory {
+            last_attempt_unix: now,
+        },
+    )?;
     file.as_file_mut().sync_all()?;
     file.persist(path)?;
     Ok(true)
@@ -852,7 +870,10 @@ fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 fn remove_tree(path: &Path) -> std::io::Result<()> {
-    if fs::symlink_metadata(path).map(|meta| meta.is_dir()).unwrap_or(false) {
+    if fs::symlink_metadata(path)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false)
+    {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
@@ -1005,14 +1026,22 @@ impl LiteTextApp {
         let startup = self.updater.next_auto_check.is_none();
         let deadline = *self.updater.next_auto_check.get_or_insert(now);
         if now >= deadline && self.updater.receiver.is_none() && self.updater.prepared.is_none() {
-            self.start_update_job_with_cooldown(false, ctx, Some(if startup {
-                STARTUP_CHECK_INTERVAL
-            } else {
-                RUNNING_CHECK_INTERVAL
-            }));
+            self.start_update_job_with_cooldown(
+                false,
+                ctx,
+                Some(if startup {
+                    STARTUP_CHECK_INTERVAL
+                } else {
+                    RUNNING_CHECK_INTERVAL
+                }),
+            );
         }
         if let Some(deadline) = self.updater.next_auto_check {
-            ctx.request_repaint_after(deadline.saturating_duration_since(now).max(Duration::from_secs(1)));
+            ctx.request_repaint_after(
+                deadline
+                    .saturating_duration_since(now)
+                    .max(Duration::from_secs(1)),
+            );
         }
     }
 
@@ -1020,7 +1049,12 @@ impl LiteTextApp {
         self.start_update_job_with_cooldown(install, ctx, None);
     }
 
-    fn start_update_job_with_cooldown(&mut self, install: bool, ctx: &egui::Context, cooldown: Option<Duration>) {
+    fn start_update_job_with_cooldown(
+        &mut self,
+        install: bool,
+        ctx: &egui::Context,
+        cooldown: Option<Duration>,
+    ) {
         if self.updater.receiver.is_some() {
             return;
         }
@@ -1045,23 +1079,31 @@ impl LiteTextApp {
                         .map(|prepared| Event::Ready(Box::new(prepared)))
                     })
             } else {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH)
-                    .unwrap_or_default().as_secs();
-                let claimed = update_work_root()
-                    .and_then(|root| claim_update_check(&root, now, cooldown));
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let claimed =
+                    update_work_root().and_then(|root| claim_update_check(&root, now, cooldown));
                 // Persistence failure must not disable manual or automatic checks;
                 // the in-memory deadline still prevents a retry loop.
                 if matches!(claimed, Ok(false)) {
                     // A different window may have checked more recently. Wake
                     // when that shared record reaches one day, not a day after
                     // this skipped attempt. Disk access stays on this worker.
-                    let remaining = update_work_root().ok()
+                    let remaining = update_work_root()
+                        .ok()
                         .and_then(|root| fs::read(root.join("update-check.json")).ok())
                         .and_then(|bytes| serde_json::from_slice::<CheckHistory>(&bytes).ok())
-                        .map(|history| Duration::from_secs(
-                            history.last_attempt_unix.saturating_add(RUNNING_CHECK_INTERVAL.as_secs())
-                                .saturating_sub(now).clamp(60, RUNNING_CHECK_INTERVAL.as_secs())
-                        ))
+                        .map(|history| {
+                            Duration::from_secs(
+                                history
+                                    .last_attempt_unix
+                                    .saturating_add(RUNNING_CHECK_INTERVAL.as_secs())
+                                    .saturating_sub(now)
+                                    .clamp(60, RUNNING_CHECK_INTERVAL.as_secs()),
+                            )
+                        })
                         .unwrap_or(RUNNING_CHECK_INTERVAL);
                     Ok(Event::CheckSkipped(remaining))
                 } else {
@@ -1113,7 +1155,11 @@ impl LiteTextApp {
                     self.updater.receiver = None;
                 }
                 Some(Ok(Event::Failed(error))) => {
-                    self.diagnostic_event("ERROR", "updater", "Update operation failed; URL and raw error omitted");
+                    self.diagnostic_event(
+                        "ERROR",
+                        "updater",
+                        "Update operation failed; URL and raw error omitted",
+                    );
                     self.updater.message = format!("更新失败 / Update failed: {error}");
                     self.updater.receiver = None;
                 }
@@ -1144,7 +1190,8 @@ impl LiteTextApp {
             return;
         }
         if let Err(error) = self.save_preferences(true) {
-            self.updater.message = format!("Unable to save preferences; restart cancelled: {error}");
+            self.updater.message =
+                format!("Unable to save preferences; restart cancelled: {error}");
             return;
         }
         if let Some(storage) = frame.storage_mut() {
@@ -1197,7 +1244,9 @@ impl LiteTextApp {
     pub(crate) fn update_settings_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let zh = self.lang == Lang::ZhCn;
         let busy = self.updater.receiver.is_some() || self.updater.prepared.is_some();
-        if self.updates.proxy_url.trim().is_empty() { self.updates.proxy_url = Settings::default().proxy_url; }
+        if self.updates.proxy_url.trim().is_empty() {
+            self.updates.proxy_url = Settings::default().proxy_url;
+        }
         ui.add_enabled_ui(!busy, |ui| {
             let proxy = ui.checkbox(
                 &mut self.updates.proxy_enabled,
@@ -1207,20 +1256,32 @@ impl LiteTextApp {
                     "Use proxy for GitHub updates"
                 },
             );
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("update_proxy_checkbox_rect"), proxy.rect));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("update_proxy_checkbox_rect"), proxy.rect)
+            });
             ui.add_enabled_ui(self.updates.proxy_enabled, |ui| {
                 let input = self.updater.proxy_input.get_or_insert_with(|| {
-                    if self.updates.proxy_url.trim().is_empty() { Settings::default().proxy_url }
-                    else { self.updates.proxy_url.clone() }
+                    if self.updates.proxy_url.trim().is_empty() {
+                        Settings::default().proxy_url
+                    } else {
+                        self.updates.proxy_url.clone()
+                    }
                 });
-                let (control, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+                let (control, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 26.0),
+                    egui::Sense::hover(),
+                );
                 ui.painter().rect_filled(control, 6.0, pal.bg_elevated);
-                let response = ui.put(control.shrink2(egui::vec2(50.0, 2.0)),
+                let response = ui.put(
+                    control.shrink2(egui::vec2(50.0, 2.0)),
                     egui::TextEdit::singleline(input)
                         .font(egui::FontId::proportional(13.0))
-                        .horizontal_align(egui::Align::Center).vertical_align(egui::Align::Center)
-                        .frame(false).margin(egui::Margin::ZERO)
-                        .hint_text("http://127.0.0.1:1081"));
+                        .horizontal_align(egui::Align::Center)
+                        .vertical_align(egui::Align::Center)
+                        .frame(false)
+                        .margin(egui::Margin::ZERO)
+                        .hint_text("http://127.0.0.1:1081"),
+                );
                 let changed = input.trim() != self.updates.proxy_url.trim();
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(egui::Id::new("update_proxy_input_rect"), response.rect);
@@ -1231,36 +1292,92 @@ impl LiteTextApp {
                 if changed {
                     for (confirm, offset) in [(false, 36.0), (true, 14.0)] {
                         let rect = egui::Rect::from_center_size(
-                            egui::pos2(control.right() - offset, control.center().y), egui::vec2(20.0, 22.0));
-                        let button = ui.interact(rect, egui::Id::new(("update_proxy_action", confirm)), egui::Sense::click())
+                            egui::pos2(control.right() - offset, control.center().y),
+                            egui::vec2(20.0, 22.0),
+                        );
+                        let button = ui
+                            .interact(
+                                rect,
+                                egui::Id::new(("update_proxy_action", confirm)),
+                                egui::Sense::click(),
+                            )
                             .on_hover_text(match (confirm, zh) {
-                                (true, true) => "确认修改", (false, true) => "取消修改",
-                                (true, false) => "Apply", (false, false) => "Cancel",
-                            }).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let color = if confirm { pal.accent } else if button.hovered() { pal.danger } else { pal.text_faint };
-                        if button.hovered() { ui.painter().rect_filled(rect.shrink(1.0), 4.0, color.gamma_multiply(0.12)); }
-                        let c = rect.center(); let stroke = egui::Stroke::new(1.5_f32, color);
-                        if confirm {
-                            ui.painter().line_segment([c + egui::vec2(-4.5, 0.0), c + egui::vec2(-1.0, 3.5)], stroke);
-                            ui.painter().line_segment([c + egui::vec2(-1.0, 3.5), c + egui::vec2(5.0, -3.5)], stroke);
+                                (true, true) => "确认修改",
+                                (false, true) => "取消修改",
+                                (true, false) => "Apply",
+                                (false, false) => "Cancel",
+                            })
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let color = if confirm {
+                            pal.accent
+                        } else if button.hovered() {
+                            pal.danger
                         } else {
-                            ui.painter().line_segment([c - egui::vec2(3.5, 3.5), c + egui::vec2(3.5, 3.5)], stroke);
-                            ui.painter().line_segment([c + egui::vec2(-3.5, 3.5), c + egui::vec2(3.5, -3.5)], stroke);
+                            pal.text_faint
+                        };
+                        if button.hovered() {
+                            ui.painter().rect_filled(
+                                rect.shrink(1.0),
+                                4.0,
+                                color.gamma_multiply(0.12),
+                            );
                         }
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(if confirm { "update_proxy_confirm_rect" } else { "update_proxy_cancel_rect" }), rect));
+                        let c = rect.center();
+                        let stroke = egui::Stroke::new(1.5_f32, color);
+                        if confirm {
+                            ui.painter().line_segment(
+                                [c + egui::vec2(-4.5, 0.0), c + egui::vec2(-1.0, 3.5)],
+                                stroke,
+                            );
+                            ui.painter().line_segment(
+                                [c + egui::vec2(-1.0, 3.5), c + egui::vec2(5.0, -3.5)],
+                                stroke,
+                            );
+                        } else {
+                            ui.painter().line_segment(
+                                [c - egui::vec2(3.5, 3.5), c + egui::vec2(3.5, 3.5)],
+                                stroke,
+                            );
+                            ui.painter().line_segment(
+                                [c + egui::vec2(-3.5, 3.5), c + egui::vec2(3.5, -3.5)],
+                                stroke,
+                            );
+                        }
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new(if confirm {
+                                    "update_proxy_confirm_rect"
+                                } else {
+                                    "update_proxy_cancel_rect"
+                                }),
+                                rect,
+                            )
+                        });
                         if button.clicked() {
                             if confirm {
-                                let candidate = Settings { proxy_enabled: true, proxy_url: input.trim().to_owned() };
+                                let candidate = Settings {
+                                    proxy_enabled: true,
+                                    proxy_url: input.trim().to_owned(),
+                                };
                                 match validate_proxy(&candidate.proxy_url) {
-                                    Ok(_) => { self.updates.proxy_url = candidate.proxy_url; *input = self.updates.proxy_url.clone(); self.updater.proxy_input_error = None; }
-                                    Err(error) => self.updater.proxy_input_error = Some(error.to_string()),
+                                    Ok(_) => {
+                                        self.updates.proxy_url = candidate.proxy_url;
+                                        *input = self.updates.proxy_url.clone();
+                                        self.updater.proxy_input_error = None;
+                                    }
+                                    Err(error) => {
+                                        self.updater.proxy_input_error = Some(error.to_string())
+                                    }
                                 }
                             } else {
-                                *input = self.updates.proxy_url.clone(); self.updater.proxy_input_error = None;
+                                *input = self.updates.proxy_url.clone();
+                                self.updater.proxy_input_error = None;
                             }
                         }
                     }
-                } else { self.updater.proxy_input_error = None; }
+                } else {
+                    self.updater.proxy_input_error = None;
+                }
             });
         });
         if let Some(error) = &self.updater.proxy_input_error {
@@ -1339,23 +1456,42 @@ impl LiteTextApp {
                 .into();
             }
         });
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("update_actions_rect"), actions.response.rect));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new("update_actions_rect"), actions.response.rect)
+        });
         if self.updater.prepared.is_some() {
-            let hint = ui.add(egui::Label::new(egui::RichText::new(if zh {
-                "安装前请先关闭其他 LiteText 窗口。"
-            } else {
-                "Close other LiteText windows before installing."
-            }).small().color(pal.text_faint)).wrap());
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("update_install_hint_rect"), hint.rect));
+            let hint = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(if zh {
+                        "安装前请先关闭其他 LiteText 窗口。"
+                    } else {
+                        "Close other LiteText windows before installing."
+                    })
+                    .small()
+                    .color(pal.text_faint),
+                )
+                .wrap(),
+            );
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("update_install_hint_rect"), hint.rect));
         }
         if !self.updater.message.is_empty() {
-            let has_new_version = self.updater.release.as_ref()
+            let has_new_version = self
+                .updater
+                .release
+                .as_ref()
                 .is_some_and(|release| is_newer(&release.tag_name, VERSION).unwrap_or(false));
-            let status_text = egui::RichText::new(&self.updater.message)
-                .size(14.0)
-                .color(if has_new_version { egui::Color32::from_rgb(48, 160, 92) } else { pal.text_main });
+            let status_text =
+                egui::RichText::new(&self.updater.message)
+                    .size(14.0)
+                    .color(if has_new_version {
+                        egui::Color32::from_rgb(48, 160, 92)
+                    } else {
+                        pal.text_main
+                    });
             let status = ui.add(egui::Label::new(status_text).wrap());
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("update_status_rect"), status.rect));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("update_status_rect"), status.rect));
         }
         if VERSION == "dev" {
             ui.label(
@@ -1370,6 +1506,30 @@ impl LiteTextApp {
         }
     }
 
+    pub(crate) fn about_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let zh = self.lang == crate::Lang::ZhCn;
+        let back = ui.button(if zh { "‹ 返回设置" } else { "‹ Back to settings" });
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings_about_back_rect"), back.rect));
+        if back.clicked() { self.about_page = false; }
+        ui.add_space(10.0);
+        ui.heading("LiteText");
+        ui.label(egui::RichText::new(if zh { "轻量、原生、跨平台的文本编辑与 HEX 阅读工具" } else { "A lightweight native text editor and HEX viewer" }).color(pal.text_faint));
+        ui.add_space(16.0);
+        egui::Grid::new("about_build_info").num_columns(2).spacing([18.0, 8.0]).show(ui, |ui| {
+            for (label, value) in [
+                (if zh { "版本" } else { "Version" }, VERSION.to_owned()),
+                (if zh { "构建提交" } else { "Commit" }, BUILD_COMMIT.to_owned()),
+                (if zh { "平台" } else { "Platform" }, std::env::consts::OS.to_owned()),
+                (if zh { "架构" } else { "Architecture" }, std::env::consts::ARCH.to_owned()),
+                (if zh { "可执行文件" } else { "Executable" }, std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_else(|_| "unavailable".into())),
+            ] {
+                ui.label(egui::RichText::new(label).color(pal.text_faint));
+                ui.label(egui::RichText::new(value).monospace());
+                ui.end_row();
+            }
+        });
+    }
+
     /// Always-visible footer below the scrollable settings page. Keeping it
     /// outside the scroll area means adding settings never hides the version.
     pub(crate) fn settings_footer(&mut self, ui: &mut egui::Ui, pal: &Palette) {
@@ -1379,15 +1539,39 @@ impl LiteTextApp {
             if response.clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(REPOSITORY));
             }
-            let version = ui.add(egui::Label::new(egui::RichText::new(format!("LiteText  {VERSION}")).color(pal.text_faint)).sense(egui::Sense::click()))
-                .on_hover_text(format!("Build: {}\nExecutable: {}", BUILD_COMMIT,
-                    std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_else(|_| "unavailable".into())));
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings_version_rect"), version.rect));
+            let version = ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("LiteText  {VERSION}")).color(pal.text_faint),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_text(format!(
+                    "Build: {}\nExecutable: {}",
+                    BUILD_COMMIT,
+                    std::env::current_exe()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|_| "unavailable".into())
+                ));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("settings_version_rect"), version.rect));
             if version.clicked() {
                 self.diagnostics_version_click(ui.input(|i| i.time));
             } else if ui.input(|i| i.pointer.any_click()) {
                 self.diagnostics.reset_clicks();
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (rect, about) = ui.allocate_exact_size(egui::vec2(24.0,24.0), egui::Sense::click());
+                let about = about.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if self.lang == crate::Lang::ZhCn { "关于 LiteText" } else { "About LiteText" });
+                let color = if about.hovered() { pal.accent } else { pal.text_faint };
+                if about.hovered() { ui.painter().rect_filled(rect,4.0,pal.bg_elevated); }
+                ui.painter().circle_stroke(rect.center(),8.0,egui::Stroke::new(1.3_f32,color));
+                ui.painter().circle_filled(rect.center()+egui::vec2(0.0,-3.5),1.0,color);
+                ui.painter().line_segment([rect.center()+egui::vec2(0.0,-0.5),rect.center()+egui::vec2(0.0,4.0)],egui::Stroke::new(1.5_f32,color));
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings_about_rect"), rect));
+                if about.clicked() { self.about_page = true; }
+            });
         });
     }
 }
@@ -1465,27 +1649,61 @@ mod tests {
     #[test]
     fn proxy_input_uses_confirm_cancel_without_applying_pending_edits() {
         let ctx = egui::Context::default();
-        let mut app = LiteTextApp::default(); app.updates.proxy_enabled = true;
+        let mut app = LiteTextApp::default();
+        app.updates.proxy_enabled = true;
         let draw = |app: &mut LiteTextApp, events| {
-            let _ = ctx.run(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0,500.0))),
-                events, ..Default::default()
-            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| app.update_settings_ui(ui, &crate::DARK)); });
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(700.0, 500.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.update_settings_ui(ui, &crate::DARK));
+                },
+            );
         };
         draw(&mut app, vec![]);
         assert_eq!(app.updates.proxy_url, "http://127.0.0.1:1081");
-        assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("update_proxy_confirm_rect"))).is_none());
+        assert!(
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("update_proxy_confirm_rect")))
+                .is_none()
+        );
         for (cancel, input, expected) in [
             (true, "http://localhost:9999", "http://127.0.0.1:1081"),
             (false, "http://localhost:7890", "http://localhost:7890"),
             (false, "not a proxy", "http://localhost:7890"),
         ] {
-            app.updater.proxy_input = Some(input.into()); draw(&mut app, vec![]);
+            app.updater.proxy_input = Some(input.into());
+            draw(&mut app, vec![]);
             assert_ne!(app.updates.proxy_url, input);
-            let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(if cancel { "update_proxy_cancel_rect" } else { "update_proxy_confirm_rect" }))).unwrap();
-            for pressed in [true, false] { draw(&mut app, vec![egui::Event::PointerMoved(rect.center()), egui::Event::PointerButton {
-                pos: rect.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-            }]); }
+            let rect = ctx
+                .data(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new(if cancel {
+                        "update_proxy_cancel_rect"
+                    } else {
+                        "update_proxy_confirm_rect"
+                    }))
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                draw(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(rect.center()),
+                        egui::Event::PointerButton {
+                            pos: rect.center(),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
             assert_eq!(app.updates.proxy_url, expected);
         }
         assert!(app.updater.proxy_input_error.is_some());
@@ -1499,13 +1717,18 @@ mod tests {
         assert!(claim_update_check(root, now, Some(STARTUP_CHECK_INTERVAL)).unwrap());
         assert!(!claim_update_check(root, now + 3599, Some(STARTUP_CHECK_INTERVAL)).unwrap());
         assert!(claim_update_check(root, now + 3600, Some(STARTUP_CHECK_INTERVAL)).unwrap());
-        assert!(!claim_update_check(root, now + 3600 + 86399, Some(RUNNING_CHECK_INTERVAL)).unwrap());
-        assert!(claim_update_check(root, now + 3600 + 86400, Some(RUNNING_CHECK_INTERVAL)).unwrap());
+        assert!(
+            !claim_update_check(root, now + 3600 + 86399, Some(RUNNING_CHECK_INTERVAL)).unwrap()
+        );
+        assert!(
+            claim_update_check(root, now + 3600 + 86400, Some(RUNNING_CHECK_INTERVAL)).unwrap()
+        );
         // A manual request bypasses cooldown and resets the persisted timestamp.
         let manual = now + 3600 + 86401;
         assert!(claim_update_check(root, manual, None).unwrap());
         assert!(!claim_update_check(root, manual + 1, Some(STARTUP_CHECK_INTERVAL)).unwrap());
-        let history: CheckHistory = serde_json::from_slice(&fs::read(root.join("update-check.json")).unwrap()).unwrap();
+        let history: CheckHistory =
+            serde_json::from_slice(&fs::read(root.join("update-check.json")).unwrap()).unwrap();
         assert_eq!(history.last_attempt_unix, manual);
     }
 
@@ -1517,7 +1740,11 @@ mod tests {
         assert!(claim_update_check(root, 10000, Some(STARTUP_CHECK_INTERVAL)).unwrap());
         assert!(claim_update_check(root, 5000, Some(STARTUP_CHECK_INTERVAL)).unwrap());
         // Another window holding the reservation must suppress an automatic check.
-        let lock = OpenOptions::new().read(true).write(true).open(root.join("update-check.lock")).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("update-check.lock"))
+            .unwrap();
         FileExt::lock_exclusive(&lock).unwrap();
         assert!(!claim_update_check(root, 20000, Some(STARTUP_CHECK_INTERVAL)).unwrap());
         // Manual checks must not wait forever behind another window either.
@@ -1545,7 +1772,9 @@ mod tests {
 </feed>"#;
         assert_eq!(release_tags(feed), vec!["v0.2.0-beta.1", "v0.1.4"]);
         assert_eq!(
-            release_tags(r#"<link href="https://github.com/Heartfilia/LiteText/releases/tag/v0%2E1%2E3"/>"#),
+            release_tags(
+                r#"<link href="https://github.com/Heartfilia/LiteText/releases/tag/v0%2E1%2E3"/>"#
+            ),
             vec!["v0.1.3"],
             "percent-encoded tag characters are decoded"
         );
@@ -1575,7 +1804,10 @@ mod tests {
         fs::write(source.join("Info.plist"), "meta").unwrap();
         let destination = dir.path().join("destination");
         copy_tree(&source, &destination).unwrap();
-        assert_eq!(fs::read_to_string(destination.join("Info.plist")).unwrap(), "meta");
+        assert_eq!(
+            fs::read_to_string(destination.join("Info.plist")).unwrap(),
+            "meta"
+        );
         assert_eq!(
             fs::read_to_string(destination.join("Contents/MacOS/litetext")).unwrap(),
             "binary"
@@ -2059,33 +2291,66 @@ mod tests {
                     let ctx = egui::Context::default();
                     crate::setup_fonts(&ctx);
                     crate::apply_style(&ctx, pal);
-                    let mut app = LiteTextApp { lang, show_settings: true, terminal_installed: Some(Vec::new()), ..Default::default() };
+                    let mut app = LiteTextApp {
+                        lang,
+                        show_settings: true,
+                        terminal_installed: Some(Vec::new()),
+                        ..Default::default()
+                    };
                     let root = tempfile::tempdir().unwrap();
                     let plan = plan_for_test(root.path());
-                    let lock = OpenOptions::new().read(true).write(true).open(&plan.lock).unwrap();
-                    app.updater.prepared = Some(Prepared { root, stage: tempfile::tempdir().unwrap(), plan, lock });
+                    let lock = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&plan.lock)
+                        .unwrap();
+                    app.updater.prepared = Some(Prepared {
+                        root,
+                        stage: tempfile::tempdir().unwrap(),
+                        plan,
+                        lock,
+                    });
                     app.updater.release = Some(release_for_test("v999.0.0", false));
                     app.updater.message = "下载完成，SHA-256 校验通过，点击安装并重启。 Download complete; checksum verified. Your workspace will be backed up before restarting.".repeat(2);
-                    let raw = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
-                    for _ in 0..5 { let _ = ctx.run(raw(), |ctx| app.settings_window(ctx, pal)); }
-                    let rect = |id: &str| ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id))).unwrap();
+                    let raw = || egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    for _ in 0..5 {
+                        let _ = ctx.run(raw(), |ctx| app.settings_window(ctx, pal));
+                    }
+                    let rect = |id: &str| {
+                        ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id)))
+                            .unwrap()
+                    };
                     let view = rect("settings_home_scroll_rect");
-                    assert!(view.top() >= 0.0 && view.bottom() <= size.y, "{size:?}: {view:?}");
+                    assert!(
+                        view.top() >= 0.0 && view.bottom() <= size.y,
+                        "{size:?}: {view:?}"
+                    );
                     let actions = rect("update_actions_rect");
                     let hint = rect("update_install_hint_rect");
                     let status = rect("update_status_rect");
                     assert!(actions.bottom() < hint.top(), "{actions:?} {hint:?}");
                     assert!(hint.bottom() < status.top(), "{hint:?} {status:?}");
                     for row in [actions, hint, status, rect("update_proxy_checkbox_rect")] {
-                        assert!(row.left() >= view.left() && row.right() <= view.right() + 1.0, "{size:?}: {row:?} outside {view:?}");
+                        assert!(
+                            row.left() >= view.left() && row.right() <= view.right() + 1.0,
+                            "{size:?}: {row:?} outside {view:?}"
+                        );
                     }
                     // The bottom remains reachable even with the prepared-state
                     // hint and a long bilingual download-complete message.
                     for _ in 0..12 {
                         let mut input = raw();
-                        input.events = vec![egui::Event::PointerMoved(view.center()), egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -1000.0), modifiers: Default::default(),
-                        }];
+                        input.events = vec![
+                            egui::Event::PointerMoved(view.center()),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0.0, -1000.0),
+                                modifiers: Default::default(),
+                            },
+                        ];
                         let _ = ctx.run(input, |ctx| app.settings_window(ctx, pal));
                     }
                     assert!(rect("update_status_rect").bottom() <= view.bottom() + 1.0);
@@ -2101,18 +2366,38 @@ mod tests {
                 let ctx = egui::Context::default();
                 crate::setup_fonts(&ctx);
                 crate::apply_style(&ctx, pal);
-                let mut app = LiteTextApp { lang, show_settings: true, terminal_installed: Some(Vec::new()), ..Default::default() };
-                let raw = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1080.0, 720.0))), ..Default::default() };
-                for _ in 0..5 { let _ = ctx.run(raw(), |ctx| app.settings_window(ctx, pal)); }
+                let mut app = LiteTextApp {
+                    lang,
+                    show_settings: true,
+                    terminal_installed: Some(Vec::new()),
+                    ..Default::default()
+                };
+                let raw = || egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1080.0, 720.0),
+                    )),
+                    ..Default::default()
+                };
+                for _ in 0..5 {
+                    let _ = ctx.run(raw(), |ctx| app.settings_window(ctx, pal));
+                }
                 // The home page grew with the workspace-font entry, so the
                 // terminal and update cards no longer fit one viewport:
                 // scroll each region into view before asserting on it.
-                let view = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect"))).unwrap();
+                let view = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
+                    .unwrap();
                 let wheel = |app: &mut LiteTextApp, delta: f32| {
                     let mut input = raw();
-                    input.events = vec![egui::Event::PointerMoved(view.center()), egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, delta), modifiers: Default::default(),
-                    }];
+                    input.events = vec![
+                        egui::Event::PointerMoved(view.center()),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, delta),
+                            modifiers: Default::default(),
+                        },
+                    ];
                     let _ = ctx.run(input, |ctx| app.settings_window(ctx, pal));
                 };
                 for (id, to_bottom) in [
@@ -2122,37 +2407,69 @@ mod tests {
                     for _ in 0..12 {
                         wheel(&mut app, if to_bottom { -500.0 } else { 500.0 });
                     }
-                    let checkbox = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id))).unwrap();
+                    let checkbox = ctx
+                        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id)))
+                        .unwrap();
                     let shapes = ctx.run(raw(), |ctx| app.settings_window(ctx, pal)).shapes;
-                    let outline = shapes.iter().find_map(|s| match &s.shape {
-                        egui::Shape::Rect(r) if checkbox.contains(r.rect.center()) && (r.rect.width() - 14.0).abs() < 1.0 => Some(r),
-                        _ => None,
-                    }).expect("unchecked checkbox must paint its box");
+                    let outline = shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if checkbox.contains(r.rect.center())
+                                    && (r.rect.width() - 14.0).abs() < 1.0 =>
+                            {
+                                Some(r)
+                            }
+                            _ => None,
+                        })
+                        .expect("unchecked checkbox must paint its box");
                     assert!(outline.stroke.width >= 1.0);
                     assert!((outline.rect.height() - 14.0).abs() < 1.0);
-                    assert!(checkbox.height() >= 26.0, "Keep the hit area comfortable despite the smaller icon");
+                    assert!(
+                        checkbox.height() >= 26.0,
+                        "Keep the hit area comfortable despite the smaller icon"
+                    );
                     assert!(outline.stroke.color.a() > 100);
                     assert_ne!(outline.stroke.color, pal.bg_window);
                     for pressed in [true, false] {
                         let mut input = raw();
-                        input.events = vec![egui::Event::PointerMoved(checkbox.center()), egui::Event::PointerButton {
-                            pos: checkbox.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-                        }];
+                        input.events = vec![
+                            egui::Event::PointerMoved(checkbox.center()),
+                            egui::Event::PointerButton {
+                                pos: checkbox.center(),
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ];
                         let _ = ctx.run(input, |ctx| app.settings_window(ctx, pal));
                     }
                     // The checkmark is asserted while the card is still in view.
                     let shapes = ctx.run(raw(), |ctx| app.settings_window(ctx, pal)).shapes;
-                    assert!(shapes.iter().any(|s| match &s.shape {
-                        egui::Shape::Path(path) => path.stroke.width >= 1.0 && path.points.iter().all(|p| checkbox.contains(*p)),
-                        _ => false,
-                    }), "checked checkbox must paint a checkmark");
+                    assert!(
+                        shapes.iter().any(|s| match &s.shape {
+                            egui::Shape::Path(path) =>
+                                path.stroke.width >= 1.0
+                                    && path.points.iter().all(|p| checkbox.contains(*p)),
+                            _ => false,
+                        }),
+                        "checked checkbox must paint a checkmark"
+                    );
                 }
                 assert!(app.terminal.show_toolbar_button);
                 assert!(app.updates.proxy_enabled);
-                let refresh = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("terminal_refresh_rect"))).unwrap();
-                assert!(refresh.width() < 200.0 && refresh.height() <= 28.0, "Refresh must be content-sized: {refresh:?}");
+                let refresh = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("terminal_refresh_rect")))
+                    .unwrap();
+                assert!(
+                    refresh.width() < 200.0 && refresh.height() <= 28.0,
+                    "Refresh must be content-sized: {refresh:?}"
+                );
                 // The scoped settings styling must not leak to toolbar buttons.
-                assert_eq!(ctx.style().visuals.widgets.inactive.bg_stroke, egui::Stroke::NONE);
+                assert_eq!(
+                    ctx.style().visuals.widgets.inactive.bg_stroke,
+                    egui::Stroke::NONE
+                );
             }
         }
     }

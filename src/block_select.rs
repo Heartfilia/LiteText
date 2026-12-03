@@ -43,18 +43,34 @@ impl Block {
 pub(crate) fn take_command(ui: &egui::Ui) -> Option<Command> {
     let mut command = None;
     ui.input_mut(|input| {
-        if input.events.iter().any(|event| matches!(event, egui::Event::Copy)) {
-            input.events.retain(|event| !matches!(event, egui::Event::Copy));
+        if input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Copy))
+        {
+            input
+                .events
+                .retain(|event| !matches!(event, egui::Event::Copy));
             command = Some(Command::Copy);
-        } else if input.events.iter().any(|event| matches!(event, egui::Event::Cut)) {
-            input.events.retain(|event| !matches!(event, egui::Event::Cut));
+        } else if input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Cut))
+        {
+            input
+                .events
+                .retain(|event| !matches!(event, egui::Event::Cut));
             command = Some(Command::Cut);
         }
     });
-    if command.is_none() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+    if command.is_none()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+    {
         command = Some(Command::Delete);
     }
-    if command.is_none() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)) {
+    if command.is_none()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace))
+    {
         command = Some(Command::Backspace);
     }
     command
@@ -108,7 +124,11 @@ fn nearest_boundary(row: &egui::epaint::text::Row, x: f32) -> usize {
     let mut best_distance = f32::INFINITY;
     for position in 0..=row.glyphs.len() {
         let boundary = row.glyphs.get(position).map_or_else(
-            || row.glyphs.last().map_or(0.0, |glyph| glyph.pos.x + glyph.advance_width),
+            || {
+                row.glyphs
+                    .last()
+                    .map_or(0.0, |glyph| glyph.pos.x + glyph.advance_width)
+            },
             |glyph| glyph.pos.x,
         );
         let distance = (x - boundary).abs();
@@ -120,11 +140,7 @@ fn nearest_boundary(row: &egui::epaint::text::Row, x: f32) -> usize {
     best
 }
 
-pub(crate) fn char_ranges(
-    galley: &egui::Galley,
-    block: Block,
-    base: usize,
-) -> Vec<(usize, usize)> {
+pub(crate) fn char_ranges(galley: &egui::Galley, block: Block, base: usize) -> Vec<(usize, usize)> {
     let (_, _, top, bottom) = block.bounds();
     if galley.rows.is_empty() {
         return Vec::new();
@@ -145,11 +161,7 @@ pub(crate) fn char_ranges(
 }
 
 /// Caret position per row at the active edge of the block.
-pub(crate) fn caret_positions_for(
-    galley: &egui::Galley,
-    block: Block,
-    base: usize,
-) -> Vec<usize> {
+pub(crate) fn caret_positions_for(galley: &egui::Galley, block: Block, base: usize) -> Vec<usize> {
     let (_, _, top, bottom) = block.bounds();
     if galley.rows.is_empty() {
         return Vec::new();
@@ -176,7 +188,9 @@ pub(crate) fn edits_for_carets(
         .filter_map(|&caret| match command {
             Command::Insert => Some((caret, caret)),
             Command::Copy | Command::Cut => None,
-            Command::Delete => (chars.get(caret).is_some_and(|ch| *ch != '\n')).then_some((caret, caret + 1)),
+            Command::Delete => {
+                (chars.get(caret).is_some_and(|ch| *ch != '\n')).then_some((caret, caret + 1))
+            }
             Command::Backspace => (caret > 0 && chars.get(caret - 1).is_some_and(|ch| *ch != '\n'))
                 .then_some((caret - 1, caret)),
         })
@@ -223,15 +237,66 @@ pub(crate) fn copy_edits(text: &str, edits: &[(usize, usize)]) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Arrow { Left, Right, Up, Down }
+pub(crate) enum Arrow {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
 
 /// Consume one arrow key so the single TextEdit cursor never moves instead.
 pub(crate) fn take_arrow(ui: &egui::Ui) -> Option<Arrow> {
+    // TextEdit may already have focused the key event on macOS; consume the
+    // raw event too, otherwise the native editor handles it and multi-caret
+    // movement appears dead. Modifiers are deliberately ignored here because
+    // this mode owns plain cursor movement only.
+    let raw = ui.input_mut(|input| {
+        let mut found = None;
+        input.events.retain(|event| {
+            let hit = match event {
+                egui::Event::Key { key, pressed: true, .. } => match key {
+                    egui::Key::ArrowLeft => Some(Arrow::Left),
+                    egui::Key::ArrowRight => Some(Arrow::Right),
+                    egui::Key::ArrowUp => Some(Arrow::Up),
+                    egui::Key::ArrowDown => Some(Arrow::Down),
+                    egui::Key::Home => Some(Arrow::Home),
+                    egui::Key::End => Some(Arrow::End),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(hit) = hit
+                && found.is_none()
+            {
+                found = Some(hit);
+                return false;
+            }
+            true
+        });
+        found
+    });
+    if raw.is_some() { return raw; }
     ui.input_mut(|input| {
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) { return Some(Arrow::Left); }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) { return Some(Arrow::Right); }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) { return Some(Arrow::Up); }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) { return Some(Arrow::Down); }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+            return Some(Arrow::Left);
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+            return Some(Arrow::Right);
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            return Some(Arrow::Up);
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            return Some(Arrow::Down);
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+            return Some(Arrow::Home);
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+            return Some(Arrow::End);
+        }
         None
     })
 }
@@ -239,7 +304,9 @@ pub(crate) fn take_arrow(ui: &egui::Ui) -> Option<Arrow> {
 fn line_starts(chars: &[char]) -> Vec<usize> {
     let mut starts = vec![0];
     for (index, ch) in chars.iter().enumerate() {
-        if *ch == '\n' { starts.push(index + 1); }
+        if *ch == '\n' {
+            starts.push(index + 1);
+        }
     }
     starts
 }
@@ -255,8 +322,23 @@ pub(crate) fn move_carets(text: &str, carets: &mut Vec<usize>, arrow: Arrow) {
         match arrow {
             Arrow::Left => index = index.saturating_sub(1),
             Arrow::Right => index = (index + 1).min(chars.len()),
-            Arrow::Up | Arrow::Down => {
+            Arrow::Home => {
                 let line = starts.partition_point(|start| *start <= index).saturating_sub(1);
+                let start = starts[line];
+                let end = starts.get(line + 1).map_or(chars.len(), |next| next - 1);
+                let first_text = (start..end)
+                    .find(|at| !matches!(chars[*at], ' ' | '\t'))
+                    .unwrap_or(end);
+                index = if index > first_text { first_text } else { start };
+            }
+            Arrow::End => {
+                let line = starts.partition_point(|start| *start <= index).saturating_sub(1);
+                index = starts.get(line + 1).map_or(chars.len(), |next| next - 1);
+            }
+            Arrow::Up | Arrow::Down => {
+                let line = starts
+                    .partition_point(|start| *start <= index)
+                    .saturating_sub(1);
                 let column = index - starts[line];
                 let target = match arrow {
                     Arrow::Up if line > 0 => line - 1,
@@ -279,7 +361,12 @@ pub(crate) fn move_carets(text: &str, carets: &mut Vec<usize>, arrow: Arrow) {
 pub(crate) fn apply_edits(text: &str, edits: &[(usize, usize)], replacement: &str) -> String {
     let mut ranges: Vec<(usize, usize)> = edits
         .iter()
-        .map(|&(start, end)| (crate::text_tools::byte_at(text, start), crate::text_tools::byte_at(text, end)))
+        .map(|&(start, end)| {
+            (
+                crate::text_tools::byte_at(text, start),
+                crate::text_tools::byte_at(text, end),
+            )
+        })
         .collect();
     ranges.sort_by_key(|range| range.0);
     let mut out = String::with_capacity(text.len() + replacement.len() * ranges.len());
@@ -310,7 +397,8 @@ pub(crate) fn paint_carets(
 ) {
     // Blink like a native text caret instead of a static rule.
     let phase = ui.input(|input| input.time) % 1.06;
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(50));
     if phase >= 0.53 {
         return;
     }
@@ -318,7 +406,10 @@ pub(crate) fn paint_carets(
     for &caret in carets {
         let rect = galley.pos_from_ccursor(egui::text::CCursor::new(caret.saturating_sub(base)));
         painter.line_segment(
-            [origin + rect.left_top().to_vec2(), origin + rect.left_bottom().to_vec2()],
+            [
+                origin + rect.left_top().to_vec2(),
+                origin + rect.left_bottom().to_vec2(),
+            ],
             egui::Stroke::new(2.0_f32, color),
         );
     }
@@ -354,13 +445,21 @@ pub(crate) fn paint(
             continue;
         }
         let x0 = origin.x + row.glyphs.get(start).map_or(0.0, |glyph| glyph.pos.x);
-        let x1 = origin.x + row.glyphs.get(end).map_or_else(
-            || row.glyphs.last().map_or(x0, |glyph| glyph.pos.x + glyph.advance_width),
-            |glyph| glyph.pos.x,
-        );
+        let x1 = origin.x
+            + row.glyphs.get(end).map_or_else(
+                || {
+                    row.glyphs
+                        .last()
+                        .map_or(x0, |glyph| glyph.pos.x + glyph.advance_width)
+                },
+                |glyph| glyph.pos.x,
+            );
         if x1 > x0 {
             painter.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(x0, origin.y + row_top), egui::pos2(x1, origin.y + row_bottom)),
+                egui::Rect::from_min_max(
+                    egui::pos2(x0, origin.y + row_top),
+                    egui::pos2(x1, origin.y + row_bottom),
+                ),
                 0.0,
                 color,
             );
@@ -374,9 +473,15 @@ mod tests {
 
     fn galley(ui: &egui::Ui, text: &str) -> std::sync::Arc<egui::Galley> {
         let mut job = egui::text::LayoutJob::default();
-        job.append(text, 0.0, egui::TextFormat {
-            font_id: egui::FontId::monospace(14.0), color: egui::Color32::WHITE, ..Default::default()
-        });
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::monospace(14.0),
+                color: egui::Color32::WHITE,
+                ..Default::default()
+            },
+        );
         ui.fonts(|fonts| fonts.layout_job(job))
     }
 
@@ -422,17 +527,32 @@ mod tests {
             let top = galley.rows[0].rect.top() + 1.0;
             let bottom = galley.rows[2].rect.bottom() - 1.0;
             let first_char_end = galley.rows[0].glyphs[1].pos.x - 0.1;
-            let forward = char_ranges(galley, Block {
-                anchor: egui::pos2(0.0, top), current: egui::pos2(first_char_end, bottom),
-            }, 0);
-            let backward = char_ranges(galley, Block {
-                anchor: egui::pos2(first_char_end, bottom), current: egui::pos2(0.0, top),
-            }, 0);
+            let forward = char_ranges(
+                galley,
+                Block {
+                    anchor: egui::pos2(0.0, top),
+                    current: egui::pos2(first_char_end, bottom),
+                },
+                0,
+            );
+            let backward = char_ranges(
+                galley,
+                Block {
+                    anchor: egui::pos2(first_char_end, bottom),
+                    current: egui::pos2(0.0, top),
+                },
+                0,
+            );
             assert_eq!(forward, backward);
             assert_eq!(forward, vec![(0, 1), (4, 5), (8, 9)]);
-            let empty = char_ranges(galley, Block {
-                anchor: egui::pos2(500.0, top), current: egui::pos2(500.0, bottom),
-            }, 0);
+            let empty = char_ranges(
+                galley,
+                Block {
+                    anchor: egui::pos2(500.0, top),
+                    current: egui::pos2(500.0, bottom),
+                },
+                0,
+            );
             assert!(empty.is_empty());
         });
     }
@@ -449,48 +569,99 @@ mod tests {
         let mut frame = 0;
         let mut draw = |app: &mut crate::LiteTextApp, events: Vec<egui::Event>| {
             frame += 1;
-            ctx.run(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
-                time: Some(frame as f64 * 0.05),
-                events,
-                ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, crate::Lang::En);
-                });
-            })
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    time: Some(frame as f64 * 0.05),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::draft_editor(
+                            ui,
+                            app.active_mut().unwrap(),
+                            &crate::DARK,
+                            false,
+                            crate::Lang::En,
+                        );
+                    });
+                },
+            )
         };
-        for _ in 0..3 { draw(&mut app, vec![]); }
-        let (origin, rows) = ctx.data(|d| {
-            d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new(("block_geometry", id)))
-        }).unwrap();
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let (origin, rows) = ctx
+            .data(|d| {
+                d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new((
+                    "block_geometry",
+                    id,
+                )))
+            })
+            .unwrap();
         let x = origin.x + rows[0].1[2] + 0.5;
         let y0 = origin.y + rows[0].0 + 2.0;
         let y2 = origin.y + rows[2].0 + 2.0;
-        draw(&mut app, vec![
-            egui::Event::PointerMoved(egui::pos2(x, y0)),
-            egui::Event::PointerButton { pos: egui::pos2(x, y0), button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(x, y0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x, y0),
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
         draw(&mut app, vec![egui::Event::PointerMoved(egui::pos2(x, y2))]);
-        draw(&mut app, vec![
-            egui::Event::PointerButton { pos: egui::pos2(x, y2), button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
-        ]);
-        assert!(app.active().unwrap().editor_state.block.is_some(), "middle drag keeps a block selection");
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(x, y2),
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(
+            app.active().unwrap().editor_state.block.is_some(),
+            "middle drag keeps a block selection"
+        );
 
         let copy = draw(&mut app, vec![egui::Event::Copy]);
-        let text = copy.platform_output.commands.iter().find_map(|command| match command {
-            egui::OutputCommand::CopyText(text) => Some(text.clone()),
-            _ => None,
-        });
+        let text = copy
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
         assert_eq!(text.as_deref(), Some(""), "carets alone select no text");
 
-        draw(&mut app, vec![egui::Event::Key {
-            key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("abdef\nabdef\nabdef"));
-        assert!(app.active().unwrap().editor_state.block.is_some(),
-            "carets stay for repeated multi-line deletion");
+        draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some("abdef\nabdef\nabdef")
+        );
+        assert!(
+            app.active().unwrap().editor_state.block.is_some(),
+            "carets stay for repeated multi-line deletion"
+        );
     }
 
     fn three_line_app(ctx: &egui::Context) -> (crate::LiteTextApp, u64) {
@@ -510,21 +681,35 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
         *frame += 1;
-        ctx.run(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
-            time: Some(*frame as f64 * 0.05),
-            events,
-            ..Default::default()
-        }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, crate::Lang::En);
-            });
-        })
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                time: Some(*frame as f64 * 0.05),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::draft_editor(
+                        ui,
+                        app.active_mut().unwrap(),
+                        &crate::DARK,
+                        false,
+                        crate::Lang::En,
+                    );
+                });
+            },
+        )
     }
 
     fn block_geometry(ctx: &egui::Context, id: u64) -> (egui::Pos2, Vec<(f32, Vec<f32>)>) {
-        ctx.data(|d| d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new(("block_geometry", id))))
-            .unwrap()
+        ctx.data(|d| {
+            d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new(("block_geometry", id)))
+        })
+        .unwrap()
     }
 
     #[test]
@@ -532,29 +717,67 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, id) = three_line_app(&ctx);
         let mut frame = 0;
-        for _ in 0..3 { draw_editor(&ctx, &mut app, &mut frame, vec![]); }
+        for _ in 0..3 {
+            draw_editor(&ctx, &mut app, &mut frame, vec![]);
+        }
         let (origin, rows) = block_geometry(&ctx, id);
         let x = origin.x + rows[0].1[2] + 0.5;
         let y0 = origin.y + rows[0].0 + 2.0;
         let y2 = origin.y + rows[2].0 + 2.0;
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerMoved(egui::pos2(x, y0)),
-            egui::Event::PointerButton { pos: egui::pos2(x, y0), button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
-        draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::PointerMoved(egui::pos2(x, y2))]);
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerButton { pos: egui::pos2(x, y2), button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
-        ]);
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(x, y0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x, y0),
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerMoved(egui::pos2(x, y2))],
+        );
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(x, y2),
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
         assert!(app.active().unwrap().editor_state.block.is_some());
         let click = egui::pos2(origin.x + rows[0].1[1] + 0.5, y0);
         for pressed in [true, false] {
-            draw_editor(&ctx, &mut app, &mut frame, vec![
-                egui::Event::PointerMoved(click),
-                egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
-            ]);
+            draw_editor(
+                &ctx,
+                &mut app,
+                &mut frame,
+                vec![
+                    egui::Event::PointerMoved(click),
+                    egui::Event::PointerButton {
+                        pos: click,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
         }
         draw_editor(&ctx, &mut app, &mut frame, vec![]);
-        assert!(app.active().unwrap().editor_state.block.is_none(), "a normal click exits column mode");
+        assert!(
+            app.active().unwrap().editor_state.block.is_none(),
+            "a normal click exits column mode"
+        );
         let editor_id = egui::Id::new("draft_editor").with(id);
         let cursor = egui::TextEdit::load_state(&ctx, editor_id)
             .and_then(|state| state.cursor.char_range())
@@ -571,26 +794,52 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let text = (0..10).map(|i| format!("line{i}\n")).collect::<String>();
                 let mut job = egui::text::LayoutJob::default();
-                job.append(&text, 0.0, egui::TextFormat {
-                    font_id: egui::FontId::monospace(14.0), color: egui::Color32::WHITE, ..Default::default()
-                });
+                job.append(
+                    &text,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::monospace(14.0),
+                        color: egui::Color32::WHITE,
+                        ..Default::default()
+                    },
+                );
                 let galley = ui.fonts(|fonts| fonts.layout_job(job));
                 let origin = egui::pos2(20.0, 60.0);
-                tops = galley.rows.iter().map(|row| origin.y + row.rect.top()).collect();
+                tops = galley
+                    .rows
+                    .iter()
+                    .map(|row| origin.y + row.rect.top())
+                    .collect();
                 let block = Block {
-                    anchor: egui::pos2(galley.rows[1].glyphs[2].pos.x, galley.rows[1].rect.top() + 1.0),
-                    current: egui::pos2(galley.rows[8].glyphs[4].pos.x, galley.rows[8].rect.bottom() - 1.0),
+                    anchor: egui::pos2(
+                        galley.rows[1].glyphs[2].pos.x,
+                        galley.rows[1].rect.top() + 1.0,
+                    ),
+                    current: egui::pos2(
+                        galley.rows[8].glyphs[4].pos.x,
+                        galley.rows[8].rect.bottom() - 1.0,
+                    ),
                 };
                 paint(ui, origin, &galley, block, egui::Color32::RED);
             });
         });
-        let rows: Vec<f32> = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::Rect(rect) if rect.fill == egui::Color32::RED => Some(rect.rect.top()),
-            _ => None,
-        }).collect();
+        let rows: Vec<f32> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == egui::Color32::RED => Some(rect.rect.top()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(rows.len(), 8, "rows 1..=8 must be filled");
-        assert!((rows[0] - tops[1]).abs() < 0.1, "first filled row is the anchor row");
-        assert!((rows[7] - tops[8]).abs() < 0.1, "last filled row is the pointer row");
+        assert!(
+            (rows[0] - tops[1]).abs() < 0.1,
+            "first filled row is the anchor row"
+        );
+        assert!(
+            (rows[7] - tops[8]).abs() < 0.1,
+            "last filled row is the pointer row"
+        );
     }
 
     #[test]
@@ -599,7 +848,10 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let fill = selection_fill(ui);
-                assert!(fill.a() < 200, "selection must not cover the glyphs: {fill:?}");
+                assert!(
+                    fill.a() < 200,
+                    "selection must not cover the glyphs: {fill:?}"
+                );
             });
         });
     }
@@ -633,7 +885,26 @@ mod tests {
         assert_eq!(carets, vec![0], "up on the first line stays put");
         let mut carets = vec![2];
         move_carets(text, &mut carets, Arrow::Down);
-        assert_eq!(carets, vec![5], "down from a line end reaches the next line");
+        assert_eq!(
+            carets,
+            vec![5],
+            "down from a line end reaches the next line"
+        );
+    }
+
+    #[test]
+    fn home_and_end_move_every_caret_to_its_own_line_boundary() {
+        let text = "  ab\n\tcd\nef";
+        let mut carets = vec![4, 8];
+        move_carets(text, &mut carets, Arrow::Home);
+        assert_eq!(carets, vec![2, 6], "Home first reaches the first character");
+        move_carets(text, &mut carets, Arrow::Home);
+        assert_eq!(carets, vec![0, 5], "a second Home reaches the line start");
+        move_carets(text, &mut carets, Arrow::End);
+        assert_eq!(carets, vec![4, 8], "End stops before the newline");
+        let mut carets = vec![3, 7];
+        move_carets(text, &mut carets, Arrow::Home);
+        assert_eq!(carets, vec![2, 6], "each line moves independently");
     }
 
     #[test]
@@ -642,33 +913,70 @@ mod tests {
         crate::setup_fonts(&ctx);
         let mut app = crate::LiteTextApp::default();
         app.new_document();
-        let body = (0..400).map(|i| format!("line {i} content\n")).collect::<String>();
+        let body = (0..400)
+            .map(|i| format!("line {i} content\n"))
+            .collect::<String>();
         app.active_mut().unwrap().draft_text = Some(body);
         app.active_mut().unwrap().sync_draft();
         let id = app.active_id.unwrap();
         let mut frame = 0;
-        for _ in 0..4 { draw_editor(&ctx, &mut app, &mut frame, vec![]); }
-        let scroll = |ctx: &egui::Context| ctx.data(|d| {
-            d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new(("editor_scroll_geometry", id)))
-        }).unwrap().1.y;
+        for _ in 0..4 {
+            draw_editor(&ctx, &mut app, &mut frame, vec![]);
+        }
+        let scroll = |ctx: &egui::Context| {
+            ctx.data(|d| {
+                d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new((
+                    "editor_scroll_geometry",
+                    id,
+                )))
+            })
+            .unwrap()
+            .1
+            .y
+        };
         let before = scroll(&ctx);
         let (origin, rows) = block_geometry(&ctx, id);
         let x = origin.x + rows[0].1[1] + 0.5;
         let start = egui::pos2(x, origin.y + rows[0].0 + 2.0);
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerMoved(start),
-            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
         for step in 1..=6 {
             let y = start.y + step as f32 * 30.0;
-            draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+            draw_editor(
+                &ctx,
+                &mut app,
+                &mut frame,
+                vec![egui::Event::PointerMoved(egui::pos2(x, y))],
+            );
         }
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerButton { pos: egui::pos2(x, start.y + 180.0), button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
-        ]);
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(x, start.y + 180.0),
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
         assert_eq!(scroll(&ctx), before, "middle drag must not pan the text");
-        assert!(app.active().unwrap().editor_state.block.is_some()
-            || app.active().unwrap().editor_state.block_carets.is_empty());
+        assert!(
+            app.active().unwrap().editor_state.block.is_some()
+                || app.active().unwrap().editor_state.block_carets.is_empty()
+        );
     }
 
     #[test]
@@ -676,32 +984,68 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, id) = three_line_app(&ctx);
         let mut frame = 0;
-        for _ in 0..3 { draw_editor(&ctx, &mut app, &mut frame, vec![]); }
+        for _ in 0..3 {
+            draw_editor(&ctx, &mut app, &mut frame, vec![]);
+        }
         let (origin, rows) = block_geometry(&ctx, id);
-        let alt = egui::Modifiers { alt: true, ..Default::default() };
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
         for target in [(0usize, 1usize), (2, 3)] {
             let pos = origin + egui::vec2(rows[target.0].1[target.1] + 0.5, rows[target.0].0 + 2.0);
             for pressed in [true, false] {
-                draw_editor(&ctx, &mut app, &mut frame, vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: alt },
-                ]);
+                draw_editor(
+                    &ctx,
+                    &mut app,
+                    &mut frame,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: alt,
+                        },
+                    ],
+                );
             }
         }
         assert!(app.active().unwrap().editor_state.caret_active);
         assert_eq!(app.active().unwrap().editor_state.block_carets.len(), 2);
-        draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::Text("Q".into())]);
-        assert_eq!(app.active().unwrap().draft_text.as_deref(),
-            Some("aQbcdef\nabcdef\nabcQdef"));
-        let _ = ctx.run(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
-            events: vec![egui::Event::Key {
-                key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        }, |ctx| { app.handle_shortcuts(ctx); });
-        assert!(!app.active().unwrap().editor_state.caret_active, "Esc restores one cursor");
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::Text("Q".into())],
+        );
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some("aQbcdef\nabcdef\nabcQdef")
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_shortcuts(ctx);
+            },
+        );
+        assert!(
+            !app.active().unwrap().editor_state.caret_active,
+            "Esc restores one cursor"
+        );
         assert!(app.active().unwrap().editor_state.block_carets.is_empty());
     }
 
@@ -710,32 +1054,79 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, id) = three_line_app(&ctx);
         let mut frame = 0;
-        for _ in 0..3 { draw_editor(&ctx, &mut app, &mut frame, vec![]); }
+        for _ in 0..3 {
+            draw_editor(&ctx, &mut app, &mut frame, vec![]);
+        }
         let (origin, rows) = block_geometry(&ctx, id);
         let x = origin.x + rows[0].1[1] + 0.5;
         let y0 = origin.y + rows[0].0 + 2.0;
         let y2 = origin.y + rows[2].0 + 2.0;
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerMoved(egui::pos2(x, y0)),
-            egui::Event::PointerButton { pos: egui::pos2(x, y0), button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
-        draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::PointerMoved(egui::pos2(x, y2))]);
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerButton { pos: egui::pos2(x, y2), button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
-        ]);
-        draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::Key {
-            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-        assert_eq!(app.active().unwrap().draft_text.as_deref(),
-            Some("a\nbcdef\na\nbcdef\na\nbcdef"));
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(x, y0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x, y0),
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerMoved(egui::pos2(x, y2))],
+        );
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(x, y2),
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some("a\nbcdef\na\nbcdef\na\nbcdef")
+        );
 
-        draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::Key {
-            key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
         let text = app.active().unwrap().draft_text.clone().unwrap();
-        assert_eq!(text.matches('\t').count(), 3, "Tab inserts at every caret: {text:?}");
+        assert_eq!(
+            text.matches('\t').count(),
+            3,
+            "Tab inserts at every caret: {text:?}"
+        );
     }
 
     #[test]
@@ -744,30 +1135,61 @@ mod tests {
         crate::setup_fonts(&ctx);
         let mut app = crate::LiteTextApp::default();
         app.new_document();
-        let body = (0..400).map(|i| format!("line {i} content\n")).collect::<String>();
+        let body = (0..400)
+            .map(|i| format!("line {i} content\n"))
+            .collect::<String>();
         app.active_mut().unwrap().draft_text = Some(body);
         app.active_mut().unwrap().sync_draft();
         let id = app.active_id.unwrap();
         let mut frame = 0;
-        for _ in 0..4 { draw_editor(&ctx, &mut app, &mut frame, vec![]); }
-        let scroll = |ctx: &egui::Context| ctx.data(|d| {
-            d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new(("editor_scroll_geometry", id)))
-        }).unwrap();
+        for _ in 0..4 {
+            draw_editor(&ctx, &mut app, &mut frame, vec![]);
+        }
+        let scroll = |ctx: &egui::Context| {
+            ctx.data(|d| {
+                d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new((
+                    "editor_scroll_geometry",
+                    id,
+                )))
+            })
+            .unwrap()
+        };
         let (_, offset, viewport) = scroll(&ctx);
         let (origin, rows) = block_geometry(&ctx, id);
         let x = origin.x + rows[0].1[1] + 0.5;
         let start = egui::pos2(x, origin.y + rows[0].0 + 2.0);
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerMoved(start),
-            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
         let edge = egui::pos2(x, viewport.bottom() - 2.0);
         for _ in 0..10 {
-            draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::PointerMoved(edge)]);
+            draw_editor(
+                &ctx,
+                &mut app,
+                &mut frame,
+                vec![egui::Event::PointerMoved(edge)],
+            );
         }
         let (_, after, _) = scroll(&ctx);
-        assert!(after.y > offset.y + 20.0, "drag at the bottom edge must scroll: {offset:?} -> {after:?}");
-        assert!(app.active().unwrap().editor_state.block.is_some(), "selection keeps extending");
+        assert!(
+            after.y > offset.y + 20.0,
+            "drag at the bottom edge must scroll: {offset:?} -> {after:?}"
+        );
+        assert!(
+            app.active().unwrap().editor_state.block.is_some(),
+            "selection keeps extending"
+        );
     }
 
     #[test]
@@ -775,29 +1197,68 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, id) = three_line_app(&ctx);
         let mut frame = 0;
-        for _ in 0..3 { draw_editor(&ctx, &mut app, &mut frame, vec![]); }
+        for _ in 0..3 {
+            draw_editor(&ctx, &mut app, &mut frame, vec![]);
+        }
         let (origin, rows) = block_geometry(&ctx, id);
         let x = origin.x + rows[0].1[1] + 0.5;
         let y0 = origin.y + rows[0].0 + 2.0;
         let y2 = origin.y + rows[2].0 + 2.0;
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerMoved(egui::pos2(x, y0)),
-            egui::Event::PointerButton { pos: egui::pos2(x, y0), button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
-        draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::PointerMoved(egui::pos2(x, y2))]);
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerButton { pos: egui::pos2(x, y2), button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
-        ]);
-        assert!(app.active().unwrap().editor_state.block.is_some());
-        let _ = ctx.run(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
-            events: vec![egui::Event::Key {
-                key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
-                modifiers: egui::Modifiers::NONE,
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(x, y0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x, y0),
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerMoved(egui::pos2(x, y2))],
+        );
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(x, y2),
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Default::default(),
             }],
-            ..Default::default()
-        }, |ctx| { app.handle_shortcuts(ctx); });
-        assert!(app.active().unwrap().editor_state.block.is_none(), "Esc exits multi-caret");
+        );
+        assert!(app.active().unwrap().editor_state.block.is_some());
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_shortcuts(ctx);
+            },
+        );
+        assert!(
+            app.active().unwrap().editor_state.block.is_none(),
+            "Esc exits multi-caret"
+        );
     }
 
     #[test]
@@ -805,25 +1266,60 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, id) = three_line_app(&ctx);
         let mut frame = 0;
-        for _ in 0..3 { draw_editor(&ctx, &mut app, &mut frame, vec![]); }
+        for _ in 0..3 {
+            draw_editor(&ctx, &mut app, &mut frame, vec![]);
+        }
         let (origin, rows) = block_geometry(&ctx, id);
         let x = origin.x + rows[0].1[1] + 0.5;
         let y0 = origin.y + rows[0].0 + 2.0;
         let y2 = origin.y + rows[2].0 + 2.0;
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerMoved(egui::pos2(x, y0)),
-            egui::Event::PointerButton { pos: egui::pos2(x, y0), button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
-        draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::PointerMoved(egui::pos2(x + 3.0, y2))]);
-        draw_editor(&ctx, &mut app, &mut frame, vec![
-            egui::Event::PointerButton { pos: egui::pos2(x + 3.0, y2), button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
-        ]);
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(x, y0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x, y0),
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerMoved(egui::pos2(x + 3.0, y2))],
+        );
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(x + 3.0, y2),
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
         for ch in ["Z", "Y", "X"] {
-            draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::Text(ch.to_owned())]);
+            draw_editor(
+                &ctx,
+                &mut app,
+                &mut frame,
+                vec![egui::Event::Text(ch.to_owned())],
+            );
         }
-        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("aZYXbcdef\naZYXbcdef\naZYXbcdef"));
-        assert!(app.active().unwrap().editor_state.block.is_some(),
-            "typing keeps the caret column active");
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some("aZYXbcdef\naZYXbcdef\naZYXbcdef")
+        );
+        assert!(
+            app.active().unwrap().editor_state.block.is_some(),
+            "typing keeps the caret column active"
+        );
     }
 
     #[test]
@@ -842,7 +1338,8 @@ mod tests {
             "        color='blue',",
             "        figsize=(10, 5)",
             "    )",
-        ].join("\n");
+        ]
+        .join("\n");
         let mut app = crate::LiteTextApp::default();
         app.new_document();
         app.active_mut().unwrap().draft_text = Some(source.clone());
@@ -851,32 +1348,65 @@ mod tests {
         let mut frame = 0;
         let mut draw = |app: &mut crate::LiteTextApp, events: Vec<egui::Event>| {
             frame += 1;
-            ctx.run(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
-                time: Some(frame as f64 * 0.05),
-                events,
-                ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, crate::Lang::En);
-                });
-            })
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 700.0),
+                    )),
+                    time: Some(frame as f64 * 0.05),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::draft_editor(
+                            ui,
+                            app.active_mut().unwrap(),
+                            &crate::DARK,
+                            false,
+                            crate::Lang::En,
+                        );
+                    });
+                },
+            )
         };
-        for _ in 0..3 { draw(&mut app, vec![]); }
-        let (origin, rows) = ctx.data(|d| {
-            d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new(("block_geometry", id)))
-        }).unwrap();
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let (origin, rows) = ctx
+            .data(|d| {
+                d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new((
+                    "block_geometry",
+                    id,
+                )))
+            })
+            .unwrap();
         // Two points left of the `k` still snap to the boundary before it.
         let start = origin + egui::vec2(rows[1].1[8] - 2.0, rows[1].0 + 2.0);
         let end = origin + egui::vec2(rows[9].1[8] - 2.0, rows[9].0 + 2.0);
-        draw(&mut app, vec![
-            egui::Event::PointerMoved(start),
-            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
         draw(&mut app, vec![egui::Event::PointerMoved(end)]);
-        draw(&mut app, vec![
-            egui::Event::PointerButton { pos: end, button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
-        ]);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
         for ch in ["x", "y", "z"] {
             draw(&mut app, vec![egui::Event::Text(ch.to_owned())]);
         }
@@ -884,22 +1414,37 @@ mod tests {
         let lines: Vec<&str> = updated.split('\n').collect();
         assert_eq!(lines[0], "    ax = df.plot(");
         for line in &lines[1..=9] {
-            assert!(line.starts_with("        xyz"), "line must be prefixed: {line:?}");
+            assert!(
+                line.starts_with("        xyz"),
+                "line must be prefixed: {line:?}"
+            );
         }
-        assert_eq!(lines[1], "        xyzkind='line',",
-            "a caret just left of the word must not leave a gap");
+        assert_eq!(
+            lines[1], "        xyzkind='line',",
+            "a caret just left of the word must not leave a gap"
+        );
         assert_eq!(lines[10], "    )");
-        assert!(app.active().unwrap().editor_state.block.is_some(),
-            "carets remain active after typing");
+        assert!(
+            app.active().unwrap().editor_state.block.is_some(),
+            "carets remain active after typing"
+        );
 
-        draw(&mut app, vec![egui::Event::Key {
-            key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
+        draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
         let after = app.active().unwrap().draft_text.clone().unwrap();
         for line in after.split('\n').skip(1).take(9) {
-            assert!(line.starts_with("        xy") && !line.starts_with("        xyz"),
-                "one Backspace removes one character per line: {line:?}");
+            assert!(
+                line.starts_with("        xy") && !line.starts_with("        xyz"),
+                "one Backspace removes one character per line: {line:?}"
+            );
         }
     }
 
@@ -915,51 +1460,106 @@ mod tests {
         let mut frame = 0;
         let mut draw = |app: &mut crate::LiteTextApp, events: Vec<egui::Event>| {
             frame += 1;
-            ctx.run(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
-                time: Some(frame as f64 * 0.05),
-                events,
-                ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, crate::Lang::En);
-                });
-            })
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    time: Some(frame as f64 * 0.05),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::draft_editor(
+                            ui,
+                            app.active_mut().unwrap(),
+                            &crate::DARK,
+                            false,
+                            crate::Lang::En,
+                        );
+                    });
+                },
+            )
         };
-        for _ in 0..3 { draw(&mut app, vec![]); }
-        let (origin, rows) = ctx.data(|d| {
-            d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new(("block_geometry", id)))
-        }).unwrap();
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let (origin, rows) = ctx
+            .data(|d| {
+                d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new((
+                    "block_geometry",
+                    id,
+                )))
+            })
+            .unwrap();
         let start = origin + egui::vec2(rows[0].1[2] + 0.5, rows[0].0 + 2.0);
         let end = origin + egui::vec2(rows[2].1[5] - 0.1, rows[2].0 + 2.0);
-        draw(&mut app, vec![
-            egui::Event::PointerMoved(start),
-            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
         draw(&mut app, vec![egui::Event::PointerMoved(end)]);
-        draw(&mut app, vec![
-            egui::Event::PointerButton { pos: end, button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
-        ]);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
         let editor_id = egui::Id::new("draft_editor").with(id);
         let cursor = egui::TextEdit::load_state(&ctx, editor_id)
             .and_then(|state| state.cursor.char_range())
             .expect("editor keeps a cursor");
-        assert_eq!(cursor.primary.index, cursor.secondary.index,
-            "middle drag must not create a linear TextEdit selection");
+        assert_eq!(
+            cursor.primary.index, cursor.secondary.index,
+            "middle drag must not create a linear TextEdit selection"
+        );
         let copy = draw(&mut app, vec![egui::Event::Copy]);
-        let copied = copy.platform_output.commands.iter().find_map(|command| match command {
-            egui::OutputCommand::CopyText(text) => Some(text.clone()),
-            _ => None,
-        });
+        let copied = copy
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
         assert_eq!(copied.as_deref(), Some("cde\ncde\ncde"));
-        draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::Text("Z".into())]);
-        assert_eq!(app.active().unwrap().draft_text.as_deref(),
-            Some("abZfgh\nabZfgh\nabZfgh"), "typing replaces every row segment");
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::Text("Z".into())],
+        );
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some("abZfgh\nabZfgh\nabZfgh"),
+            "typing replaces every row segment"
+        );
         assert!(app.active().unwrap().editor_state.caret_active);
         assert!(app.active().unwrap().editor_state.block.is_none());
-        draw_editor(&ctx, &mut app, &mut frame, vec![egui::Event::Text("Y".into())]);
-        assert_eq!(app.active().unwrap().draft_text.as_deref(),
-            Some("abZYfgh\nabZYfgh\nabZYfgh"), "input continues after a block edit");
+        draw_editor(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![egui::Event::Text("Y".into())],
+        );
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some("abZYfgh\nabZYfgh\nabZYfgh"),
+            "input continues after a block edit"
+        );
     }
 
     #[test]
@@ -968,7 +1568,9 @@ mod tests {
         crate::setup_fonts(&ctx);
         let mut app = crate::LiteTextApp::default();
         app.new_document();
-        let body = (0..2000).map(|i| format!("abcdef{i}\n")).collect::<String>();
+        let body = (0..2000)
+            .map(|i| format!("abcdef{i}\n"))
+            .collect::<String>();
         app.active_mut().unwrap().draft_text = Some(body.clone());
         app.active_mut().unwrap().sync_draft();
         let id = app.active_id.unwrap();
@@ -977,44 +1579,91 @@ mod tests {
         let mut frame = 0;
         let mut draw = |app: &mut crate::LiteTextApp, events: Vec<egui::Event>| {
             frame += 1;
-            ctx.run(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
-                time: Some(frame as f64 * 0.05),
-                events,
-                ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, crate::Lang::En);
-                });
-            })
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    time: Some(frame as f64 * 0.05),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::draft_editor(
+                            ui,
+                            app.active_mut().unwrap(),
+                            &crate::DARK,
+                            false,
+                            crate::Lang::En,
+                        );
+                    });
+                },
+            )
         };
-        for _ in 0..3 { draw(&mut app, vec![]); }
-        let (origin, rows) = ctx.data(|d| {
-            d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new(("block_geometry", id)))
-        }).unwrap();
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let (origin, rows) = ctx
+            .data(|d| {
+                d.get_temp::<(egui::Pos2, Vec<(f32, Vec<f32>)>)>(egui::Id::new((
+                    "block_geometry",
+                    id,
+                )))
+            })
+            .unwrap();
         let x = origin.x + rows[0].1[2] + 0.5;
         let y0 = origin.y + rows[0].0 + 2.0;
         let y2 = origin.y + rows[2].0 + 2.0;
-        draw(&mut app, vec![
-            egui::Event::PointerMoved(egui::pos2(x, y0)),
-            egui::Event::PointerButton { pos: egui::pos2(x, y0), button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() },
-        ]);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(x, y0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x, y0),
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
         draw(&mut app, vec![egui::Event::PointerMoved(egui::pos2(x, y2))]);
-        draw(&mut app, vec![
-            egui::Event::PointerButton { pos: egui::pos2(x, y2), button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
-        ]);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(x, y2),
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
         let copy = draw(&mut app, vec![egui::Event::Copy]);
-        let copied = copy.platform_output.commands.iter().find_map(|command| match command {
-            egui::OutputCommand::CopyText(text) => Some(text.clone()),
-            _ => None,
-        });
+        let copied = copy
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
         assert_eq!(copied.as_deref(), Some(""), "carets alone select no text");
-        draw(&mut app, vec![egui::Event::Key {
-            key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
+        draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
         let updated = app.active().unwrap().draft_text.clone().unwrap();
-        assert!(updated.starts_with("abdef0\nabdef1\nabdef2\n"), "{:?}", &updated[..40]);
+        assert!(
+            updated.starts_with("abdef0\nabdef1\nabdef2\n"),
+            "{:?}",
+            &updated[..40]
+        );
     }
 
     #[test]
@@ -1025,7 +1674,10 @@ mod tests {
                 anchor: egui::pos2(0.0, galley.rows[0].rect.top() + 1.0),
                 current: egui::pos2(first_char_end, galley.rows[1].rect.bottom() - 1.0),
             };
-            assert_eq!(char_ranges(galley, block, 100), vec![(100, 101), (105, 106)]);
+            assert_eq!(
+                char_ranges(galley, block, 100),
+                vec![(100, 101), (105, 106)]
+            );
         });
     }
 }

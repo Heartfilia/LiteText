@@ -21,24 +21,57 @@ pub struct MiniLine {
 }
 impl MiniLine {
     pub fn from_chars(chars: impl Iterator<Item = char>) -> Self {
-        let mut indent = 0; let mut text = String::new();
+        let mut indent = 0;
+        let mut text = String::new();
         for ch in chars.take(160) {
-            if text.is_empty() && ch.is_whitespace() { indent += 1; }
-            else if text.chars().count() < 64 { text.push(if ch.is_control() { ' ' } else { ch }); }
-            else { break; }
+            if text.is_empty() && ch.is_whitespace() {
+                indent += 1;
+            } else if text.chars().count() < 64 {
+                text.push(if ch.is_control() { ' ' } else { ch });
+            } else {
+                break;
+            }
         }
-        Self { indent, width: text.chars().count(), text, colors: Vec::new() }
+        Self {
+            indent,
+            width: text.chars().count(),
+            text,
+            colors: Vec::new(),
+        }
     }
-    pub fn from_glyphs(row: &egui::epaint::text::Row, job: &egui::text::LayoutJob, fallback: Color32) -> Self {
+    pub fn from_glyphs(
+        row: &egui::epaint::text::Row,
+        job: &egui::text::LayoutJob,
+        fallback: Color32,
+    ) -> Self {
         let mut sample = Self::default();
         for glyph in row.glyphs.iter().take(160) {
-            if sample.text.is_empty() && glyph.chr.is_whitespace() { sample.indent += 1; continue; }
-            if sample.colors.len() == 64 { break; }
-            let color = job.sections.get(glyph.section_index as usize).map_or(fallback, |s| s.format.color);
-            sample.text.push(if color == Color32::TRANSPARENT { '▪' } else if glyph.chr.is_control() { ' ' } else { glyph.chr });
-            sample.colors.push(if color == Color32::TRANSPARENT { fallback } else { color });
+            if sample.text.is_empty() && glyph.chr.is_whitespace() {
+                sample.indent += 1;
+                continue;
+            }
+            if sample.colors.len() == 64 {
+                break;
+            }
+            let color = job
+                .sections
+                .get(glyph.section_index as usize)
+                .map_or(fallback, |s| s.format.color);
+            sample.text.push(if color == Color32::TRANSPARENT {
+                '▪'
+            } else if glyph.chr.is_control() {
+                ' '
+            } else {
+                glyph.chr
+            });
+            sample.colors.push(if color == Color32::TRANSPARENT {
+                fallback
+            } else {
+                color
+            });
         }
-        sample.width = sample.colors.len(); sample
+        sample.width = sample.colors.len();
+        sample
     }
 }
 
@@ -94,45 +127,63 @@ impl Preview {
         let sample_geometry = Geometry::new(rect, scroll_y, content_height, viewport_height);
         let span_rows = if finite_nonnegative(content_height) > 0.0 {
             ((line_count as f64 * sample_geometry.span_height as f64
-                / finite_nonnegative(content_height) as f64).ceil() as usize).min(line_count)
+                / finite_nonnegative(content_height) as f64)
+                .ceil() as usize)
+                .min(line_count)
         } else {
             line_count
         };
         let span_travel = finite_nonnegative(content_height) - sample_geometry.span_height;
         let start = if span_travel > 0.0 {
             ((line_count.saturating_sub(span_rows) as f64
-                * (sample_geometry.span_start / span_travel) as f64).floor() as usize)
+                * (sample_geometry.span_start / span_travel) as f64)
+                .floor() as usize)
                 .min(line_count.saturating_sub(span_rows))
         } else {
             0
         };
         let end = start + span_rows;
-        ui.ctx().data_mut(|data| data.insert_temp(id.with("minimap_sample_range"), start..end));
-        let persistent = ui.ctx().data(|d| d.get_temp::<bool>(id.with("persistent"))).unwrap_or(false);
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id.with("minimap_sample_range"), start..end));
+        let persistent = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(id.with("persistent")))
+            .unwrap_or(false);
         let (trigger_left, trigger_right) = if self.narrow_trigger {
             (rect.right() - 10.0, rect.right() + 12.0)
         } else {
             (rect.left() - 18.0, rect.right() + 18.0)
         };
-        let hover_in = ui.input(|input| input.pointer.hover_pos().is_some_and(|pos|
-            pos.x >= trigger_left && pos.x <= trigger_right
-                && pos.y >= rect.top() && pos.y <= rect.bottom()));
+        let hover_in = ui.input(|input| {
+            input.pointer.hover_pos().is_some_and(|pos| {
+                pos.x >= trigger_left
+                    && pos.x <= trigger_right
+                    && pos.y >= rect.top()
+                    && pos.y <= rect.bottom()
+            })
+        });
         let now = ui.input(|input| input.time);
         let dwell_key = id.with("minimap_dwell");
         let dwell_ok = if !hover_in || persistent {
-            if !hover_in { ui.ctx().data_mut(|data| data.remove::<f64>(dwell_key)); }
+            if !hover_in {
+                ui.ctx().data_mut(|data| data.remove::<f64>(dwell_key));
+            }
             persistent
         } else {
             let start = ui.ctx().data(|data| data.get_temp::<f64>(dwell_key));
             match start {
                 Some(start) if now - start >= 0.35 => true,
                 Some(start) => {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((0.35 - (now - start)).max(0.01)));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs_f64(
+                            (0.35 - (now - start)).max(0.01),
+                        ));
                     false
                 }
                 None => {
                     ui.ctx().data_mut(|data| data.insert_temp(dwell_key, now));
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(350));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(350));
                     false
                 }
             }
@@ -141,8 +192,13 @@ impl Preview {
         let selecting = ui.input(|input| input.pointer.any_down());
         let dragging = self.grab_offset.is_some() && ui.input(|input| input.pointer.primary_down());
         let pointer_near = persistent || (dwell_ok && !selecting) || dragging;
-        let progress = ui.ctx().animate_bool_with_time(id.with("minimap_reveal"), pointer_near || dragging, 0.18);
-        ui.ctx().data_mut(|data| data.insert_temp(id.with("minimap_visibility"), progress));
+        let progress = ui.ctx().animate_bool_with_time(
+            id.with("minimap_reveal"),
+            pointer_near || dragging,
+            0.18,
+        );
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id.with("minimap_visibility"), progress));
         let clip = rect;
         let rect = rect.translate(Vec2::new(rect.width() * (1.0 - progress), 0.0));
         let geometry = Geometry::new(rect, scroll_y, content_height, viewport_height);
@@ -150,8 +206,13 @@ impl Preview {
             data.insert_temp(id.with("minimap_rect"), clip);
             data.insert_temp(id.with("minimap_thumb"), geometry.thumb);
         });
-        if progress <= 0.001 { self.grab_offset = None; return None; }
-        let rows = span_rows.min(MAX_ROWS).min((rect.height() / MINI_ROW_HEIGHT).floor().max(1.0) as usize);
+        if progress <= 0.001 {
+            self.grab_offset = None;
+            return None;
+        }
+        let rows = span_rows
+            .min(MAX_ROWS)
+            .min((rect.height() / MINI_ROW_HEIGHT).floor().max(1.0) as usize);
         let key = (id, start, end, rows);
         if self.cache_key != Some(key) {
             self.cache.clear();
@@ -159,8 +220,9 @@ impl Preview {
                 let index = if rows <= 1 {
                     start
                 } else {
-                    start + ((row as u128 * span_rows.saturating_sub(1) as u128) / (rows - 1) as u128)
-                        as usize
+                    start
+                        + ((row as u128 * span_rows.saturating_sub(1) as u128) / (rows - 1) as u128)
+                            as usize
                 };
                 self.cache.push(sample(index));
             }
@@ -189,19 +251,19 @@ impl Preview {
                     && geometry.max_scroll > 0.0
                     && let Some(pointer) = response.interact_pointer_pos()
                 {
-                        let offset = *self.grab_offset.get_or_insert_with(|| {
-                            // Use press origin so crossing the drag threshold does not
-                            // shift the grabbed point within the viewport box.
-                            let origin = overlay
-                                .input(|i| i.pointer.press_origin())
-                                .unwrap_or(pointer);
-                            if geometry.thumb.contains(origin) {
-                                origin.y - geometry.thumb.top()
-                            } else {
-                                geometry.thumb.height() * 0.5
-                            }
-                        });
-                        target = Some(geometry.scroll_at(pointer.y, offset));
+                    let offset = *self.grab_offset.get_or_insert_with(|| {
+                        // Use press origin so crossing the drag threshold does not
+                        // shift the grabbed point within the viewport box.
+                        let origin = overlay
+                            .input(|i| i.pointer.press_origin())
+                            .unwrap_or(pointer);
+                        if geometry.thumb.contains(origin) {
+                            origin.y - geometry.thumb.top()
+                        } else {
+                            geometry.thumb.height() * 0.5
+                        }
+                    });
+                    target = Some(geometry.scroll_at(pointer.y, offset));
                 }
                 let painter = overlay.painter().with_clip_rect(area.intersect(clip));
                 // Light canvases need stronger translucent ink; keep dark previews subdued.
@@ -222,10 +284,15 @@ impl Preview {
                         job.wrap.max_width = f32::INFINITY;
                         for (index, ch) in line.text.chars().enumerate() {
                             let color = line.colors.get(index).copied().unwrap_or(pal.text_main);
-                            job.append(&ch.to_string(), 0.0, egui::TextFormat {
-                                font_id: egui::FontId::monospace(MINI_FONT_SIZE),
-                                color: alpha(color, (text_opacity * progress) as u8), ..Default::default()
-                            });
+                            job.append(
+                                &ch.to_string(),
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::monospace(MINI_FONT_SIZE),
+                                    color: alpha(color, (text_opacity * progress) as u8),
+                                    ..Default::default()
+                                },
+                            );
                         }
                         let galley = painter.layout_job(job);
                         painter.galley(Pos2::new(x, y - MINI_FONT_SIZE * 0.5), galley, ink);
@@ -240,12 +307,27 @@ impl Preview {
                     painter.rect_filled(
                         geometry.thumb,
                         2.0,
-                        alpha(pal.text_faint, ((if !pal.dark { 20.0 } else if active { 12.0 } else { 7.0 }) * progress) as u8),
+                        alpha(
+                            pal.text_faint,
+                            ((if !pal.dark {
+                                20.0
+                            } else if active {
+                                12.0
+                            } else {
+                                7.0
+                            }) * progress) as u8,
+                        ),
                     );
                     painter.rect_stroke(
                         geometry.thumb,
                         2.0,
-                        Stroke::new(1.0_f32, alpha(pal.text_faint, ((if pal.dark { 38.0 } else { 80.0 }) * progress) as u8)),
+                        Stroke::new(
+                            1.0_f32,
+                            alpha(
+                                pal.text_faint,
+                                ((if pal.dark { 38.0 } else { 80.0 }) * progress) as u8,
+                            ),
+                        ),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -327,16 +409,26 @@ mod tests {
     #[test]
     fn miniature_reuses_syntax_foregrounds_without_revealing_concealed_text() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
-            let mut job = egui::text::LayoutJob::default();
-            job.append("let ", 0.0, egui::TextFormat::simple(egui::FontId::monospace(14.0), egui::Color32::RED));
-            job.append("secret", 0.0, egui::TextFormat::simple(egui::FontId::monospace(14.0), Color32::TRANSPARENT));
-            let galley = ui.fonts(|fonts| fonts.layout_job(job));
-            let sample = MiniLine::from_glyphs(&galley.rows[0], &galley.job, Color32::WHITE);
-            assert_eq!(sample.text, "let ▪▪▪▪▪▪");
-            assert_eq!(sample.colors[0], Color32::RED);
-            assert_eq!(sample.colors[4], Color32::WHITE);
-        }); });
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    "let ",
+                    0.0,
+                    egui::TextFormat::simple(egui::FontId::monospace(14.0), egui::Color32::RED),
+                );
+                job.append(
+                    "secret",
+                    0.0,
+                    egui::TextFormat::simple(egui::FontId::monospace(14.0), Color32::TRANSPARENT),
+                );
+                let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                let sample = MiniLine::from_glyphs(&galley.rows[0], &galley.job, Color32::WHITE);
+                assert_eq!(sample.text, "let ▪▪▪▪▪▪");
+                assert_eq!(sample.colors[0], Color32::RED);
+                assert_eq!(sample.colors[4], Color32::WHITE);
+            });
+        });
     }
 
     fn assert_theme_text_shapes(pal: &Palette, text_alpha: u8, outline_alpha: u8, fill_alpha: u8) {
@@ -344,31 +436,60 @@ mod tests {
         let id = Id::new("theme-minimap");
         ctx.data_mut(|data| data.insert_temp(id.with("persistent"), true));
         let mut preview = Preview::default();
-        let syntax = [Color32::from_rgb(190, 60, 90), Color32::from_rgb(40, 100, 190)];
-        let mut draw = |hover: bool| ctx.run(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))),
-            time: Some(ctx.input(|input| input.time) + 0.05),
-            events: vec![egui::Event::PointerMoved(if hover { rect().center() } else { Pos2::ZERO })],
-            ..Default::default()
-        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
-            let mut job = egui::text::LayoutJob::default();
-            for (ch, color) in ["l", "e"].into_iter().zip(syntax) {
-                job.append(ch, 0.0, egui::TextFormat::simple(egui::FontId::monospace(14.0), color));
-            }
-            let galley = ui.fonts(|fonts| fonts.layout_job(job));
-            let highlighted = MiniLine::from_glyphs(&galley.rows[0], &galley.job, pal.text_main);
-            preview.show(ui, id, rect(), 1000, 400.0, 1000.0, 200.0, pal, |index| {
-                if index % 2 == 0 { highlighted.clone() } else { MiniLine::from_chars("plain".chars()) }
-            });
-        }); });
-        for _ in 0..8 { let _ = draw(false); }
+        let syntax = [
+            Color32::from_rgb(190, 60, 90),
+            Color32::from_rgb(40, 100, 190),
+        ];
+        let mut draw = |hover: bool| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))),
+                    time: Some(ctx.input(|input| input.time) + 0.05),
+                    events: vec![egui::Event::PointerMoved(if hover {
+                        rect().center()
+                    } else {
+                        Pos2::ZERO
+                    })],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut job = egui::text::LayoutJob::default();
+                        for (ch, color) in ["l", "e"].into_iter().zip(syntax) {
+                            job.append(
+                                ch,
+                                0.0,
+                                egui::TextFormat::simple(egui::FontId::monospace(14.0), color),
+                            );
+                        }
+                        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                        let highlighted =
+                            MiniLine::from_glyphs(&galley.rows[0], &galley.job, pal.text_main);
+                        preview.show(ui, id, rect(), 1000, 400.0, 1000.0, 200.0, pal, |index| {
+                            if index % 2 == 0 {
+                                highlighted.clone()
+                            } else {
+                                MiniLine::from_chars("plain".chars())
+                            }
+                        });
+                    });
+                },
+            )
+        };
+        for _ in 0..8 {
+            let _ = draw(false);
+        }
         for hover in [false, true] {
             // Fully revealed persistent previews must not brighten abruptly on hover.
             let output = draw(hover);
-            let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text),
-                _ => None,
-            }).collect();
+            let texts: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
             assert!(!texts.is_empty(), "exercise actual miniature TextShapes");
             let mut syntax_count = 0;
             let mut plain_count = 0;
@@ -377,31 +498,75 @@ mod tests {
             for text in texts {
                 assert_eq!(text.fallback_color, alpha(pal.text_main, text_alpha));
                 let expected: Vec<_> = match text.galley.text() {
-                    "le" => { syntax_count += 1; syntax.map(|color| alpha(color, text_alpha)).to_vec() }
-                    "plain" => { plain_count += 1; vec![alpha(pal.text_main, text_alpha)] }
+                    "le" => {
+                        syntax_count += 1;
+                        syntax.map(|color| alpha(color, text_alpha)).to_vec()
+                    }
+                    "plain" => {
+                        plain_count += 1;
+                        vec![alpha(pal.text_main, text_alpha)]
+                    }
                     other => panic!("unexpected miniature text: {other}"),
                 };
-                assert_eq!(text.galley.job.sections.iter().map(|section| section.format.color).collect::<Vec<_>>(),
-                    if expected.len() == 1 { vec![expected[0]; 5] } else { expected.clone() });
-                for vertex in text.galley.rows.iter().flat_map(|row| &row.visuals.mesh.vertices) {
-                    assert!(expected.contains(&vertex.color), "real glyph mesh must retain tinted syntax colors");
+                assert_eq!(
+                    text.galley
+                        .job
+                        .sections
+                        .iter()
+                        .map(|section| section.format.color)
+                        .collect::<Vec<_>>(),
+                    if expected.len() == 1 {
+                        vec![expected[0]; 5]
+                    } else {
+                        expected.clone()
+                    }
+                );
+                for vertex in text
+                    .galley
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.visuals.mesh.vertices)
+                {
+                    assert!(
+                        expected.contains(&vertex.color),
+                        "real glyph mesh must retain tinted syntax colors"
+                    );
                     vertex_count += 1;
                     opaque_vertices += usize::from(vertex.color.a() == 255);
                 }
             }
             assert!(syntax_count > 0 && plain_count > 0);
-            assert!(vertex_count > 0, "measure rendered glyphs, not only layout metadata");
+            assert!(
+                vertex_count > 0,
+                "measure rendered glyphs, not only layout metadata"
+            );
             let opaque_ratio = opaque_vertices as f32 / vertex_count as f32;
             assert_eq!(opaque_ratio, 0.0, "minimap glyphs must remain translucent");
             let thumb_rect = Geometry::new(rect(), 400.0, 1000.0, 200.0).thumb;
-            let thumb_shapes: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Rect(shape) if shape.rect == thumb_rect => Some(shape),
-                _ => None,
-            }).collect();
+            let thumb_shapes: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(shape) if shape.rect == thumb_rect => Some(shape),
+                    _ => None,
+                })
+                .collect();
             let expected_fill = if pal.dark && hover { 12 } else { fill_alpha };
-            assert!(thumb_shapes.iter().any(|shape| shape.fill == alpha(pal.text_faint, expected_fill)));
-            assert!(thumb_shapes.iter().any(|shape| shape.stroke.color == alpha(pal.text_faint, outline_alpha)));
-            assert!(thumb_shapes.iter().all(|shape| shape.fill.a() < 255 && shape.stroke.color.a() < 255));
+            assert!(
+                thumb_shapes
+                    .iter()
+                    .any(|shape| shape.fill == alpha(pal.text_faint, expected_fill))
+            );
+            assert!(
+                thumb_shapes
+                    .iter()
+                    .any(|shape| shape.stroke.color == alpha(pal.text_faint, outline_alpha))
+            );
+            assert!(
+                thumb_shapes
+                    .iter()
+                    .all(|shape| shape.fill.a() < 255 && shape.stroke.color.a() < 255)
+            );
         }
     }
 
@@ -421,20 +586,46 @@ mod tests {
         let sample = MiniLine::from_chars("    let 中文 = example();".chars());
         assert_eq!(sample.indent, 4);
         assert_eq!(sample.text, "let 中文 = example();");
-        assert_eq!(MiniLine::from_chars("x".repeat(10000).chars()).text.len(), 64);
+        assert_eq!(
+            MiniLine::from_chars("x".repeat(10000).chars()).text.len(),
+            64
+        );
     }
 
     #[test]
     fn single_screen_content_keeps_compact_preview_height() {
         let ctx = egui::Context::default();
-        let mut preview = Preview::default(); let id = Id::new("short-minimap");
-        let _ = ctx.run(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0,600.0))), ..Default::default()
-        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
-            preview.show(ui, id, Rect::from_min_size(Pos2::new(700.0,10.0), Vec2::new(WIDTH,580.0)),
-                4, 0.0, 580.0, 580.0, &crate::DARK, |_| MiniLine { indent: 0, width: 12, text: String::new(), colors: Vec::new() });
-        }); });
-        let rect = ctx.data(|d| d.get_temp::<Rect>(id.with("minimap_rect"))).unwrap();
+        let mut preview = Preview::default();
+        let id = Id::new("short-minimap");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    preview.show(
+                        ui,
+                        id,
+                        Rect::from_min_size(Pos2::new(700.0, 10.0), Vec2::new(WIDTH, 580.0)),
+                        4,
+                        0.0,
+                        580.0,
+                        580.0,
+                        &crate::DARK,
+                        |_| MiniLine {
+                            indent: 0,
+                            width: 12,
+                            text: String::new(),
+                            colors: Vec::new(),
+                        },
+                    );
+                });
+            },
+        );
+        let rect = ctx
+            .data(|d| d.get_temp::<Rect>(id.with("minimap_rect")))
+            .unwrap();
         assert_eq!(rect.height(), 28.0);
         assert_eq!(rect.top(), 10.0);
     }
@@ -510,13 +701,21 @@ mod tests {
 
     fn reveal(ctx: &egui::Context, preview: &mut Preview, count: usize, samples: &mut usize) {
         for _ in 0..18 {
-            frame(ctx, preview, 400.0, vec![egui::Event::PointerMoved(rect().center())], count, samples);
+            frame(
+                ctx,
+                preview,
+                400.0,
+                vec![egui::Event::PointerMoved(rect().center())],
+                count,
+                samples,
+            );
         }
         assert_eq!(visibility(ctx), 1.0);
     }
 
     fn visibility(ctx: &egui::Context) -> f32 {
-        ctx.data(|data| data.get_temp(Id::new("test").with("minimap_visibility"))).unwrap()
+        ctx.data(|data| data.get_temp(Id::new("test").with("minimap_visibility")))
+            .unwrap()
     }
 
     fn button(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
@@ -601,12 +800,21 @@ mod tests {
         let center = rect().center();
         let press = vec![
             egui::Event::PointerMoved(center),
-            egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
         ];
         for _ in 0..16 {
             frame(&ctx, &mut preview, 400.0, press.clone(), 1000, &mut samples);
         }
-        assert_eq!(visibility(&ctx), 0.0, "dragging a selection must not raise the preview");
+        assert_eq!(
+            visibility(&ctx),
+            0.0,
+            "dragging a selection must not raise the preview"
+        );
     }
 
     #[test]
@@ -621,20 +829,40 @@ mod tests {
         let max_scroll = content - viewport;
         let mut run = |scroll, events| {
             let mut target = None;
-            let _ = ctx.run(egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))),
-                time: Some(ctx.input(|input| input.time) + 0.05),
-                events,
-                ..Default::default()
-            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
-                target = preview.show(ui, id, rect(), count, scroll, content, viewport,
-                    &crate::DARK, |index| {
-                        sampled.push(index);
-                        MiniLine::default()
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))),
+                    time: Some(ctx.input(|input| input.time) + 0.05),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        target = preview.show(
+                            ui,
+                            id,
+                            rect(),
+                            count,
+                            scroll,
+                            content,
+                            viewport,
+                            &crate::DARK,
+                            |index| {
+                                sampled.push(index);
+                                MiniLine::default()
+                            },
+                        );
                     });
-            }); });
-            let range = ctx.data(|data| data.get_temp::<std::ops::Range<usize>>(id.with("minimap_sample_range"))).unwrap();
-            let thumb = ctx.data(|data| data.get_temp::<Rect>(id.with("minimap_thumb"))).unwrap();
+                },
+            );
+            let range = ctx
+                .data(|data| {
+                    data.get_temp::<std::ops::Range<usize>>(id.with("minimap_sample_range"))
+                })
+                .unwrap();
+            let thumb = ctx
+                .data(|data| data.get_temp::<Rect>(id.with("minimap_thumb")))
+                .unwrap();
             (target, range, thumb)
         };
         let (_, first, thumb) = run(0.0, vec![]);
@@ -655,19 +883,41 @@ mod tests {
         }
         let pos = Pos2::new(240.0, rect().top() + 7.0);
         assert_eq!(run(0.0, button(pos, true)).0, Some(0.0));
-        let dragged = run(0.0, vec![egui::Event::PointerMoved(Pos2::new(pos.x, 117.0))]).0.unwrap();
+        let dragged = run(
+            0.0,
+            vec![egui::Event::PointerMoved(Pos2::new(pos.x, 117.0))],
+        )
+        .0
+        .unwrap();
         let (_, moving, moving_thumb) = run(dragged, vec![]);
         assert!(moving.start > first.start && moving.start < end.start);
         assert_eq!(moving.len(), first.len());
         assert_eq!(moving_thumb.height(), thumb.height());
         assert!((moving_thumb.top() - 110.0).abs() < 0.1);
-        assert_eq!(run(dragged, vec![egui::Event::PointerMoved(Pos2::new(pos.x, 500.0))]).0, Some(max_scroll));
+        assert_eq!(
+            run(
+                dragged,
+                vec![egui::Event::PointerMoved(Pos2::new(pos.x, 500.0))]
+            )
+            .0,
+            Some(max_scroll)
+        );
         let (_, bottom, _) = run(max_scroll, vec![]);
         assert_eq!(bottom.end, count);
-        assert_eq!(run(max_scroll, vec![egui::Event::PointerMoved(Pos2::new(pos.x, 0.0))]).0, Some(0.0));
+        assert_eq!(
+            run(
+                max_scroll,
+                vec![egui::Event::PointerMoved(Pos2::new(pos.x, 0.0))]
+            )
+            .0,
+            Some(0.0)
+        );
         assert_eq!(sampled.last(), Some(&(count - 1)));
         assert!(sampled.iter().all(|&index| index < count));
-        assert_eq!(Geometry::new(rect(), 0.0, 1e12, viewport).thumb.height(), thumb.height());
+        assert_eq!(
+            Geometry::new(rect(), 0.0, 1e12, viewport).thumb.height(),
+            thumb.height()
+        );
     }
 
     #[test]
@@ -678,48 +928,116 @@ mod tests {
         let (_, idle) = frame_output(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples);
         assert_eq!(visibility(&ctx), 0.0);
         assert_eq!(samples, 0, "hidden preview must not warm its cache");
-        assert!(!idle.shapes.iter().any(|shape| matches!(shape.shape, egui::Shape::LineSegment { .. })));
-        let track = ctx.data(|data| data.get_temp::<Rect>(Id::new("test").with("minimap_rect"))).unwrap();
+        assert!(
+            !idle
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape.shape, egui::Shape::LineSegment { .. }))
+        );
+        let track = ctx
+            .data(|data| data.get_temp::<Rect>(Id::new("test").with("minimap_rect")))
+            .unwrap();
         // The reveal waits for hover intent, so the first frames stay hidden.
         for _ in 0..4 {
-            frame(&ctx, &mut preview, 400.0, vec![egui::Event::PointerMoved(rect().center())], 1000, &mut samples);
+            frame(
+                &ctx,
+                &mut preview,
+                400.0,
+                vec![egui::Event::PointerMoved(rect().center())],
+                1000,
+                &mut samples,
+            );
         }
-        assert_eq!(visibility(&ctx), 0.0, "hover dwell must complete before revealing");
+        assert_eq!(
+            visibility(&ctx),
+            0.0,
+            "hover dwell must complete before revealing"
+        );
         for _ in 0..12 {
-            frame(&ctx, &mut preview, 400.0, vec![egui::Event::PointerMoved(rect().center())], 1000, &mut samples);
+            frame(
+                &ctx,
+                &mut preview,
+                400.0,
+                vec![egui::Event::PointerMoved(rect().center())],
+                1000,
+                &mut samples,
+            );
             if visibility(&ctx) > 0.0 {
                 break;
             }
         }
         assert!(visibility(&ctx) > 0.0 && visibility(&ctx) < 1.0);
-        assert_eq!(samples, (rect().height() / MINI_ROW_HEIGHT) as usize,
-            "sampling starts during hover reveal, not only once fully visible");
+        assert_eq!(
+            samples,
+            (rect().height() / MINI_ROW_HEIGHT) as usize,
+            "sampling starts during hover reveal, not only once fully visible"
+        );
         reveal(&ctx, &mut preview, 1000, &mut samples);
         let (_, visible) = frame_output(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples);
-        assert_eq!(ctx.data(|data| data.get_temp::<Rect>(Id::new("test").with("minimap_rect"))).unwrap(), track);
-        let strokes: Vec<_> = visible.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::LineSegment { stroke, .. } => Some(stroke),
-            _ => None,
-        }).collect();
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<Rect>(Id::new("test").with("minimap_rect")))
+                .unwrap(),
+            track
+        );
+        let strokes: Vec<_> = visible
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::LineSegment { stroke, .. } => Some(stroke),
+                _ => None,
+            })
+            .collect();
         assert_eq!(strokes.len(), (rect().height() / MINI_ROW_HEIGHT) as usize);
-        assert!(strokes.iter().all(|stroke| stroke.color == alpha(crate::DARK.text_main, 24)));
-        let thumb = visible.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Rect(shape) if shape.rect == Geometry::new(rect(), 400.0, 1000.0, 200.0).thumb
-                && shape.stroke.width > 0.0 => Some(shape),
-            _ => None,
-        }).expect("viewport outline");
+        assert!(
+            strokes
+                .iter()
+                .all(|stroke| stroke.color == alpha(crate::DARK.text_main, 24))
+        );
+        let thumb = visible
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(shape)
+                    if shape.rect == Geometry::new(rect(), 400.0, 1000.0, 200.0).thumb
+                        && shape.stroke.width > 0.0 =>
+                {
+                    Some(shape)
+                }
+                _ => None,
+            })
+            .expect("viewport outline");
         assert_eq!(thumb.stroke.color, alpha(crate::DARK.text_faint, 38));
-        assert!(visible.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::Rect(shape) if shape.rect.intersects(rect()) => Some(shape),
-            _ => None,
-        }).all(|shape| shape.fill.a() <= 12 || !rect().contains_rect(shape.rect)));
-        frame(&ctx, &mut preview, 400.0, vec![egui::Event::PointerGone], 1000, &mut samples);
+        assert!(
+            visible
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(shape) if shape.rect.intersects(rect()) => Some(shape),
+                    _ => None,
+                })
+                .all(|shape| shape.fill.a() <= 12 || !rect().contains_rect(shape.rect))
+        );
+        frame(
+            &ctx,
+            &mut preview,
+            400.0,
+            vec![egui::Event::PointerGone],
+            1000,
+            &mut samples,
+        );
         frame(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples);
         assert!(visibility(&ctx) > 0.0 && visibility(&ctx) < 1.0);
-        for _ in 0..8 { frame(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples); }
+        for _ in 0..8 {
+            frame(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples);
+        }
         let (_, hidden) = frame_output(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples);
         assert_eq!(visibility(&ctx), 0.0);
-        assert!(!hidden.shapes.iter().any(|shape| matches!(shape.shape, egui::Shape::LineSegment { .. })));
+        assert!(
+            !hidden
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape.shape, egui::Shape::LineSegment { .. }))
+        );
         assert_eq!(samples, (rect().height() / MINI_ROW_HEIGHT) as usize);
     }
 
@@ -744,7 +1062,14 @@ mod tests {
         reveal(&ctx, &mut preview, 4000, &mut samples);
         assert_eq!(samples, rows, "first reveal fills the cache exactly once");
 
-        frame(&ctx, &mut preview, 400.0, vec![egui::Event::PointerGone], 4000, &mut samples);
+        frame(
+            &ctx,
+            &mut preview,
+            400.0,
+            vec![egui::Event::PointerGone],
+            4000,
+            &mut samples,
+        );
         for _ in 0..8 {
             frame(&ctx, &mut preview, 400.0, vec![], 4000, &mut samples);
         }
@@ -760,13 +1085,24 @@ mod tests {
             assert!(preview.cache_key.is_none());
         }
         reveal(&ctx, &mut preview, 4000, &mut samples);
-        assert_eq!(samples, rows * 2, "reveal refreshes invalidated data only once");
+        assert_eq!(
+            samples,
+            rows * 2,
+            "reveal refreshes invalidated data only once"
+        );
         for _ in 0..4 {
             frame(&ctx, &mut preview, 400.0, vec![], 4000, &mut samples);
         }
         assert_eq!(samples, rows * 2, "visible cache hits must not resample");
 
-        frame(&ctx, &mut preview, 400.0, vec![egui::Event::PointerGone], 4000, &mut samples);
+        frame(
+            &ctx,
+            &mut preview,
+            400.0,
+            vec![egui::Event::PointerGone],
+            4000,
+            &mut samples,
+        );
         for _ in 0..8 {
             frame(&ctx, &mut preview, 400.0, vec![], 4000, &mut samples);
         }
@@ -774,7 +1110,11 @@ mod tests {
         for count in [5000, 6000, 7000] {
             preview.invalidate();
             frame(&ctx, &mut preview, 0.0, vec![], count, &mut samples);
-            assert_eq!(samples, rows * 2, "hidden edits after leaving must not sample");
+            assert_eq!(
+                samples,
+                rows * 2,
+                "hidden edits after leaving must not sample"
+            );
         }
     }
 

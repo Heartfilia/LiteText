@@ -6,23 +6,61 @@ use eframe::egui;
 fn long_dropdown_stays_on_screen_and_scrolls_to_last_option() {
     let ctx = egui::Context::default();
     let id = egui::Id::new("long-theme-list-test");
-    let render = |events| ctx.run(egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0,420.0))), events,
-        ..Default::default()
-    }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
-        crate::dropdown(ui, &DARK, id, "Theme 0".into(), (0..25).map(|i| (format!("Theme {i}"), i)).collect(), 230.0);
-    }); });
-    render(vec![]); ctx.memory_mut(|m| m.open_popup(id));
-    for _ in 0..4 { render(vec![]); }
-    let viewport = ctx.data(|d| d.get_temp::<egui::Rect>(id.with("options_viewport"))).unwrap();
+    let render = |events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 420.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::dropdown(
+                        ui,
+                        &DARK,
+                        id,
+                        "Theme 0".into(),
+                        (0..25).map(|i| (format!("Theme {i}"), i)).collect(),
+                        230.0,
+                    );
+                });
+            },
+        )
+    };
+    render(vec![]);
+    ctx.memory_mut(|m| m.open_popup(id));
+    for _ in 0..4 {
+        render(vec![]);
+    }
+    let viewport = ctx
+        .data(|d| d.get_temp::<egui::Rect>(id.with("options_viewport")))
+        .unwrap();
     assert!(viewport.top() >= 0.0 && viewport.bottom() <= 420.0);
-    assert!((290.0..=301.0).contains(&viewport.height()), "long selector must show multiple rows: {viewport:?}");
-    render(vec![egui::Event::PointerMoved(viewport.center()), egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -2000.0), modifiers: Default::default(),
-    }]);
-    for _ in 0..30 { render(vec![]); }
-    let last = ctx.data(|d| d.get_temp::<egui::Rect>(id.with(("option_rect", "Theme 24")))).unwrap();
-    assert!(viewport.intersects(last), "last option must be reachable: {last:?} / {viewport:?}");
+    assert!(
+        (290.0..=301.0).contains(&viewport.height()),
+        "long selector must show multiple rows: {viewport:?}"
+    );
+    render(vec![
+        egui::Event::PointerMoved(viewport.center()),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            modifiers: Default::default(),
+        },
+    ]);
+    for _ in 0..30 {
+        render(vec![]);
+    }
+    let last = ctx
+        .data(|d| d.get_temp::<egui::Rect>(id.with(("option_rect", "Theme 24"))))
+        .unwrap();
+    assert!(
+        viewport.intersects(last),
+        "last option must be reachable: {last:?} / {viewport:?}"
+    );
 }
 
 #[test]
@@ -30,22 +68,37 @@ fn general_and_terminal_selectors_share_width_and_centered_values() {
     for pal in [&DARK, &LIGHT] {
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
-        let mut app = LiteTextApp { show_settings: true, ..Default::default() };
-        for _ in 0..3 { draw(&ctx, &mut app, pal, vec![]); }
+        let mut app = LiteTextApp {
+            show_settings: true,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            draw(&ctx, &mut app, pal, vec![]);
+        }
         let output = draw(&ctx, &mut app, pal, vec![]);
         for (id, label) in [
             ("settings_lang", app.lang.native_name()),
             ("settings_tab_layout", "垂直"),
             ("settings_terminal", "系统默认"),
         ] {
-            let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with("button_rect"))).unwrap();
+            let rect = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with("button_rect")))
+                .unwrap();
             assert_eq!(rect.width(), crate::SETTINGS_SELECT_WIDTH);
-            let text_center = output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label =>
-                    Some(text.pos.x + text.galley.size().x * 0.5),
-                _ => None,
-            }).unwrap();
-            assert!((text_center - rect.center().x).abs() < 0.1, "{id}: {text_center} / {rect:?}");
+            let text_center = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos.x + text.galley.size().x * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                (text_center - rect.center().x).abs() < 0.1,
+                "{id}: {text_center} / {rect:?}"
+            );
         }
     }
 }
@@ -220,14 +273,27 @@ fn language_popup_and_selected_row_are_opaque_from_the_first_painted_frame() {
 fn general_rows_share_one_uniform_gap() {
     let ctx = egui::Context::default();
     crate::setup_fonts(&ctx);
-    let mut app = LiteTextApp { lang: Lang::ZhCn, show_settings: true, ..Default::default() };
+    let mut app = LiteTextApp {
+        lang: Lang::ZhCn,
+        show_settings: true,
+        ..Default::default()
+    };
     let mut output = draw(&ctx, &mut app, &DARK, vec![]);
-    for _ in 0..3 { output = draw(&ctx, &mut app, &DARK, vec![]); }
+    for _ in 0..3 {
+        output = draw(&ctx, &mut app, &DARK, vec![]);
+    }
     let labels = [
-        "界面语言", "标签栏排布", "预览视图常驻", "启动时恢复上次会话",
-        "本地文件改动自动保存", "撤销步数",
+        "界面语言",
+        "标签栏排布",
+        "预览视图常驻",
+        "启动时恢复上次会话",
+        "本地文件改动自动保存",
+        "撤销步数",
     ];
-    let mut ys: Vec<f32> = labels.iter().map(|label| option_text(&output, label).y).collect();
+    let mut ys: Vec<f32> = labels
+        .iter()
+        .map(|label| option_text(&output, label).y)
+        .collect();
     ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let gaps: Vec<f32> = ys.windows(2).map(|pair| pair[1] - pair[0]).collect();
     let min = gaps.iter().copied().fold(f32::INFINITY, f32::min);
@@ -240,16 +306,35 @@ fn general_rows_share_one_uniform_gap() {
 fn general_page_toggles_preview_persistence_and_startup_restore() {
     let ctx = egui::Context::default();
     crate::setup_fonts(&ctx);
-    let mut app = LiteTextApp { lang: Lang::ZhCn, show_settings: true, ..Default::default() };
-    for _ in 0..3 { draw(&ctx, &mut app, &DARK, vec![]); }
-    for (id, next) in [("settings_minimap_persistent", true), ("settings_restore_session", false)] {
-        let chip = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with("button_rect"))).unwrap();
+    let mut app = LiteTextApp {
+        lang: Lang::ZhCn,
+        show_settings: true,
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        draw(&ctx, &mut app, &DARK, vec![]);
+    }
+    for (id, next) in [
+        ("settings_minimap_persistent", true),
+        ("settings_restore_session", false),
+    ] {
+        let chip = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with("button_rect")))
+            .unwrap();
         click(&ctx, &mut app, &DARK, chip.center());
-        for _ in 0..3 { draw(&ctx, &mut app, &DARK, vec![]); }
+        for _ in 0..3 {
+            draw(&ctx, &mut app, &DARK, vec![]);
+        }
         let wanted = if next { "是" } else { "否" };
-        let option = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with(("option_rect", wanted)))).unwrap();
+        let option = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with(("option_rect", wanted))))
+            .unwrap();
         click(&ctx, &mut app, &DARK, option.center());
-        let actual = if id == "settings_minimap_persistent" { app.minimap_persistent } else { app.restore_session_on_startup };
+        let actual = if id == "settings_minimap_persistent" {
+            app.minimap_persistent
+        } else {
+            app.restore_session_on_startup
+        };
         assert_eq!(actual, next, "{id} must switch to the picked value");
     }
 }
@@ -290,38 +375,46 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
         output = draw(&ctx, &mut app, &DARK, vec![]);
     }
     // Rows are taller now; scroll the card so the font entry is clickable.
-    let home = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect"))).unwrap();
+    let home = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
+        .unwrap();
     for _ in 0..4 {
-        output = draw(&ctx, &mut app, &DARK, vec![
-            egui::Event::PointerMoved(home.center()),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0.0, -300.0),
-                modifiers: Default::default(),
-            },
-        ]);
+        output = draw(
+            &ctx,
+            &mut app,
+            &DARK,
+            vec![
+                egui::Event::PointerMoved(home.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -300.0),
+                    modifiers: Default::default(),
+                },
+            ],
+        );
     }
     let entry = option_text(&output, "工作区字体    ›");
     let _ = click(&ctx, &mut app, &DARK, entry);
     assert!(app.font_page && !app.shortcuts_page && !app.workspace_theme_page);
     let output = draw(&ctx, &mut app, &DARK, vec![]);
-    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
-        if t.galley.text() == "内置默认字体")));
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "内置默认字体"))
+    );
     // A Chinese UI hides faces that cannot set Chinese text.
-    let latin_row = ctx.data(|d| {
-        d.get_temp::<egui::Rect>(egui::Id::new((
-            "font_row",
-            "Latin Only".to_owned(),
-        )))
-    });
-    assert!(latin_row.is_none(), "non-Chinese fonts must be filtered out");
+    let latin_row = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("font_row", "Latin Only".to_owned()))));
+    assert!(
+        latin_row.is_none(),
+        "non-Chinese fonts must be filtered out"
+    );
     // Selecting the row stores the choice and applies it live.
     let row = ctx
         .data(|d| {
-            d.get_temp::<egui::Rect>(egui::Id::new((
-                "font_row",
-                "HarmonyOS Sans".to_owned(),
-            )))
+            d.get_temp::<egui::Rect>(egui::Id::new(("font_row", "HarmonyOS Sans".to_owned())))
         })
         .expect("the scanned family must be listed");
     click(&ctx, &mut app, &DARK, row.center());
@@ -333,19 +426,13 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
     let output = draw(&ctx, &mut app, &DARK, vec![]);
     let row = ctx
         .data(|d| {
-            d.get_temp::<egui::Rect>(egui::Id::new((
-                "font_row",
-                "HarmonyOS Sans".to_owned(),
-            )))
+            d.get_temp::<egui::Rect>(egui::Id::new(("font_row", "HarmonyOS Sans".to_owned())))
         })
         .unwrap();
     let painted = output.shapes.iter().any(|s| match &s.shape {
         egui::Shape::Mesh(mesh) => {
             mesh.texture_id != egui::TextureId::default()
-                && mesh
-                    .vertices
-                    .iter()
-                    .any(|vertex| row.contains(vertex.pos))
+                && mesh.vertices.iter().any(|vertex| row.contains(vertex.pos))
         }
         _ => false,
     });
@@ -373,8 +460,13 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
     // The number shown here follows the field, so shortcut changes appear too.
     app.workspace_font_size = 20.0;
     let output = draw(&ctx, &mut app, &DARK, vec![]);
-    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
-        if t.galley.text() == "20")));
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "20"))
+    );
     // Clamping matches the shortcut bounds.
     app.workspace_font_size = 10.0;
     let _ = draw(&ctx, &mut app, &DARK, vec![]);
@@ -388,16 +480,9 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
     // Outside Chinese the full list is available again.
     app.lang = Lang::En;
     let _ = draw(&ctx, &mut app, &DARK, vec![]);
-    let latin_row = ctx.data(|d| {
-        d.get_temp::<egui::Rect>(egui::Id::new((
-            "font_row",
-            "Latin Only".to_owned(),
-        )))
-    });
-    assert!(
-        latin_row.is_some(),
-        "an English UI must list every family"
-    );
+    let latin_row = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("font_row", "Latin Only".to_owned()))));
+    assert!(latin_row.is_some(), "an English UI must list every family");
 }
 
 #[test]
@@ -424,8 +509,12 @@ fn shortcuts_page_offers_tab_close_modes_below_the_back_button() {
             "the tab-close row belongs below the back button"
         );
         assert_eq!(option_text(&output, "双击关闭").y, label.y);
-        let chip = ctx.data(|d| d.get_temp::<egui::Rect>(
-            egui::Id::new("settings_tab_close_mode").with("button_rect")))
+        let chip = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(
+                    egui::Id::new("settings_tab_close_mode").with("button_rect"),
+                )
+            })
             .expect("tab-close chip must be painted");
         click(&ctx, &mut app, pal, chip.center());
         let mut opened = None;
@@ -484,7 +573,8 @@ fn scratch_open_folder_button_opens_the_configured_directory() {
                 },
             ],
         );
-        open_rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("scratch_open_folder_rect")));
+        open_rect =
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("scratch_open_folder_rect")));
         if open_rect.is_some() {
             break;
         }
@@ -498,7 +588,10 @@ fn scratch_open_folder_button_opens_the_configured_directory() {
     let open_rect = ctx
         .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("scratch_open_folder_rect")))
         .expect("the scratch folder buttons stay painted after scrolling");
-    assert!(open_rect.is_positive(), "the button needs a real hit area: {open_rect:?}");
+    assert!(
+        open_rect.is_positive(),
+        "the button needs a real hit area: {open_rect:?}"
+    );
     assert!(!root.exists(), "the configured folder is created on demand");
     click(&ctx, &mut app, &DARK, open_rect.center());
     assert!(

@@ -23,7 +23,15 @@ impl SaveFailure {
 
 impl LiteTextApp {
     pub(crate) fn report_save_failure(&mut self, id: u64, target: PathBuf, error: std::io::Error) {
-        self.diagnostic_event("ERROR", "save", &format!("Save failed: tab_id={id}; kind={:?}; os_code={:?}; target omitted", error.kind(), error.raw_os_error()));
+        self.diagnostic_event(
+            "ERROR",
+            "save",
+            &format!(
+                "Save failed: tab_id={id}; kind={:?}; os_code={:?}; target omitted",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        );
         let message = format!(
             "{}: {}\n{error}",
             tr(self.lang).save_failed,
@@ -97,8 +105,19 @@ impl LiteTextApp {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| {
-                if std::path::Path::new(&file.name).extension().is_some() { file.name.clone() }
-                else { format!("{}.{}", file.name, if crate::markdown::is_markdown(file) { "md" } else { "txt" }) }
+                if std::path::Path::new(&file.name).extension().is_some() {
+                    file.name.clone()
+                } else {
+                    format!(
+                        "{}.{}",
+                        file.name,
+                        if crate::markdown::is_markdown(file) {
+                            "md"
+                        } else {
+                            "txt"
+                        }
+                    )
+                }
             });
         Some((directory, name))
     }
@@ -229,7 +248,8 @@ mod tests {
 
     #[test]
     fn renamed_draft_save_dialog_uses_title_and_keeps_save_as_semantics() {
-        let mut app = LiteTextApp::default(); app.new_document();
+        let mut app = LiteTextApp::default();
+        app.new_document();
         let id = app.active_id.unwrap();
         app.rename_draft_to(id, "接口记录.md").unwrap();
         assert_eq!(app.save_target_defaults(id).unwrap().1, "接口记录.md");

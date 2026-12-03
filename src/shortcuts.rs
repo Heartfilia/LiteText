@@ -121,7 +121,8 @@ impl Action {
     fn group(self) -> usize {
         use Action::*;
         match self {
-            New | Open | Save | Close | NextTab | PreviousTab | ReopenClosed | Settings | ZoomIn | ZoomOut => 0,
+            New | Open | Save | Close | NextTab | PreviousTab | ReopenClosed | Settings
+            | ZoomIn | ZoomOut => 0,
             Undo | Redo | Cut | Copy | Paste | SelectAll | DeleteLine | Comment => 1,
             Find | FocusReplace | NextMatch | PreviousMatch | Replace | ReplaceAll | Count => 2,
             HexCase | DimZeros | Ascii | Invisible => 3,
@@ -138,7 +139,13 @@ impl Action {
             Open => t.open_file,
             Save => t.save,
             Close => t.close,
-            ReopenClosed => if zh { "恢复最近关闭的标签" } else { "Reopen closed tab" },
+            ReopenClosed => {
+                if zh {
+                    "恢复最近关闭的标签"
+                } else {
+                    "Reopen closed tab"
+                }
+            }
             Settings => t.settings,
             ZoomIn => {
                 if zh {
@@ -162,7 +169,13 @@ impl Action {
             DimZeros => t.dim_zeros,
             Ascii => t.toggle_ascii,
             Invisible => t.show_invisible,
-            Palette => if zh { "命令面板" } else { "Command palette" },
+            Palette => {
+                if zh {
+                    "命令面板"
+                } else {
+                    "Command palette"
+                }
+            }
             NextTab => {
                 if zh {
                     "下一个标签页"
@@ -537,7 +550,9 @@ impl LiteTextApp {
         if self.shortcuts_blocked() {
             return false;
         }
-        if self.active().is_some_and(|file| file.editor_state.block.is_some() || file.editor_state.caret_active)
+        if self
+            .active()
+            .is_some_and(|file| file.editor_state.block.is_some() || file.editor_state.caret_active)
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             if let Some(file) = self.active_mut() {
@@ -548,8 +563,9 @@ impl LiteTextApp {
             ctx.request_repaint();
             return false;
         }
-        if self.active().is_some_and(|file| file.editor_state.tools.pen.is_some() || file.editor_state.tools.pen_menu)
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        if self.active().is_some_and(|file| {
+            file.editor_state.tools.pen.is_some() || file.editor_state.tools.pen_menu
+        }) && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             if let Some(file) = self.active_mut() {
                 file.editor_state.tools.pen = None;
@@ -634,17 +650,28 @@ impl LiteTextApp {
                     if let Some(file) = self.active_mut() {
                         match action {
                             Find | FocusReplace => {
-                                if action == Find && !file.editor_state.tools.find_open
+                                if action == Find
+                                    && !file.editor_state.tools.find_open
                                     && let Some(cursor) = file.editor_state.cursor
                                     && cursor.primary.index != cursor.secondary.index
                                     && let Some(text) = file.draft_text.as_deref()
                                 {
                                     let start = cursor.primary.index.min(cursor.secondary.index);
                                     let end = cursor.primary.index.max(cursor.secondary.index);
-                                    let byte = |index| if file.editor_state.large.active && file.editor_state.large.indexed_len == Some(text.len()) {
-                                        file.editor_state.large.byte_for_char(text, index)
-                                    } else { crate::text_tools::byte_at(text, index) };
-                                    file.editor_state.tools.query = text.get(byte(start)..byte(end)).unwrap_or_default().to_owned();
+                                    let byte = |index| {
+                                        if file.editor_state.large.active
+                                            && file.editor_state.large.indexed_len
+                                                == Some(text.len())
+                                        {
+                                            file.editor_state.large.byte_for_char(text, index)
+                                        } else {
+                                            crate::text_tools::byte_at(text, index)
+                                        }
+                                    };
+                                    file.editor_state.tools.query = text
+                                        .get(byte(start)..byte(end))
+                                        .unwrap_or_default()
+                                        .to_owned();
                                 }
                                 file.editor_state.tools.find_open = true;
                                 file.editor_state.tools.focus_find = Some(action == FocusReplace);
@@ -782,18 +809,42 @@ impl LiteTextApp {
             ui.label(egui::RichText::new(t.close_tab_mode).size(13.0));
             ui.add_space(10.0);
             let options = vec![
-                (t.close_tab_double.to_owned(), crate::TabCloseMode::DoubleClick),
-                (t.close_tab_middle.to_owned(), crate::TabCloseMode::MiddleClick),
-                (t.close_tab_both.to_owned(), crate::TabCloseMode::DoubleOrMiddle),
+                (
+                    t.close_tab_double.to_owned(),
+                    crate::TabCloseMode::DoubleClick,
+                ),
+                (
+                    t.close_tab_middle.to_owned(),
+                    crate::TabCloseMode::MiddleClick,
+                ),
+                (
+                    t.close_tab_both.to_owned(),
+                    crate::TabCloseMode::DoubleOrMiddle,
+                ),
                 (t.close_tab_button.to_owned(), crate::TabCloseMode::Button),
-                (t.close_tab_button_double.to_owned(), crate::TabCloseMode::ButtonOrDouble),
-                (t.close_tab_button_middle.to_owned(), crate::TabCloseMode::ButtonOrMiddle),
+                (
+                    t.close_tab_button_double.to_owned(),
+                    crate::TabCloseMode::ButtonOrDouble,
+                ),
+                (
+                    t.close_tab_button_middle.to_owned(),
+                    crate::TabCloseMode::ButtonOrMiddle,
+                ),
             ];
-            let selector_width = options.iter().map(|(label, _)| {
-                ui.painter().layout_no_wrap(
-                    label.clone(), egui::FontId::proportional(13.0), pal.text_main,
-                ).size().x + 56.0
-            }).fold(230.0_f32, f32::max);
+            let selector_width = options
+                .iter()
+                .map(|(label, _)| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            label.clone(),
+                            egui::FontId::proportional(13.0),
+                            pal.text_main,
+                        )
+                        .size()
+                        .x
+                        + 56.0
+                })
+                .fold(230.0_f32, f32::max);
             if let Some(mode) = crate::dropdown(
                 ui,
                 pal,
@@ -845,9 +896,9 @@ impl LiteTextApp {
             ui.label(egui::RichText::new(error).color(pal.danger));
         }
         let groups = if zh {
-            ["文件与标签页", "基础编辑", "查找替换"]
+            ["文件与标签页", "基础编辑", "查找替换", "Markdown 实时编辑"]
         } else {
-            ["Files & tabs", "Editing", "Find & replace"]
+            ["Files & tabs", "Editing", "Find & replace", "Markdown live editing"]
         };
         // Two cards per row at most: three columns made the page (and every
         // label/control pair inside a card) unnecessarily wide on large screens.
@@ -880,7 +931,29 @@ impl LiteTextApp {
                                             .color(pal.accent),
                                     );
                                     ui.add_space(6.0);
-                                    for &action in ACTIONS.iter().filter(|a| a.group() == group) {
+                                    if group == 3 {
+                                        let prefix = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+                                        for (label, key) in [
+                                            (if zh { "加粗（**文字**）" } else { "Bold (**text**)" }, "B"),
+                                            (if zh { "斜体（*文字*）" } else { "Italic (*text*)" }, "I"),
+                                            (if zh { "行内代码（`代码`）" } else { "Inline code (`code`)" }, "`"),
+                                            (if zh { "插入链接" } else { "Insert link" }, "K"),
+                                        ] {
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new(label).size(12.0).color(pal.text_main));
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.label(egui::RichText::new(format!("{prefix}{key}")).monospace().color(pal.accent));
+                                                });
+                                            });
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(egui::RichText::new(if zh {
+                                            "固定快捷键：仅实时渲染中正在编辑的正文／标题生效。选区两端添加标记；无选区时光标留在标记之间。代码块及输入法组合输入期间不生效。"
+                                        } else {
+                                            "Fixed shortcuts for focused prose/headings in Live view. Wraps the selection, or places an empty caret between markers. Disabled in code blocks and during IME composition."
+                                        }).small().color(pal.text_faint));
+                                    }
+                                    for &action in ACTIONS.iter().filter(|a| group < 3 && a.group() == group) {
                                         let binding = self.shortcut_keys.binding(action);
                                         if shortcut_row(
                                             ui,

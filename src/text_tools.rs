@@ -49,7 +49,16 @@ pub(crate) fn toolbar(
                 } else {
                     color
                 };
-                paint_icon(p, rect, color, if action == 1 && file.editor_state.tools.pen == Some(CONCEAL) { 10 } else { action });
+                paint_icon(
+                    p,
+                    rect,
+                    color,
+                    if action == 1 && file.editor_state.tools.pen == Some(CONCEAL) {
+                        10
+                    } else {
+                        action
+                    },
+                );
             })
         };
         ui.ctx().data_mut(|d| {
@@ -67,17 +76,22 @@ pub(crate) fn toolbar(
                     if !tools.find_open {
                         tools.replace_open = false;
                     }
-                },
+                }
                 1 => file.editor_state.tools.pen_menu = !file.editor_state.tools.pen_menu,
                 2 => file.editor_state.tools.whitespace = !file.editor_state.tools.whitespace,
                 _ => file.editor_state.tools.wrap = !file.editor_state.tools.wrap,
             }
         }
         if action == 1 && !disabled && file.editor_state.tools.pen_menu {
+            let vertical = ui.layout().main_dir() == egui::Direction::TopDown;
             let popup = egui::Area::new(egui::Id::new(("pen_menu", file.id)))
                 .order(egui::Order::Foreground)
-                .pivot(egui::Align2::RIGHT_TOP)
-                .fixed_pos(response.rect.right_bottom() + egui::vec2(0.0, 6.0))
+                .pivot(if vertical { egui::Align2::LEFT_TOP } else { egui::Align2::RIGHT_TOP })
+                .fixed_pos(if vertical {
+                    response.rect.right_top() + egui::vec2(6.0, 0.0)
+                } else {
+                    response.rect.right_bottom() + egui::vec2(0.0, 6.0)
+                })
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -105,7 +119,9 @@ pub(crate) fn toolbar(
                                             if selected { None } else { Some(index) };
                                         file.editor_state.tools.pen_menu = false;
                                         if let Some(text) = file.draft_text.as_deref() {
-                                            file.editor_state.tools.mark_selection(text, file.editor_state.cursor);
+                                            file.editor_state
+                                                .tools
+                                                .mark_selection(text, file.editor_state.cursor);
                                         }
                                     }
                                     let clear = marker_icon_button(
@@ -217,10 +233,21 @@ fn paint_icon_scaled(
         }
         10 => {
             // Solid nib/body distinguishes the opaque cover from translucent pens.
-            p.add(egui::Shape::convex_polygon(vec![
-                point(-5.0, 2.0), point(2.0, -5.0), point(6.0, -1.0), point(-1.0, 6.0),
-            ], color, egui::Stroke::NONE));
-            p.rect_filled(egui::Rect::from_min_max(point(-6.0, 6.0), point(0.0, 8.0)), 0.5, color);
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    point(-5.0, 2.0),
+                    point(2.0, -5.0),
+                    point(6.0, -1.0),
+                    point(-1.0, 6.0),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+            p.rect_filled(
+                egui::Rect::from_min_max(point(-6.0, 6.0), point(0.0, 8.0)),
+                0.5,
+                color,
+            );
         }
         2 => {
             p.text(
@@ -335,7 +362,10 @@ fn marker_icon_button(
         ui.painter().rect_stroke(
             rect,
             4.0,
-            egui::Stroke::new(1.0_f32, color.gamma_multiply(if selected { 0.8 } else { 0.4 })),
+            egui::Stroke::new(
+                1.0_f32,
+                color.gamma_multiply(if selected { 0.8 } else { 0.4 }),
+            ),
             egui::StrokeKind::Inside,
         );
     }
@@ -437,7 +467,10 @@ fn input_with_actions(
 ) -> (egui::Response, [egui::Response; 2], egui::Rect) {
     let output = egui::Frame::new()
         .fill(pal.bg_inset)
-        .stroke(egui::Stroke::new(1.0_f32, pal.text_faint.gamma_multiply(0.3)))
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            pal.text_faint.gamma_multiply(0.3),
+        ))
         .corner_radius(5.0)
         .inner_margin(egui::Margin::symmetric(5, 3))
         .show(ui, |ui| {
@@ -503,9 +536,15 @@ pub(crate) fn replace_range_with_cursor(
     after: Option<egui::text::CCursorRange>,
 ) {
     file.prepare_changes();
-    if !file.editor_state.large.active && file.draft_text.as_ref().is_some_and(|text|
-        text.len().saturating_sub(range.len()).saturating_add(replacement.len()) >= crate::large_editor::THRESHOLD
-        || text.len() >= crate::large_editor::THRESHOLD) {
+    if !file.editor_state.large.active
+        && file.draft_text.as_ref().is_some_and(|text| {
+            text.len()
+                .saturating_sub(range.len())
+                .saturating_add(replacement.len())
+                >= crate::large_editor::THRESHOLD
+                || text.len() >= crate::large_editor::THRESHOLD
+        })
+    {
         file.activate_large(ctx);
     }
     let text = file.draft_text.as_mut().expect("text document");
@@ -610,12 +649,8 @@ fn find_replace_toggle(
         ],
         stroke,
     );
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(
-            egui::Id::new(("find_replace_toggle_rect", file_id)),
-            rect,
-        )
-    });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(("find_replace_toggle_rect", file_id)), rect));
     response.clicked()
 }
 
@@ -647,11 +682,18 @@ pub(crate) fn find_bar(
             let start = cursor.primary.index.min(cursor.secondary.index);
             let end = cursor.primary.index.max(cursor.secondary.index);
             let byte = |index| {
-                if file.editor_state.large.active && file.editor_state.large.indexed_len == Some(text.len()) {
+                if file.editor_state.large.active
+                    && file.editor_state.large.indexed_len == Some(text.len())
+                {
                     file.editor_state.large.byte_for_char(text, index)
-                } else { byte_at(text, index) }
+                } else {
+                    byte_at(text, index)
+                }
             };
-            file.editor_state.tools.query = text.get(byte(start)..byte(end)).unwrap_or_default().to_owned();
+            file.editor_state.tools.query = text
+                .get(byte(start)..byte(end))
+                .unwrap_or_default()
+                .to_owned();
         }
         file.editor_state.tools.find_open = true;
     }
@@ -682,7 +724,10 @@ pub(crate) fn find_bar(
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 egui::Frame::new()
                     .fill(pal.bg_panel)
-                    .stroke(egui::Stroke::new(1.0_f32, pal.text_faint.gamma_multiply(0.2)))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        pal.text_faint.gamma_multiply(0.2),
+                    ))
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
@@ -853,7 +898,9 @@ pub(crate) fn find_bar(
                                             total.to_string()
                                         };
                                         let style = if total == 0 {
-                                            egui::RichText::new(result).small().color(pal.text_faint)
+                                            egui::RichText::new(result)
+                                                .small()
+                                                .color(pal.text_faint)
                                         } else {
                                             egui::RichText::new(result)
                                                 .size(16.0)
@@ -868,18 +915,42 @@ pub(crate) fn find_bar(
                                             )
                                         });
                                     }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let button = ui.button(t.go_to_line);
-                                        let input = ui.add(egui::TextEdit::singleline(&mut tools.jump_line)
-                                            .id(egui::Id::new(("jump_line", file.id)))
-                                            .desired_width(72.0).char_limit(20));
-                                        tools.jump_line.retain(|c| c.is_ascii_digit());
-                                        ui.ctx().data_mut(|d| {
-                                            d.insert_temp(egui::Id::new(("jump_line_input_rect", file.id)), input.rect);
-                                            d.insert_temp(egui::Id::new(("jump_line_button_rect", file.id)), button.rect);
-                                        });
-                                        if button.clicked() || ((input.has_focus() || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))) { jump = true; }
-                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let button = ui.button(t.go_to_line);
+                                            let input = ui.add(
+                                                egui::TextEdit::singleline(&mut tools.jump_line)
+                                                    .id(egui::Id::new(("jump_line", file.id)))
+                                                    .desired_width(72.0)
+                                                    .char_limit(20),
+                                            );
+                                            tools.jump_line.retain(|c| c.is_ascii_digit());
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(
+                                                    egui::Id::new((
+                                                        "jump_line_input_rect",
+                                                        file.id,
+                                                    )),
+                                                    input.rect,
+                                                );
+                                                d.insert_temp(
+                                                    egui::Id::new((
+                                                        "jump_line_button_rect",
+                                                        file.id,
+                                                    )),
+                                                    button.rect,
+                                                );
+                                            });
+                                            if button.clicked()
+                                                || ((input.has_focus() || input.lost_focus())
+                                                    && ui
+                                                        .input(|i| i.key_pressed(egui::Key::Enter)))
+                                            {
+                                                jump = true;
+                                            }
+                                        },
+                                    );
                                 },
                             );
                             // Expand handle sits in the middle of the count/jump
@@ -897,9 +968,7 @@ pub(crate) fn find_bar(
                                 .zip(cluster("jump_line_input_rect"))
                                 .map(|(left, right)| (left.right(), right.left()));
                             let toggle = match gap {
-                                Some((left_edge, right_edge))
-                                    if right_edge - left_edge >= 46.0 =>
-                                {
+                                Some((left_edge, right_edge)) if right_edge - left_edge >= 46.0 => {
                                     let center_x = row_rect.center().x;
                                     // Prefer the panel middle, clamped into the
                                     // free gap between the two clusters.
@@ -943,7 +1012,11 @@ pub(crate) fn find_bar(
         file.editor_state.tools.replace_open = false;
     }
     if action != 0 {
-        if file.draft_text.as_ref().is_some_and(|text| text.len() >= crate::large_editor::THRESHOLD) {
+        if file
+            .draft_text
+            .as_ref()
+            .is_some_and(|text| text.len() >= crate::large_editor::THRESHOLD)
+        {
             background_search::start(file, ui.ctx(), action);
         } else if action == 5 {
             file.editor_state.tools.count_all(
@@ -955,19 +1028,34 @@ pub(crate) fn find_bar(
         }
         ui.ctx().request_repaint();
     }
-    if jump { jump_to_line(file, ui.ctx()); }
+    if jump {
+        jump_to_line(file, ui.ctx());
+    }
 }
 
 fn jump_to_line(file: &mut crate::LoadedFile, ctx: &egui::Context) {
-    let Ok(line) = file.editor_state.tools.jump_line.parse::<usize>() else { return; };
-    if line == 0 { return; }
-    let Some(text) = file.draft_text.as_deref() else { return; };
+    let Ok(line) = file.editor_state.tools.jump_line.parse::<usize>() else {
+        return;
+    };
+    if line == 0 {
+        return;
+    }
+    let Some(text) = file.draft_text.as_deref() else {
+        return;
+    };
     let start = if text.len() >= crate::large_editor::THRESHOLD || file.editor_state.large.active {
         file.editor_state.large.line_start(text, line - 1)
-    } else if line == 1 { Some(0) } else {
-        text.char_indices().filter(|(_, ch)| *ch == '\n').nth(line - 2).map(|(at, _)| text[..at + 1].chars().count())
+    } else if line == 1 {
+        Some(0)
+    } else {
+        text.char_indices()
+            .filter(|(_, ch)| *ch == '\n')
+            .nth(line - 2)
+            .map(|(at, _)| text[..at + 1].chars().count())
     };
-    let Some(start) = start else { return; };
+    let Some(start) = start else {
+        return;
+    };
     // A fold toggle may leave an internal selection marker for this frame;
     // explicit navigation must reveal its target regardless of that marker.
     file.editor_state.folds.expand_all();
@@ -983,23 +1071,53 @@ fn jump_to_line(file: &mut crate::LoadedFile, ctx: &egui::Context) {
 /// in a small editor (or a viewport window). One delta undo; original files stay
 /// untouched, and the cursor is revealed through the normal large editor path.
 pub(crate) fn bulk_paste(file: &mut crate::LoadedFile, ctx: &egui::Context, focus: bool) -> bool {
-    let id = egui::Id::new(if file.editor_state.large.active { "large_editor" } else { "draft_editor" }).with(file.id);
-    if !focus && !ctx.memory(|m| m.has_focus(id)) { return false; }
-    let Some(text) = file.draft_text.as_deref() else { return false; };
-    let Some((event, payload)) = ctx.input(|i| i.events.iter().enumerate().find_map(|(index, event)| {
-        if let egui::Event::Paste(payload) = event
-            && payload.len() >= 64 * 1024
-            && text.len().saturating_add(payload.len()) >= crate::large_editor::THRESHOLD
-        { Some((index, payload.clone())) } else { None }
-    })) else { return false; };
-    let selection = file.editor_state.pending_selection.clone().unwrap_or_else(|| {
-        let cursor = file.editor_state.cursor.unwrap_or_default();
-        cursor.primary.index.min(cursor.secondary.index)..cursor.primary.index.max(cursor.secondary.index)
-    });
+    let id = egui::Id::new(if file.editor_state.large.active {
+        "large_editor"
+    } else {
+        "draft_editor"
+    })
+    .with(file.id);
+    if !focus && !ctx.memory(|m| m.has_focus(id)) {
+        return false;
+    }
+    let Some(text) = file.draft_text.as_deref() else {
+        return false;
+    };
+    let Some((event, payload)) = ctx.input(|i| {
+        i.events.iter().enumerate().find_map(|(index, event)| {
+            if let egui::Event::Paste(payload) = event
+                && payload.len() >= 64 * 1024
+                && text.len().saturating_add(payload.len()) >= crate::large_editor::THRESHOLD
+            {
+                Some((index, payload.clone()))
+            } else {
+                None
+            }
+        })
+    }) else {
+        return false;
+    };
+    let selection = file
+        .editor_state
+        .pending_selection
+        .clone()
+        .unwrap_or_else(|| {
+            let cursor = file.editor_state.cursor.unwrap_or_default();
+            cursor.primary.index.min(cursor.secondary.index)
+                ..cursor.primary.index.max(cursor.secondary.index)
+        });
     let range = byte_at(text, selection.start)..byte_at(text, selection.end);
     let end = selection.start + payload.chars().count();
-    ctx.input_mut(|i| { i.events.remove(event); });
-    replace_range_with_cursor(file, ctx, range, payload, Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+    ctx.input_mut(|i| {
+        i.events.remove(event);
+    });
+    replace_range_with_cursor(
+        file,
+        ctx,
+        range,
+        payload,
+        Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))),
+    );
     file.editor_state.pending_selection = Some(end..end);
     file.editor_state.focus_requested = true;
     ctx.request_repaint();
@@ -1007,7 +1125,11 @@ pub(crate) fn bulk_paste(file: &mut crate::LoadedFile, ctx: &egui::Context, focu
 }
 
 fn search_action(file: &mut crate::LoadedFile, ctx: &egui::Context, action: usize) {
-    if file.draft_text.as_ref().is_some_and(|text| text.len() >= crate::large_editor::THRESHOLD) {
+    if file
+        .draft_text
+        .as_ref()
+        .is_some_and(|text| text.len() >= crate::large_editor::THRESHOLD)
+    {
         background_search::start(file, ctx, action);
         return;
     }
@@ -1192,11 +1314,13 @@ impl Tools {
                 if shift && let Some(cursor) = output.state.cursor.char_range() {
                     character(cursor.secondary.index)
                 } else {
-                    character(output
-                        .galley
-                        .cursor_from_pos(pos - output.galley_pos)
-                        .ccursor
-                        .index)
+                    character(
+                        output
+                            .galley
+                            .cursor_from_pos(pos - output.galley_pos)
+                            .ccursor
+                            .index,
+                    )
                 }
             });
         }
@@ -1204,11 +1328,13 @@ impl Tools {
             && let Some(anchor) = self.marker_anchor.take()
             && let Some(pos) = position
         {
-            let end = character(output
-                .galley
-                .cursor_from_pos(pos - output.galley_pos)
-                .ccursor
-                .index);
+            let end = character(
+                output
+                    .galley
+                    .cursor_from_pos(pos - output.galley_pos)
+                    .ccursor
+                    .index,
+            );
             self.mark_selection(
                 text,
                 Some(egui::text::CCursorRange::two(
@@ -1401,7 +1527,9 @@ impl Tools {
             if let Some(found) = after {
                 (found.start(), found.end() - found.start(), true)
             } else {
-                let found = matcher.find_iter(text).find(|m| m.end() <= replaced.start)?;
+                let found = matcher
+                    .find_iter(text)
+                    .find(|m| m.end() <= replaced.start)?;
                 (found.start(), found.end() - found.start(), false)
             }
         };
@@ -1426,7 +1554,8 @@ impl Tools {
         from: usize,
         backwards: bool,
         skip_empty: bool,
-    ) -> Option<Range<usize>> {        if !self.regex && !self.ignore_case {
+    ) -> Option<Range<usize>> {
+        if !self.regex && !self.ignore_case {
             let start = if backwards {
                 text[..from]
                     .rfind(&self.query)
@@ -1590,13 +1719,23 @@ pub(crate) fn layout_window(
         ));
     }
     // Marker colors take priority over search backgrounds, with exact boundaries.
-    let cover = tools.workspace.as_ref().map_or(pal.text_main, |r| r.colors.text).to_opaque();
+    let cover = tools
+        .workspace
+        .as_ref()
+        .map_or(pal.text_main, |r| r.colors.text)
+        .to_opaque();
     highlights.extend(tools.marks.iter().filter_map(|m| {
-        local(&m.range).map(|r| (r, if m.color == CONCEAL {
-            cover
-        } else {
-            pen_color(m.color).gamma_multiply(0.30)
-        }, m.color == CONCEAL))
+        local(&m.range).map(|r| {
+            (
+                r,
+                if m.color == CONCEAL {
+                    cover
+                } else {
+                    pen_color(m.color).gamma_multiply(0.30)
+                },
+                m.color == CONCEAL,
+            )
+        })
     }));
     let mut events = Vec::with_capacity(highlights.len() * 2 + 2);
     for (index, (range, _, _)) in highlights.iter().enumerate() {
@@ -1707,10 +1846,15 @@ pub(crate) fn paint_selected_text(
                     let start = selection.start.saturating_sub(offset).min(row.glyphs.len());
                     let end = selection.end.saturating_sub(offset).min(row.glyphs.len());
                     if start < end {
-                        let glyphs = row.glyphs.iter().enumerate()
+                        let glyphs = row
+                            .glyphs
+                            .iter()
+                            .enumerate()
                             .filter(|(_, glyph)| !glyph.uv_rect.is_nothing());
                         let range = row.visuals.glyph_vertex_range.clone();
-                        for ((index, _), quad) in glyphs.zip(row.visuals.mesh.vertices[range].as_chunks_mut::<4>().0) {
+                        for ((index, _), quad) in
+                            glyphs.zip(row.visuals.mesh.vertices[range].as_chunks_mut::<4>().0)
+                        {
                             if start <= index && index < end {
                                 for vertex in quad {
                                     vertex.color = color;
@@ -1743,8 +1887,13 @@ pub(crate) fn paint_whitespace(
             // Conceal formatting also covers whitespace overlays; otherwise
             // dots/arrows would leak through the opaque visual mask.
             if (glyph.section_index as usize) < galley.job.sections.len()
-                && galley.job.sections[glyph.section_index as usize].format.color == egui::Color32::TRANSPARENT
-            { continue; }
+                && galley.job.sections[glyph.section_index as usize]
+                    .format
+                    .color
+                    == egui::Color32::TRANSPARENT
+            {
+                continue;
+            }
             let hint = match glyph.chr {
                 ' ' => "·",
                 '\t' => "→",
@@ -1764,15 +1913,24 @@ pub(crate) fn paint_whitespace(
         // visible line still needs the original document's LF/CRLF hint.
         let boundary = (row_index + 1 == galley.rows.len()).then_some(following);
         let boundary_ending = boundary.and_then(|tail| {
-            if tail.starts_with("\r\n") { Some(true) }
-            else if tail.starts_with('\n') { Some(false) }
-            else { None }
+            if tail.starts_with("\r\n") {
+                Some(true)
+            } else if tail.starts_with('\n') {
+                Some(false)
+            } else {
+                None
+            }
         });
-        let concealed_end = row.glyphs.last().is_some_and(|glyph|
-            galley.job.sections.get(glyph.section_index as usize)
-                .is_some_and(|section| section.format.color == egui::Color32::TRANSPARENT));
+        let concealed_end = row.glyphs.last().is_some_and(|glyph| {
+            galley
+                .job
+                .sections
+                .get(glyph.section_index as usize)
+                .is_some_and(|section| section.format.color == egui::Color32::TRANSPARENT)
+        });
         if (row.ends_with_newline || boundary_ending.is_some()) && !concealed_end {
-            let crlf = boundary_ending.unwrap_or_else(|| row.glyphs.last().is_some_and(|g| g.chr == '\r'));
+            let crlf =
+                boundary_ending.unwrap_or_else(|| row.glyphs.last().is_some_and(|g| g.chr == '\r'));
             let marker = pos + row.rect.right_center().to_vec2();
             painter.text(
                 marker + egui::vec2(0.0, if crlf { 2.0 } else { 0.0 }),
@@ -1802,15 +1960,35 @@ mod tests {
             let ctx = egui::Context::default();
             let mut app = crate::LiteTextApp::default();
             app.new_document();
-            let text = format!("{{\n{}  \"tail\": true\n}}\n", "  \"key\": 123,\n".repeat(if large { 25_000 } else { 3 }));
+            let text = format!(
+                "{{\n{}  \"tail\": true\n}}\n",
+                "  \"key\": 123,\n".repeat(if large { 25_000 } else { 3 })
+            );
             let file = app.active_mut().unwrap();
             file.draft_text = Some(text.clone());
             file.sync_draft();
             file.language_override = Some("JSON".into());
             let draw = |app: &mut crate::LiteTextApp| {
-                let _ = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1080.0, 720.0))), ..Default::default() }, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, crate::Lang::En));
-                });
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1080.0, 720.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            crate::draft_editor(
+                                ui,
+                                app.active_mut().unwrap(),
+                                &crate::DARK,
+                                false,
+                                crate::Lang::En,
+                            )
+                        });
+                    },
+                );
             };
             draw(&mut app);
             app.active_mut().unwrap().editor_state.folds.toggle(0);
@@ -1819,48 +1997,129 @@ mod tests {
             jump_to_line(app.active_mut().unwrap(), &ctx);
             draw(&mut app);
             assert!(!app.active().unwrap().editor_state.folds.hidden(1));
-            assert_eq!(app.active().unwrap().editor_state.cursor.unwrap().primary.index, 2);
-            app.active_mut().unwrap().editor_state.tools.jump_line = (text.bytes().filter(|&b| b == b'\n').count() + 1).to_string();
+            assert_eq!(
+                app.active()
+                    .unwrap()
+                    .editor_state
+                    .cursor
+                    .unwrap()
+                    .primary
+                    .index,
+                2
+            );
+            app.active_mut().unwrap().editor_state.tools.jump_line =
+                (text.bytes().filter(|&b| b == b'\n').count() + 1).to_string();
             jump_to_line(app.active_mut().unwrap(), &ctx);
             draw(&mut app);
-            assert_eq!(app.active().unwrap().editor_state.cursor.unwrap().primary.index, text.chars().count());
-            assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(text.as_str()));
+            assert_eq!(
+                app.active()
+                    .unwrap()
+                    .editor_state
+                    .cursor
+                    .unwrap()
+                    .primary
+                    .index,
+                text.chars().count()
+            );
+            assert_eq!(
+                app.active().unwrap().draft_text.as_deref(),
+                Some(text.as_str())
+            );
         }
     }
 
     #[test]
     fn bulk_html_paste_uses_viewport_editor_and_one_undo_without_saving() {
         use super::*;
-        for (existing_large, replace) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (existing_large, replace) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let ctx = egui::Context::default();
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("original.txt");
-            let original = if existing_large { "old text\n".repeat(40_000) } else { "old text".into() };
+            let original = if existing_large {
+                "old text\n".repeat(40_000)
+            } else {
+                "old text".into()
+            };
             std::fs::write(&path, &original).unwrap();
             let mut app = crate::LiteTextApp::default();
             app.open_paths(vec![path.clone()]);
             app.active_mut().unwrap().language_override = Some("Python".into());
-            let payload = "<div data-cost={\"renderCost\":\"0.4\",\"dataCost\":1}>中文</div>\n".repeat(12_000);
+            let payload = "<div data-cost={\"renderCost\":\"0.4\",\"dataCost\":1}>中文</div>\n"
+                .repeat(12_000);
             let draw = |app: &mut crate::LiteTextApp, events| {
-                crate::workspace_theme::configure(app.active_mut().unwrap(), &crate::workspace_theme::WorkspaceTheme::default(), true);
-                let _ = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1080.0,720.0))), events, ..Default::default() }, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, true, crate::Lang::En));
-                });
+                crate::workspace_theme::configure(
+                    app.active_mut().unwrap(),
+                    &crate::workspace_theme::WorkspaceTheme::default(),
+                    true,
+                );
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1080.0, 720.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            crate::draft_editor(
+                                ui,
+                                app.active_mut().unwrap(),
+                                &crate::DARK,
+                                true,
+                                crate::Lang::En,
+                            )
+                        });
+                    },
+                );
             };
             draw(&mut app, vec![]);
             draw(&mut app, vec![]);
             let len = original.chars().count();
-            app.active_mut().unwrap().editor_state.pending_selection = Some(if replace { 0..len } else { len..len });
+            app.active_mut().unwrap().editor_state.pending_selection =
+                Some(if replace { 0..len } else { len..len });
             let started = std::time::Instant::now();
             draw(&mut app, vec![egui::Event::Paste(payload.clone())]);
-            eprintln!("bulk HTML paste {} bytes: {:?}", payload.len(), started.elapsed());
+            eprintln!(
+                "bulk HTML paste {} bytes: {:?}",
+                payload.len(),
+                started.elapsed()
+            );
             let file = app.active().unwrap();
-            assert_eq!(file.draft_text.as_deref(), Some(if replace { payload.clone() } else { format!("{original}{payload}") }.as_str()));
+            assert_eq!(
+                file.draft_text.as_deref(),
+                Some(
+                    if replace {
+                        payload.clone()
+                    } else {
+                        format!("{original}{payload}")
+                    }
+                    .as_str()
+                )
+            );
             assert!(file.editor_state.large.active);
-            assert!(file.editor_state.large.laid_out_bytes < 16 * 1024, "paste must not lay out the whole payload");
+            assert!(
+                file.editor_state.large.laid_out_bytes < 16 * 1024,
+                "paste must not lay out the whole payload"
+            );
             draw(&mut app, vec![]);
-            draw(&mut app, vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
-            assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(original.as_str()));
+            draw(
+                &mut app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+            );
+            assert_eq!(
+                app.active().unwrap().draft_text.as_deref(),
+                Some(original.as_str())
+            );
             assert_eq!(std::fs::read_to_string(path).unwrap(), original);
         }
     }
@@ -1879,26 +2138,79 @@ mod tests {
                 app.active_mut().unwrap().sync_draft();
                 app.active_mut().unwrap().editor_state.tools.find_open = true;
                 let draw = |app: &mut crate::LiteTextApp, events| {
-                    ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0,480.0))), events, ..Default::default() }, |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, lang));
-                    })
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(640.0, 480.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                crate::draft_editor(
+                                    ui,
+                                    app.active_mut().unwrap(),
+                                    &crate::DARK,
+                                    false,
+                                    lang,
+                                )
+                            });
+                        },
+                    )
                 };
-                for _ in 0..3 { draw(&mut app, vec![]); }
+                for _ in 0..3 {
+                    draw(&mut app, vec![]);
+                }
                 let id = app.active_id.unwrap();
-                let rect = |key: &str| ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new((key,id)))).unwrap();
+                let rect = |key: &str| {
+                    ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new((key, id))))
+                        .unwrap()
+                };
                 let input = rect("jump_line_input_rect");
                 let button = rect("jump_line_button_rect");
                 assert!(input.left() > rect("find_count_rect").right());
                 assert!(button.left() > input.right());
                 assert!(rect("find_overlay_rect").contains_rect(button));
                 assert!((button.center().y - rect("find_count_rect").center().y).abs() < 3.0);
-                for pressed in [true, false] { draw(&mut app, vec![egui::Event::PointerMoved(input.center()), egui::Event::PointerButton { pos: input.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]); }
+                for pressed in [true, false] {
+                    draw(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(input.center()),
+                            egui::Event::PointerButton {
+                                pos: input.center(),
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                    );
+                }
                 let line = if large { 30002 } else { 2 };
                 draw(&mut app, vec![egui::Event::Text(format!("a{line}x"))]);
-                assert_eq!(app.active().unwrap().editor_state.tools.jump_line, line.to_string());
-                draw(&mut app, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+                assert_eq!(
+                    app.active().unwrap().editor_state.tools.jump_line,
+                    line.to_string()
+                );
+                draw(
+                    &mut app,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    }],
+                );
                 draw(&mut app, vec![]);
-                let expected = text.char_indices().filter(|(_,c)| *c == '\n').nth(line - 2).map(|(at,_)| text[..at + 1].chars().count()).unwrap();
+                let expected = text
+                    .char_indices()
+                    .filter(|(_, c)| *c == '\n')
+                    .nth(line - 2)
+                    .map(|(at, _)| text[..at + 1].chars().count())
+                    .unwrap();
                 let file = app.active().unwrap();
                 let cursor = file.editor_state.cursor.unwrap();
                 assert_eq!(cursor.primary.index, expected);
@@ -1908,13 +2220,41 @@ mod tests {
                 for invalid in ["0", "99999999999999999999", "999999"] {
                     app.active_mut().unwrap().editor_state.tools.jump_line = invalid.into();
                     jump_to_line(app.active_mut().unwrap(), &ctx);
-                    assert!(app.active().unwrap().editor_state.pending_selection.is_none());
+                    assert!(
+                        app.active()
+                            .unwrap()
+                            .editor_state
+                            .pending_selection
+                            .is_none()
+                    );
                 }
                 app.active_mut().unwrap().editor_state.tools.jump_line = "1".into();
                 let button = rect("jump_line_button_rect");
-                for pressed in [true, false] { draw(&mut app, vec![egui::Event::PointerMoved(button.center()), egui::Event::PointerButton { pos: button.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]); }
+                for pressed in [true, false] {
+                    draw(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(button.center()),
+                            egui::Event::PointerButton {
+                                pos: button.center(),
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                    );
+                }
                 draw(&mut app, vec![]);
-                assert_eq!(app.active().unwrap().editor_state.cursor.unwrap().primary.index, 0);
+                assert_eq!(
+                    app.active()
+                        .unwrap()
+                        .editor_state
+                        .cursor
+                        .unwrap()
+                        .primary
+                        .index,
+                    0
+                );
             }
         }
     }
@@ -2329,15 +2669,35 @@ mod tests {
         // its dedicated eraser must leave ordinary markers alone.
         app.active_mut().unwrap().draft_text = Some("abcdef".into());
         app.active_mut().unwrap().editor_state.cursor = cursor(0, 2);
-        let conceal = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("pen_color_rect", id, CONCEAL)))).unwrap();
+        let conceal = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("pen_color_rect", id, CONCEAL))))
+            .unwrap();
         click(&mut app, conceal.center());
         assert_eq!(app.active().unwrap().editor_state.tools.pen, Some(CONCEAL));
-        assert!(app.active().unwrap().editor_state.tools.marks.contains(&Mark { range: 0..2, color: CONCEAL }));
+        assert!(
+            app.active()
+                .unwrap()
+                .editor_state
+                .tools
+                .marks
+                .contains(&Mark {
+                    range: 0..2,
+                    color: CONCEAL
+                })
+        );
         click(&mut app, rect.center());
         run(&mut app, vec![]);
-        let clear_conceal = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("pen_clear_rect", id, CONCEAL)))).unwrap();
+        let clear_conceal = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("pen_clear_rect", id, CONCEAL))))
+            .unwrap();
         click(&mut app, clear_conceal.center());
-        assert_eq!(app.active().unwrap().editor_state.tools.marks, [Mark { range: 2..4, color: 2 }]);
+        assert_eq!(
+            app.active().unwrap().editor_state.tools.marks,
+            [Mark {
+                range: 2..4,
+                color: 2
+            }]
+        );
         let all = ctx
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("pen_clear_all_rect", id))))
             .unwrap();
@@ -2509,7 +2869,12 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            find_bar(ui, app.active_mut().unwrap(), &crate::DARK, crate::tr(crate::Lang::En))
+                            find_bar(
+                                ui,
+                                app.active_mut().unwrap(),
+                                &crate::DARK,
+                                crate::tr(crate::Lang::En),
+                            )
                         });
                     },
                 )
@@ -2522,13 +2887,25 @@ mod tests {
                     .unwrap()
             };
             let toggle = rect("find_replace_toggle_rect");
-            assert!(!toggle.intersects(rect("jump_line_input_rect")), "width={width}: {toggle:?}");
-            assert!(!toggle.intersects(rect("jump_line_button_rect")), "width={width}: {toggle:?}");
-            assert!(!toggle.intersects(rect("find_count_rect")), "width={width}: {toggle:?}");
-            if let Some(result) = ctx.data(|d| {
-                d.get_temp::<egui::Rect>(egui::Id::new(("find_count_result_rect", id)))
-            }) {
-                assert!(!toggle.intersects(result), "width={width}: {toggle:?} vs {result:?}");
+            assert!(
+                !toggle.intersects(rect("jump_line_input_rect")),
+                "width={width}: {toggle:?}"
+            );
+            assert!(
+                !toggle.intersects(rect("jump_line_button_rect")),
+                "width={width}: {toggle:?}"
+            );
+            assert!(
+                !toggle.intersects(rect("find_count_rect")),
+                "width={width}: {toggle:?}"
+            );
+            if let Some(result) = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("find_count_result_rect", id))))
+            {
+                assert!(
+                    !toggle.intersects(result),
+                    "width={width}: {toggle:?} vs {result:?}"
+                );
             }
             assert!(
                 rect("find_overlay_rect").contains_rect(toggle),
@@ -2673,7 +3050,10 @@ mod tests {
         assert!(positions["new"].y > positions["a"].y);
         assert!((positions["new"].x - positions["a"].x).abs() < 1.0);
         for label in ["Count", "3"] {
-            assert!(!positions.contains_key(label), "count row must hide: {label}");
+            assert!(
+                !positions.contains_key(label),
+                "count row must hide: {label}"
+            );
         }
         let replace_field = rect("replace_field_rect");
         let replace_input = rect("replace_input_rect");
@@ -2691,7 +3071,11 @@ mod tests {
                 rect("replace_all_rect"),
             ),
         ] {
-            let field = if name == "find" { find_field } else { replace_field };
+            let field = if name == "find" {
+                find_field
+            } else {
+                replace_field
+            };
             let a = first;
             let b = second;
             assert!(field.contains_rect(input) && field.contains_rect(a) && field.contains_rect(b));
@@ -2928,7 +3312,10 @@ mod tests {
             run(&mut app, 3);
             let file = app.active_mut().unwrap();
             assert!(
-                file.draft_text.as_deref().unwrap().starts_with("hit middle NEW end NEW"),
+                file.draft_text
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("hit middle NEW end NEW"),
                 "the second replace must advance: {:?}",
                 file.draft_text
             );
@@ -3025,10 +3412,13 @@ mod tests {
     #[test]
     fn conceal_pen_icon_is_solid_not_an_outline() {
         let ctx = egui::Context::default();
-        let output = ctx.run(Default::default(), |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0,24.0), egui::Sense::hover());
-            paint_icon(ui.painter(), rect, egui::Color32::WHITE, 10);
-        }); });
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                paint_icon(ui.painter(), rect, egui::Color32::WHITE, 10);
+            });
+        });
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Path(path) if path.closed && path.fill == egui::Color32::WHITE)));
     }
@@ -3037,12 +3427,22 @@ mod tests {
     fn conceal_window_offsets_edits_and_clear_preserve_original() {
         let original = "前缀\n中🙂secret尾";
         let offset = "前缀\n".len();
-        let mut tools = Tools { pen: Some(CONCEAL), find_open: true,
-            current: Some(offset..original.len()), ..Default::default() };
+        let mut tools = Tools {
+            pen: Some(CONCEAL),
+            find_open: true,
+            current: Some(offset..original.len()),
+            ..Default::default()
+        };
         tools.mark_selection(original, cursor(3, 12));
         for pal in [&crate::DARK, &crate::LIGHT] {
-            let job = layout_window(&original[offset..], egui::FontId::monospace(14.0), pal,
-                200.0, &tools, offset);
+            let job = layout_window(
+                &original[offset..],
+                egui::FontId::monospace(14.0),
+                pal,
+                200.0,
+                &tools,
+                offset,
+            );
             assert_eq!(job.text, &original[offset..]);
             for section in &job.sections {
                 assert_eq!(section.format.color, egui::Color32::TRANSPARENT);
@@ -3057,9 +3457,18 @@ mod tests {
         assert_eq!(tools.marks[0].range.end, original.len() + 1);
         tools.marks.retain(|mark| mark.color != CONCEAL);
         assert!(tools.marks.is_empty());
-        let job = layout(original, egui::FontId::monospace(14.0), &crate::DARK,
-            200.0, &tools);
-        assert!(job.sections.iter().all(|s| s.format.color != egui::Color32::TRANSPARENT));
+        let job = layout(
+            original,
+            egui::FontId::monospace(14.0),
+            &crate::DARK,
+            200.0,
+            &tools,
+        );
+        assert!(
+            job.sections
+                .iter()
+                .all(|s| s.format.color != egui::Color32::TRANSPARENT)
+        );
         assert_eq!(original, "前缀\n中🙂secret尾");
     }
 
@@ -3071,64 +3480,181 @@ mod tests {
                     let ctx = egui::Context::default();
                     let mut app = crate::LiteTextApp::default();
                     app.new_document();
-                    let original = format!("abcdef secret\n{}", "padding\n".repeat(if large { 35_000 } else { 0 }));
+                    let original = format!(
+                        "abcdef secret\n{}",
+                        "padding\n".repeat(if large { 35_000 } else { 0 })
+                    );
                     let file = app.active_mut().unwrap();
                     file.draft_text = Some(original.clone());
                     file.editor_state.tools.pen = Some(CONCEAL);
-                    file.editor_state.tools.mark_selection(&original, cursor(0, 6));
+                    file.editor_state
+                        .tools
+                        .mark_selection(&original, cursor(0, 6));
                     file.editor_state.tools.pen = None;
                     if workspace {
-                        crate::workspace_theme::configure(file, &Default::default(), std::ptr::eq(pal, &crate::DARK));
+                        crate::workspace_theme::configure(
+                            file,
+                            &Default::default(),
+                            std::ptr::eq(pal, &crate::DARK),
+                        );
                     }
-                    let id = egui::Id::new(if large { "large_editor" } else { "draft_editor" }).with(file.id);
+                    let id = egui::Id::new(if large {
+                        "large_editor"
+                    } else {
+                        "draft_editor"
+                    })
+                    .with(file.id);
                     let draw = |app: &mut crate::LiteTextApp, events| {
-                        ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))), events, ..Default::default() }, |ctx| {
-                            egui::CentralPanel::default().show(ctx, |ui| {
-                                crate::draft_editor(ui, app.active_mut().unwrap(), pal, true, crate::i18n::Lang::En);
-                            });
-                        })
+                        ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(900.0, 600.0),
+                                )),
+                                events,
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                egui::CentralPanel::default().show(ctx, |ui| {
+                                    crate::draft_editor(
+                                        ui,
+                                        app.active_mut().unwrap(),
+                                        pal,
+                                        true,
+                                        crate::i18n::Lang::En,
+                                    );
+                                });
+                            },
+                        )
                     };
                     draw(&mut app, vec![]);
                     ctx.memory_mut(|m| m.request_focus(id));
                     for selection in [0..0, 1..3, 0..0] {
-                        app.active_mut().unwrap().editor_state.pending_selection = Some(selection.clone());
+                        app.active_mut().unwrap().editor_state.pending_selection =
+                            Some(selection.clone());
                         let frame = draw(&mut app, vec![]);
-                        let painted = frame.shapes.iter().find_map(|shape| match &shape.shape {
-                            egui::Shape::Text(text) if text.galley.text().starts_with("abcdef secret") => Some(&text.galley),
-                            _ => None,
-                        }).unwrap();
+                        let painted = frame
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text)
+                                    if text.galley.text().starts_with("abcdef secret") =>
+                                {
+                                    Some(&text.galley)
+                                }
+                                _ => None,
+                            })
+                            .unwrap();
                         let row = &painted.rows[0];
-                        let quads = row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()].as_chunks::<4>().0;
+                        let quads = row.visuals.mesh.vertices
+                            [row.visuals.glyph_vertex_range.clone()]
+                        .as_chunks::<4>()
+                        .0;
                         for (index, quad) in quads.iter().take(6).enumerate() {
-                            assert_eq!(quad[0].color.a() != 0, selection.contains(&index), "large={large} workspace={workspace} index={index}");
+                            assert_eq!(
+                                quad[0].color.a() != 0,
+                                selection.contains(&index),
+                                "large={large} workspace={workspace} index={index}"
+                            );
                         }
-                        assert!(row.visuals.mesh.vertices[..row.visuals.glyph_vertex_range.start].iter().any(|v| v.color.a() == 255));
-                        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(original.as_str()));
+                        assert!(
+                            row.visuals.mesh.vertices[..row.visuals.glyph_vertex_range.start]
+                                .iter()
+                                .any(|v| v.color.a() == 255)
+                        );
+                        assert_eq!(
+                            app.active().unwrap().draft_text.as_deref(),
+                            Some(original.as_str())
+                        );
                     }
                     // Exercise a real mouse drag over the concealed text too.
                     let frame = draw(&mut app, vec![]);
-                    let (pos, galley) = frame.shapes.iter().find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.text().starts_with("abcdef secret") => Some((t.pos, &t.galley)), _ => None,
-                    }).unwrap();
-                    let point = |column| pos + egui::vec2(galley.rows[0].x_offset(column), galley.rows[0].rect.center().y);
-                    draw(&mut app, vec![egui::Event::PointerMoved(point(1)), egui::Event::PointerButton { pos: point(1), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+                    let (pos, galley) = frame
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t)
+                                if t.galley.text().starts_with("abcdef secret") =>
+                            {
+                                Some((t.pos, &t.galley))
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    let point = |column| {
+                        pos + egui::vec2(
+                            galley.rows[0].x_offset(column),
+                            galley.rows[0].rect.center().y,
+                        )
+                    };
+                    draw(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(point(1)),
+                            egui::Event::PointerButton {
+                                pos: point(1),
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                    );
                     draw(&mut app, vec![egui::Event::PointerMoved(point(3))]);
-                    draw(&mut app, vec![egui::Event::PointerButton { pos: point(3), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+                    draw(
+                        &mut app,
+                        vec![egui::Event::PointerButton {
+                            pos: point(3),
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        }],
+                    );
                     let frame = draw(&mut app, vec![]);
-                    let painted = frame.shapes.iter().find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.text().starts_with("abcdef secret") => Some(&t.galley), _ => None,
-                    }).unwrap();
+                    let painted = frame
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t)
+                                if t.galley.text().starts_with("abcdef secret") =>
+                            {
+                                Some(&t.galley)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
                     let row = &painted.rows[0];
-                    for (index, quad) in row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()].as_chunks::<4>().0.iter().take(6).enumerate() {
+                    for (index, quad) in row.visuals.mesh.vertices
+                        [row.visuals.glyph_vertex_range.clone()]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(6)
+                    .enumerate()
+                    {
                         assert_eq!(quad[0].color.a() != 0, (1..3).contains(&index));
                     }
                     let frame = draw(&mut app, vec![egui::Event::Copy]);
                     assert!(frame.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == "bc")));
                     app.active_mut().unwrap().editor_state.tools.marks.clear();
                     let frame = draw(&mut app, vec![]);
-                    let galley = frame.shapes.iter().find_map(|s| match &s.shape { egui::Shape::Text(t) if t.galley.text().starts_with("abcdef secret") => Some(&t.galley), _ => None }).unwrap();
+                    let galley = frame
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t)
+                                if t.galley.text().starts_with("abcdef secret") =>
+                            {
+                                Some(&t.galley)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
                     let row = &galley.rows[0];
-                    assert!(row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()].iter().all(|v| v.color.a() != 0));
+                    assert!(
+                        row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()]
+                            .iter()
+                            .all(|v| v.color.a() != 0)
+                    );
                 }
             }
         }
@@ -3285,29 +3811,73 @@ mod tests {
 
     #[test]
     fn find_shortcut_seeds_nonempty_selection_once() {
-        let ctx = egui::Context::default(); crate::setup_fonts(&ctx);
-        let mut app = crate::LiteTextApp::default(); app.new_document();
-        let file = app.active_mut().unwrap(); file.draft_text = Some("before selected text after".into());
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let mut app = crate::LiteTextApp::default();
+        app.new_document();
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some("before selected text after".into());
         file.editor_state.cursor = Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(7), egui::text::CCursor::new(20)));
-        let _ = ctx.run(egui::RawInput { events: vec![egui::Event::Key {
-            key: egui::Key::F, physical_key: None, pressed: true, repeat: false,
-            modifiers: egui::Modifiers::COMMAND,
-        }], ..Default::default() }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, crate::Lang::En));
-        });
-        assert_eq!(app.active().unwrap().editor_state.tools.query, "selected text");
+            egui::text::CCursor::new(7),
+            egui::text::CCursor::new(20),
+        ));
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::draft_editor(
+                        ui,
+                        app.active_mut().unwrap(),
+                        &crate::DARK,
+                        false,
+                        crate::Lang::En,
+                    )
+                });
+            },
+        );
+        assert_eq!(
+            app.active().unwrap().editor_state.tools.query,
+            "selected text"
+        );
         assert!(app.active().unwrap().editor_state.tools.find_open);
         app.active_mut().unwrap().editor_state.tools.query = "custom".into();
         app.active_mut().unwrap().editor_state.tools.find_open = true;
         app.active_mut().unwrap().editor_state.cursor = Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0), egui::text::CCursor::new(6)));
-        let _ = ctx.run(egui::RawInput { events: vec![egui::Event::Key {
-            key: egui::Key::F, physical_key: None, pressed: true, repeat: false,
-            modifiers: egui::Modifiers::COMMAND,
-        }], ..Default::default() }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, crate::Lang::En));
-        });
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(6),
+        ));
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::draft_editor(
+                        ui,
+                        app.active_mut().unwrap(),
+                        &crate::DARK,
+                        false,
+                        crate::Lang::En,
+                    )
+                });
+            },
+        );
         assert_eq!(app.active().unwrap().editor_state.tools.query, "custom");
     }
 
@@ -3378,7 +3948,10 @@ mod tests {
     #[test]
     fn text_toolbar_buttons_toggle_and_precede_view_switch() {
         let ctx = egui::Context::default();
-        let mut app = crate::LiteTextApp { vertical_tabs: false, ..Default::default() };
+        let mut app = crate::LiteTextApp {
+            vertical_tabs: false,
+            ..Default::default()
+        };
         app.new_document();
         let mut wrap_pos = None;
         for frame in 0..4 {
@@ -3618,14 +4191,19 @@ mod tests {
         draw(&mut app, vec![]);
         draw(&mut app, vec![]);
         let wrap_button = rect(3);
-        let dim = icon_alpha(draw(&mut app, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]), wrap_button);
+        let dim = icon_alpha(
+            draw(
+                &mut app,
+                vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))],
+            ),
+            wrap_button,
+        );
         assert!(
             dim < 200,
             "wrap icon must be dimmed in a rendered Markdown mode, alpha {dim}"
         );
 
-        let (whitespace_button, pen_button, find_button) =
-            (rect(2), rect(1), rect(0));
+        let (whitespace_button, pen_button, find_button) = (rect(2), rect(1), rect(0));
         click(&mut app, wrap_button.center());
         assert!(
             !app.active().unwrap().editor_state.tools.wrap,

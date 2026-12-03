@@ -426,7 +426,7 @@ pub(crate) fn language(path: &Path, json: bool) -> String {
         .clone()
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Checkpoint {
     parser: ParseState,
     scopes: ScopeStack,
@@ -441,6 +441,69 @@ pub(crate) struct SyntaxCache {
     /// code blocks in one frame; without this the last-block cache would miss
     /// on every block and re-tokenize the whole document each frame.
     recent: Vec<(usize, String, Arc<Vec<Token>>)>,
+    /// Source Markdown changes on every keystroke. Keep bounded line results
+    /// across revisions, reusing a suffix only when its incoming parser state
+    /// is identical (fences/HTML blocks can change the meaning of later lines).
+    markdown_lines: Vec<MarkdownLine>,
+    #[cfg(test)]
+    markdown_parsed_lines: usize,
+}
+
+struct MarkdownLine {
+    text: String,
+    before: Checkpoint,
+    after: Checkpoint,
+    tokens: Vec<Token>,
+}
+
+fn markdown_tokens(cache: &mut SyntaxCache, text: &str) -> Vec<Token> {
+    // The caller bounds both bytes and physical lines before entering here.
+    let lines: Vec<_> = text.split_inclusive('\n').collect();
+    let old = std::mem::take(&mut cache.markdown_lines);
+    let prefix = lines.iter().zip(&old).take_while(|(a, b)| **a == b.text).count();
+    let suffix = lines[prefix..].iter().rev().zip(old[prefix..].iter().rev())
+        .take_while(|(a, b)| **a == b.text).count();
+    let old_len = old.len();
+    let mut old: Vec<_> = old.into_iter().map(Some).collect();
+    let mut state = Checkpoint {
+        parser: ParseState::new(syntax_for("Markdown")),
+        scopes: ScopeStack::new(),
+    };
+    let mut saved = Vec::new();
+    let mut output = Vec::new();
+    let mut offset = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let reusable = if index < prefix {
+            Some(index)
+        } else if index >= lines.len() - suffix {
+            let at = old_len - (lines.len() - index);
+            old[at].as_ref().filter(|entry| entry.before == state).map(|_| at)
+        } else {
+            None
+        };
+        let entry = if let Some(at) = reusable {
+            old[at].take().unwrap()
+        } else {
+            let before = state.clone();
+            let mut tokens = Vec::new();
+            if line.len() > 16 * 1024 {
+                push_token(&mut tokens, 0..line.len(), Kind::Text);
+            } else {
+                parse_line(&mut state, line, syntaxes(), &mut tokens, 0);
+                #[cfg(test)]
+                { cache.markdown_parsed_lines += 1; }
+            }
+            MarkdownLine { text: (*line).to_owned(), before, after: state.clone(), tokens }
+        };
+        state = entry.after.clone();
+        for token in &entry.tokens {
+            push_token(&mut output, offset + token.range.start..offset + token.range.end, token.kind);
+        }
+        offset += line.len();
+        saved.push(entry);
+    }
+    cache.markdown_lines = saved;
+    output
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,7 +557,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Token {
     range: Range<usize>,
     kind: Kind,
@@ -720,8 +783,16 @@ impl Render {
         {
             let mut c = cache.lock().unwrap();
             if c.key.as_ref() != Some(&key) {
+                let markdown_lines = if language == "Markdown"
+                    && c.key.as_ref().is_some_and(|old| old.0 == language)
+                {
+                    std::mem::take(&mut c.markdown_lines)
+                } else {
+                    Vec::new()
+                };
                 *c = SyntaxCache {
                     key: Some(key),
+                    markdown_lines,
                     ..Default::default()
                 };
             }
@@ -766,7 +837,9 @@ impl Render {
         let started = std::time::Instant::now();
         for (line_number, line) in full[position..offset].split_inclusive('\n').enumerate() {
             // No token output is needed for offscreen prefix lines.
-            if line.len() <= 16 * 1024 && let Ok(ops) = state.parser.parse_line(line, syntaxes()) {
+            if line.len() <= 16 * 1024
+                && let Ok(ops) = state.parser.parse_line(line, syntaxes())
+            {
                 for (_, op) in ops {
                     let _ = state.scopes.apply(&op);
                 }
@@ -775,7 +848,9 @@ impl Render {
             if line_number % 128 == 127 {
                 cache.checkpoints.insert(position, state.clone());
             }
-            if (started.elapsed() >= std::time::Duration::from_millis(6) || line_number >= 511) && position < offset {
+            if (started.elapsed() >= std::time::Duration::from_millis(6) || line_number >= 511)
+                && position < offset
+            {
                 cache.checkpoints.insert(position, state);
                 return false;
             }
@@ -808,6 +883,16 @@ impl Render {
             remember_tokens(&mut cache, offset, text, tokens.clone());
             return tokens;
         }
+        if self.language == "Markdown" && offset == 0 {
+            if text.len() <= 2 * 1024 * 1024
+                && text.bytes().filter(|byte| *byte == b'\n').take(20_001).count() < 20_000
+            {
+                let tokens = Arc::new(markdown_tokens(&mut cache, text));
+                remember_tokens(&mut cache, offset, text, tokens.clone());
+                return tokens;
+            }
+            cache.markdown_lines.clear();
+        }
         let mut state = cache
             .checkpoints
             .get(&offset)
@@ -821,7 +906,9 @@ impl Render {
         for line in text.split_inclusive('\n') {
             if line.len() > 16 * 1024 {
                 push_token(&mut tokens, position..position + line.len(), Kind::Text);
-            } else { parse_line(&mut state, line, syntaxes(), &mut tokens, position); }
+            } else {
+                parse_line(&mut state, line, syntaxes(), &mut tokens, position);
+            }
             position += line.len();
         }
         let tokens = Arc::new(tokens);
@@ -877,14 +964,11 @@ impl Render {
     }
 }
 
-fn remember_tokens(
-    cache: &mut SyntaxCache,
-    offset: usize,
-    text: &str,
-    tokens: Arc<Vec<Token>>,
-) {
+fn remember_tokens(cache: &mut SyntaxCache, offset: usize, text: &str, tokens: Arc<Vec<Token>>) {
     cache.last = Some((offset, text.to_owned(), tokens.clone()));
-    cache.recent.retain(|(at, cached, _)| !(*at == offset && cached == text));
+    cache
+        .recent
+        .retain(|(at, cached, _)| !(*at == offset && cached == text));
     cache.recent.push((offset, text.to_owned(), tokens));
     if cache.recent.len() > 8 {
         cache.recent.remove(0);
@@ -903,10 +987,7 @@ pub(crate) fn code_syntax_name(label: &str) -> String {
         .split(|character: char| character.is_whitespace() || character == ',')
         .next()
         .unwrap_or("");
-    resolve_known(first).map_or_else(
-        || "Plain Text".to_owned(),
-        |syntax| syntax.name.clone(),
-    )
+    resolve_known(first).map_or_else(|| "Plain Text".to_owned(), |syntax| syntax.name.clone())
 }
 
 /// Resolve a user-typed fence label by extension, token or display name.
@@ -946,7 +1027,12 @@ pub(crate) fn code_job(
 ) -> egui::text::LayoutJob {
     let language = code_syntax_name(label);
     if language == "Plain Text" {
-        return egui::text::LayoutJob::simple(text.to_owned(), font, Colors::preset(dark).text, width);
+        return egui::text::LayoutJob::simple(
+            text.to_owned(),
+            font,
+            Colors::preset(dark).text,
+            width,
+        );
     }
     let mut renderers = code_renderers().lock().unwrap();
     let render = renderers
@@ -1038,6 +1124,13 @@ pub(crate) fn language_options() -> Vec<String> {
         .collect();
     names.sort_unstable();
     names.dedup();
+    // Friendly display aliases for noisy TextMate syntax names.
+    for name in &mut names {
+        if name == "commands-builtin-shell-bash" { *name = "Bash".to_owned(); }
+        if name == "PHP Source" { *name = "PHP Source".to_owned(); }
+    }
+    names.sort_unstable();
+    names.dedup();
     let common = [
         "text",
         "JSON",
@@ -1103,7 +1196,19 @@ pub(crate) fn language_picker(
     enabled: bool,
 ) -> Option<Option<String>> {
     let selected = effective_language(file);
-    let label = format!("{selected}  ▴");
+    let selected_initial = if matches!(selected.as_str(), "text" | "Plain Text") {
+        'T'
+    } else {
+        language_initial(&selected)
+    };
+    let label = format!(
+        "{}  ▴",
+        if matches!(selected.as_str(), "text" | "Plain Text") {
+            "Text"
+        } else {
+            &selected
+        }
+    );
     let font = egui::FontId::proportional(12.0);
     let galley = ui.painter().layout_no_wrap(label, font, pal.text_faint);
     let (rect, _) = ui.allocate_exact_size(
@@ -1139,6 +1244,7 @@ pub(crate) fn language_picker(
         open = !open;
         ui.memory_mut(|m| {
             if open {
+                m.data.insert_temp(id.with("page"), Some(selected_initial));
                 m.open_popup(id)
             } else {
                 m.close_popup()
@@ -1149,7 +1255,48 @@ pub(crate) fn language_picker(
         return None;
     }
     let mut picked = None;
-    let popup = egui::Area::new(id.with("popup"))
+    let current_page = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<char>>(id.with("page")))
+        .unwrap_or(Some(selected_initial));
+    let auto_label = if lang == Lang::ZhCn {
+        "自动识别（文件名）"
+    } else {
+        "Auto detect (filename)"
+    };
+    let auto_display = if file.language_override.is_none() {
+        format!("{} {}", auto_label, if selected == "text" { "Text" } else { &selected })
+    } else {
+        auto_label.to_owned()
+    };
+    let popup_width = if let Some(initial) = current_page {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let text_width = |name: &str| {
+            ui.painter()
+                .layout_no_wrap(name.to_owned(), font.clone(), pal.text_main)
+                .size()
+                .x
+        };
+        language_groups()
+            .iter()
+            .find(|(letter, _)| *letter == initial)
+            .map(|(_, names)| {
+                names
+                    .iter()
+                    .map(|name| text_width(if name == "text" { "Text" } else { name }))
+                    .fold(0.0_f32, f32::max)
+            })
+            .unwrap_or_else(|| text_width(auto_label))
+            + 3.0 * text_width(" ")
+    } else {
+        178.0
+    };
+    // Animate only the width; keep the popup anchored to the status control so
+    // switching between the alphabet index and a language group feels natural.
+    let animated_width = ui.ctx().animate_value_with_time(
+        id.with("popup_width"), popup_width, 0.14,
+    );
+    let popup = egui::Area::new(id.with(("popup", current_page)))
         .order(egui::Order::Foreground)
         .pivot(egui::Align2::LEFT_BOTTOM)
         .fixed_pos(rect.left_top() - egui::vec2(0.0, 8.0))
@@ -1160,62 +1307,112 @@ pub(crate) fn language_picker(
             egui::Frame::popup(ui.style())
                 .fill(pal.bg_panel)
                 .show(ui, |ui| {
-                    ui.set_width(220.0);
-                    ui.label(
-                        egui::RichText::new(if lang == Lang::ZhCn {
-                            "工作区语言"
-                        } else {
-                            "Workspace language"
-                        })
-                        .strong(),
-                    );
-                    let auto = ui.selectable_label(
-                        file.language_override.is_none(),
-                        if lang == Lang::ZhCn {
-                            "自动识别（文件名）"
-                        } else {
-                            "Auto detect (filename)"
-                        },
-                    );
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(id.with("auto"), auto.rect));
-                    if auto.clicked() {
-                        picked = Some(None);
+                    ui.set_width(animated_width);
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    if (animated_width - popup_width).abs() > 0.5 {
+                        ui.ctx().request_repaint();
                     }
-                    ui.separator();
-                    // This is a menu: moving from the status button to an item must
-                    // not become an inertial drag that scrolls on the next opening.
-                    egui::ScrollArea::vertical()
-                        .id_salt(id.with("scroll"))
-                        .drag_to_scroll(false)
-                        .max_height((ui.ctx().screen_rect().height() - 160.0).clamp(100.0, 340.0))
-                        .show(ui, |ui| {
-                            for (index, (initial, names)) in
-                                language_groups().iter().enumerate()
-                            {
-                                if index > 0 {
-                                    ui.add_space(4.0);
-                                }
-                                let header = ui.label(
-                                    egui::RichText::new(initial.to_string())
-                                        .size(11.0)
-                                        .strong()
-                                        .color(pal.text_faint),
-                                );
-                                ui.ctx().data_mut(|d| {
-                                    d.insert_temp(id.with(("group", *initial)), header.rect)
-                                });
-                                for name in names {
-                                    let row =
-                                        ui.selectable_label(selected == name.as_str(), name);
-                                    ui.ctx()
-                                        .data_mut(|d| d.insert_temp(id.with(name), row.rect));
-                                    if row.clicked() {
-                                        picked = Some(Some(name.clone()));
+                    let mut page = current_page;
+                    ui.horizontal(|ui| {
+                        if let Some(initial) = page {
+                            let back = ui.button("‹").on_hover_text(if lang == Lang::ZhCn {
+                                "返回字母索引"
+                            } else {
+                                "Back to alphabet"
+                            });
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(id.with("back"), back.rect));
+                            if back.clicked() {
+                                page = None;
+                            }
+                            ui.label(egui::RichText::new(initial.to_string()).strong().size(17.0));
+                        } else {
+                            ui.label(
+                                egui::RichText::new(if lang == Lang::ZhCn {
+                                    "选择首字母"
+                                } else {
+                                    "Choose initial"
+                                })
+                                .strong(),
+                            );
+                        }
+                    });
+                    if page.is_none() {
+                        let auto = ui.selectable_label(file.language_override.is_none(), auto_display.as_str());
+                        ui.ctx().data_mut(|d| d.insert_temp(id.with("auto"), auto.rect));
+                        if auto.clicked() { picked = Some(None); }
+                        ui.separator();
+                    }
+                    if let Some(initial) = page {
+                        egui::ScrollArea::vertical()
+                            .id_salt(id.with(("scroll", initial)))
+                            .drag_to_scroll(false)
+                            .max_height(
+                                (ui.ctx().screen_rect().height() - 180.0).clamp(100.0, 300.0),
+                            )
+                            .show(ui, |ui| {
+                                if let Some((_, names)) = language_groups()
+                                    .iter()
+                                    .find(|(letter, _)| *letter == initial)
+                                {
+                                    for name in names {
+                                        let display = if name == "text" { "Text" } else { name.as_str() };
+                                        let row = ui.selectable_label(
+                                            selected == *name
+                                                || selected == "Plain Text" && name == "text",
+                                            display,
+                                        );
+                                        ui.ctx()
+                                            .data_mut(|d| d.insert_temp(id.with(name), row.rect));
+                                        if row.clicked() {
+                                            picked = Some(Some(name.clone()));
+                                        }
                                     }
                                 }
-                            }
-                        });
+                            });
+                    } else {
+                        egui::Grid::new(id.with("alphabet_grid"))
+                            .num_columns(6)
+                            .spacing([4.0, 4.0])
+                            .show(ui, |ui| {
+                                for (index, initial) in
+                                    ('A'..='Z').chain(std::iter::once('#')).enumerate()
+                                {
+                                    let available = language_groups()
+                                        .iter()
+                                        .any(|(letter, _)| *letter == initial);
+                                    let ink = if available {
+                                        pal.accent
+                                    } else {
+                                        pal.text_faint.gamma_multiply(0.35)
+                                    };
+                                    let row = ui.add_enabled(
+                                        available,
+                                        egui::Button::new(
+                                            egui::RichText::new(initial.to_string())
+                                                .color(ink)
+                                                .size(15.0),
+                                        )
+                                        .min_size(egui::vec2(25.0, 25.0)),
+                                    );
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(id.with(("letter", initial)), row.rect);
+                                        d.insert_temp(
+                                            id.with(("letter_enabled", initial)),
+                                            available,
+                                        );
+                                    });
+                                    if row.clicked() {
+                                        page = Some(initial);
+                                    }
+                                    if index % 6 == 5 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(id.with("page"), page));
                 });
         });
     #[cfg(test)]
@@ -1356,15 +1553,32 @@ impl LiteTextApp {
             .color(pal.text_faint),
         );
         ui.add_space(8.0);
-        let texture_label = if zh { "工作区纹路" } else { "Workspace texture" };
+        let texture_label = if zh {
+            "工作区纹路"
+        } else {
+            "Workspace texture"
+        };
         let preset_label = if zh { "内置风格" } else { "Preset" };
-        let label_width = [texture_label, preset_label].into_iter().map(|label| {
-            ui.painter().layout_no_wrap(label.to_owned(),
-                egui::TextStyle::Body.resolve(ui.style()), pal.text_main).size().x
-        }).fold(0.0_f32, f32::max);
-        let selector_width = 230.0_f32.min((ui.available_width() - label_width - ui.spacing().item_spacing.x).max(100.0));
+        let label_width = [texture_label, preset_label]
+            .into_iter()
+            .map(|label| {
+                ui.painter()
+                    .layout_no_wrap(
+                        label.to_owned(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        pal.text_main,
+                    )
+                    .size()
+                    .x
+            })
+            .fold(0.0_f32, f32::max);
+        let selector_width = 230.0_f32
+            .min((ui.available_width() - label_width - ui.spacing().item_spacing.x).max(100.0));
         ui.horizontal_wrapped(|ui| {
-            ui.add_sized([label_width, 26.0], egui::Label::new(texture_label).halign(egui::Align::LEFT));
+            ui.add_sized(
+                [label_width, 26.0],
+                egui::Label::new(texture_label).halign(egui::Align::LEFT),
+            );
             if let Some(texture) = crate::dropdown(
                 ui,
                 pal,
@@ -1381,7 +1595,10 @@ impl LiteTextApp {
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.add_sized([label_width, 26.0], egui::Label::new(preset_label).halign(egui::Align::LEFT));
+            ui.add_sized(
+                [label_width, 26.0],
+                egui::Label::new(preset_label).halign(egui::Align::LEFT),
+            );
             if let Some(preset) = crate::dropdown(
                 ui,
                 pal,
@@ -1551,13 +1768,20 @@ mod tests {
             assert_eq!(restored.preset, theme.preset);
             assert_eq!(restored.syntax, theme.syntax);
             assert_eq!(restored.custom, theme.custom);
-            let app = LiteTextApp { workspace_theme: restored, ..Default::default() };
+            let app = LiteTextApp {
+                workspace_theme: restored,
+                ..Default::default()
+            };
             let restored: LiteTextApp =
                 serde_json::from_str(&serde_json::to_string(&app).unwrap()).unwrap();
             assert_eq!(restored.workspace_theme.texture, texture);
             for dark in [false, true] {
                 let render = Render::prepare(
-                    &restored.workspace_theme, dark, "text".into(), (0, 0), Default::default(),
+                    &restored.workspace_theme,
+                    dark,
+                    "text".into(),
+                    (0, 0),
+                    Default::default(),
                 );
                 assert_eq!(render.texture, texture);
                 assert_eq!(render.colors, theme.colors(dark));
@@ -1571,7 +1795,10 @@ mod tests {
         for lang in [Lang::ZhCn, Lang::En] {
             let ctx = egui::Context::default();
             crate::setup_fonts(&ctx);
-            let mut app = LiteTextApp { lang, ..Default::default() };
+            let mut app = LiteTextApp {
+                lang,
+                ..Default::default()
+            };
             app.workspace_theme.preset = Preset::Nord;
             app.workspace_theme.custom = Some(Colors::preset(false));
             app.workspace_theme.syntax = false;
@@ -1584,17 +1811,29 @@ mod tests {
                 })
             };
             let mut output = frame(&mut app, vec![]);
-            for _ in 0..2 { output = frame(&mut app, vec![]); }
+            for _ in 0..2 {
+                output = frame(&mut app, vec![]);
+            }
             let zh = lang == Lang::ZhCn;
-            let label = if zh { "工作区纹路" } else { "Workspace texture" };
+            let label = if zh {
+                "工作区纹路"
+            } else {
+                "Workspace texture"
+            };
             assert!(output.shapes.iter().any(|shape| matches!(
                 &shape.shape, egui::Shape::Text(text) if text.galley.text() == label
             )));
             let id = egui::Id::new("workspace_texture");
-            let button = ctx.data(|d| d.get_temp::<egui::Rect>(id.with("button_rect"))).unwrap();
-            let preset = ctx.data(|d| d.get_temp::<egui::Rect>(
-                egui::Id::new("workspace_theme_preset").with("button_rect")
-            )).unwrap();
+            let button = ctx
+                .data(|d| d.get_temp::<egui::Rect>(id.with("button_rect")))
+                .unwrap();
+            let preset = ctx
+                .data(|d| {
+                    d.get_temp::<egui::Rect>(
+                        egui::Id::new("workspace_theme_preset").with("button_rect"),
+                    )
+                })
+                .unwrap();
             assert_eq!(button.width(), 230.0);
             assert_eq!(button.width(), preset.width());
             assert!((button.left() - preset.left()).abs() < 0.1);
@@ -1604,27 +1843,36 @@ mod tests {
             )));
             let click = |app: &mut LiteTextApp, pos| {
                 for pressed in [true, false] {
-                    frame(app, vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos, button: egui::PointerButton::Primary, pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ]);
+                    frame(
+                        app,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
                 }
             };
             for texture in [Texture::Notebook, Texture::Default] {
                 click(&mut app, button.center());
-                for _ in 0..3 { frame(&mut app, vec![]); }
+                for _ in 0..3 {
+                    frame(&mut app, vec![]);
+                }
                 assert!(ctx.memory(|m| m.is_popup_open(id)));
                 for option in [Texture::Default, Texture::Notebook] {
-                    assert!(ctx.data(|d| d.get_temp::<egui::Rect>(
-                        id.with(("option_rect", option.label(zh)))
-                    )).is_some());
+                    assert!(
+                        ctx.data(|d| d
+                            .get_temp::<egui::Rect>(id.with(("option_rect", option.label(zh)))))
+                            .is_some()
+                    );
                 }
-                let option = ctx.data(|d| d.get_temp::<egui::Rect>(
-                    id.with(("option_rect", texture.label(zh)))
-                )).unwrap();
+                let option = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(id.with(("option_rect", texture.label(zh)))))
+                    .unwrap();
                 click(&mut app, option.center());
                 assert_eq!(app.workspace_theme.texture, texture);
                 assert!(!ctx.memory(|m| m.is_popup_open(id)));
@@ -1800,10 +2048,16 @@ mod tests {
             assert_eq!(serde_json::from_str::<Preset>(&json).unwrap(), preset);
             assert!(!names.contains(&json), "duplicate enum entry {preset:?}");
             names.push(json);
-            assert!(!labels.contains(&preset.label(false)), "duplicate label {preset:?}");
+            assert!(
+                !labels.contains(&preset.label(false)),
+                "duplicate label {preset:?}"
+            );
             labels.push(preset.label(false));
             assert!(!preset.label(true).is_empty());
-            let theme = WorkspaceTheme { preset, ..Default::default() };
+            let theme = WorkspaceTheme {
+                preset,
+                ..Default::default()
+            };
             let restored: WorkspaceTheme =
                 serde_json::from_str(&serde_json::to_string(&theme).unwrap()).unwrap();
             assert_eq!(restored.preset, preset);
@@ -1813,13 +2067,21 @@ mod tests {
         }
         // Existing serialized names retain their meaning, independently of ALL's size/order.
         for (name, preset) in [
-            ("Auto", Preset::Auto), ("DarkPlus", Preset::DarkPlus),
-            ("LightPlus", Preset::LightPlus), ("Darcula", Preset::Darcula),
-            ("IntelliJLight", Preset::IntelliJLight), ("Monokai", Preset::Monokai),
-            ("Mariana", Preset::Mariana), ("OneDark", Preset::OneDark), ("Nord", Preset::Nord),
+            ("Auto", Preset::Auto),
+            ("DarkPlus", Preset::DarkPlus),
+            ("LightPlus", Preset::LightPlus),
+            ("Darcula", Preset::Darcula),
+            ("IntelliJLight", Preset::IntelliJLight),
+            ("Monokai", Preset::Monokai),
+            ("Mariana", Preset::Mariana),
+            ("OneDark", Preset::OneDark),
+            ("Nord", Preset::Nord),
             ("RosePineDawn", Preset::RosePineDawn),
         ] {
-            assert_eq!(serde_json::from_value::<Preset>(serde_json::json!(name)).unwrap(), preset);
+            assert_eq!(
+                serde_json::from_value::<Preset>(serde_json::json!(name)).unwrap(),
+                preset
+            );
             assert!(Preset::ALL.contains(&preset));
         }
     }
@@ -1829,7 +2091,11 @@ mod tests {
         let luminance = |color: Color32| {
             let linear = |channel: u8| {
                 let value = channel as f64 / 255.0;
-                if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
             };
             0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
         };
@@ -1854,7 +2120,10 @@ mod tests {
                     ("gutter", colors.gutter, colors.background, muted_minimum),
                 ] {
                     let ratio = contrast(foreground, background);
-                    assert!(ratio >= minimum, "{preset:?} {slot}: {ratio:.2} < {minimum}");
+                    assert!(
+                        ratio >= minimum,
+                        "{preset:?} {slot}: {ratio:.2} < {minimum}"
+                    );
                 }
             }
         }
@@ -1917,12 +2186,26 @@ mod tests {
                 }
                 if !page {
                     // The general card can outgrow the window; scroll to the footer entries.
-                    let home = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect"))).unwrap();
+                    let home = ctx
+                        .data(|d| {
+                            d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect"))
+                        })
+                        .unwrap();
                     for _ in 0..4 {
-                        output = Some(ctx.run(raw(vec![
-                            egui::Event::PointerMoved(home.center()),
-                            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -300.0), modifiers: egui::Modifiers::NONE },
-                        ], egui::vec2(1080.0, 720.0)), |ctx| app.settings_window(ctx, pal)));
+                        output = Some(ctx.run(
+                            raw(
+                                vec![
+                                    egui::Event::PointerMoved(home.center()),
+                                    egui::Event::MouseWheel {
+                                        unit: egui::MouseWheelUnit::Point,
+                                        delta: egui::vec2(0.0, -300.0),
+                                        modifiers: egui::Modifiers::NONE,
+                                    },
+                                ],
+                                egui::vec2(1080.0, 720.0),
+                            ),
+                            |ctx| app.settings_window(ctx, pal),
+                        ));
                     }
                 }
                 let labels: Vec<_> = output
@@ -2175,15 +2458,55 @@ mod tests {
     }
 
     #[test]
+    fn markdown_source_reuses_unchanged_lines_and_invalidates_changed_fence_state() {
+        let cache: Arc<Mutex<SyntaxCache>> = Default::default();
+        let theme = WorkspaceTheme::default();
+        let original = format!("{}tail\n", "Paragraph with **bold**.\n\n".repeat(100));
+        let initial = Render::prepare(&theme, true, "Markdown".into(), (1, 0), cache.clone());
+        initial.tokens(&original, 0);
+        let edited = original.replacen("Paragraph", "Edited paragraph", 1);
+        let updated = Render::prepare(&theme, true, "Markdown".into(), (2, 0), cache.clone());
+        let actual = updated.tokens(&edited, 0);
+        let parsed = cache.lock().unwrap().markdown_parsed_lines;
+        eprintln!("Markdown edit: parsed {parsed}/{} lines", edited.lines().count());
+        assert!(parsed < 5);
+        let fresh = Render::prepare(&theme, true, "Markdown".into(), (2, 0), Default::default());
+        assert_eq!(*actual, *fresh.tokens(&edited, 0));
+        let fenced = format!("```rust\n{edited}");
+        let updated = Render::prepare(&theme, true, "Markdown".into(), (3, 0), cache.clone());
+        let fresh = Render::prepare(&theme, true, "Markdown".into(), (3, 0), Default::default());
+        assert_eq!(*updated.tokens(&fenced, 0), *fresh.tokens(&fenced, 0));
+        // Removing an opening fence must not reuse the old embedded state.
+        let updated = Render::prepare(&theme, true, "Markdown".into(), (4, 0), cache);
+        let fresh = Render::prepare(&theme, true, "Markdown".into(), (4, 0), Default::default());
+        assert_eq!(*updated.tokens(&edited, 0), *fresh.tokens(&edited, 0));
+    }
+
+    #[test]
     fn prefix_preparation_yields_and_long_lines_use_plain_tokens() {
         let cache: Arc<Mutex<SyntaxCache>> = Default::default();
-        let render = Render::prepare(&WorkspaceTheme::default(), true, "Python".into(), (1, 0), cache.clone());
+        let render = Render::prepare(
+            &WorkspaceTheme::default(),
+            true,
+            "Python".into(),
+            (1, 0),
+            cache.clone(),
+        );
         let full = "# prefix\n".repeat(2000);
         assert!(!render.prepare_prefix(&full, full.len()));
-        let first = *cache.lock().unwrap().checkpoints.keys().next_back().unwrap();
+        let first = *cache
+            .lock()
+            .unwrap()
+            .checkpoints
+            .keys()
+            .next_back()
+            .unwrap();
         assert!(first > 0 && first <= "# prefix\n".len() * 512);
         let mut frames = 1;
-        while !render.prepare_prefix(&full, full.len()) { frames += 1; assert!(frames < 2000); }
+        while !render.prepare_prefix(&full, full.len()) {
+            frames += 1;
+            assert!(frames < 2000);
+        }
         let long = "x".repeat(20 * 1024);
         let tokens = render.tokens(&long, 0);
         assert_eq!(tokens.len(), 1);
@@ -2335,7 +2658,13 @@ mod tests {
             ctx.run(raw(events, egui::vec2(1080.0, 720.0)), |ctx| {
                 app.status_bar(ctx, &crate::DARK);
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, Lang::En);
+                    crate::draft_editor(
+                        ui,
+                        app.active_mut().unwrap(),
+                        &crate::DARK,
+                        false,
+                        Lang::En,
+                    );
                 });
             })
         };
@@ -2360,34 +2689,6 @@ mod tests {
             ctx.data(|d| d.get_temp::<egui::Rect>(popup_id.with(suffix)))
                 .unwrap()
         };
-        let scroll_to = |app: &mut LiteTextApp, suffix: &str| {
-            for _ in 0..120 {
-                let popup = ctx
-                    .data(|d| d.get_temp::<egui::Rect>(popup_id.with("popup_rect")))
-                    .unwrap();
-                let row = get_rect(suffix);
-                if popup.contains(row.center()) {
-                    return;
-                }
-                let delta = if row.center().y > popup.center().y {
-                    -120.0
-                } else {
-                    120.0
-                };
-                run(
-                    app,
-                    vec![
-                        egui::Event::PointerMoved(popup.center()),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: egui::vec2(0.0, delta),
-                            modifiers: Default::default(),
-                        },
-                    ],
-                );
-            }
-            panic!("could not scroll the language menu to {suffix}");
-        };
         run(&mut app, vec![]);
         run(&mut app, vec![]);
         let rect = get_rect("rect");
@@ -2395,16 +2696,35 @@ mod tests {
         click(&mut app, rect);
         run(&mut app, vec![]);
         run(&mut app, vec![]);
-        let header = |initial: char| {
-            ctx.data(|d| {
-                d.get_temp::<egui::Rect>(popup_id.with(("group", initial)))
-            })
-            .unwrap()
-        };
-        assert!(header('A').top() < header('B').top());
-        assert!(header('B').top() < get_rect("C").top());
-        assert!(header('T').top() < get_rect("text").top());
-        scroll_to(&mut app, "text");
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<Option<char>>(popup_id.with("page"))),
+            Some(Some('P'))
+        );
+        click(&mut app, get_rect("back"));
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<Option<char>>(popup_id.with("page"))),
+            Some(None)
+        );
+        for initial in 'A'..='Z' {
+            assert_eq!(
+                ctx.data(|d| d.get_temp::<bool>(popup_id.with(("letter_enabled", initial)))),
+                Some(
+                    language_groups()
+                        .iter()
+                        .any(|(letter, _)| *letter == initial)
+                )
+            );
+        }
+        let t = ctx
+            .data(|d| d.get_temp::<egui::Rect>(popup_id.with(("letter", 'T'))))
+            .unwrap();
+        click(&mut app, t);
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
         let text_row = get_rect("text");
         click(&mut app, text_row);
         assert_eq!(
@@ -2432,10 +2752,23 @@ mod tests {
         run(&mut app, vec![]);
         run(&mut app, vec![]);
         assert!(ctx.memory(|m| m.is_popup_open(popup_id)));
-        scroll_to(&mut app, "JSON");
+        click(&mut app, get_rect("back"));
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
+        let j = ctx
+            .data(|d| d.get_temp::<egui::Rect>(popup_id.with(("letter", 'J'))))
+            .unwrap();
+        click(&mut app, j);
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
         click(&mut app, get_rect("JSON"));
         assert_eq!(effective_language(app.active().unwrap()), "JSON");
-        assert_eq!(app.active().unwrap().editor_state.folds.width(), crate::json_plugin::FOLD_WIDTH);
+        assert_eq!(
+            app.active().unwrap().editor_state.folds.width(),
+            crate::json_plugin::FOLD_WIDTH
+        );
         let render = app
             .active()
             .unwrap()
@@ -2455,6 +2788,8 @@ mod tests {
         click(&mut app, get_rect("rect"));
         run(&mut app, vec![]);
         run(&mut app, vec![]);
+        click(&mut app, get_rect("back"));
+        for _ in 0..3 { run(&mut app, vec![]); }
         click(&mut app, get_rect("auto"));
         assert_eq!(effective_language(app.active().unwrap()), "Python");
         assert_eq!(app.active().unwrap().editor_state.folds.width(), 0.0);
@@ -2704,7 +3039,11 @@ mod tests {
             for dark in [false, true] {
                 let background = preset.colors(dark).background;
                 let gutter = crate::editor::gutter_background(background);
-                assert!(gutter.r() <= background.r() && gutter.g() <= background.g() && gutter.b() <= background.b());
+                assert!(
+                    gutter.r() <= background.r()
+                        && gutter.g() <= background.g()
+                        && gutter.b() <= background.b()
+                );
                 assert_ne!(gutter, background);
             }
         }
@@ -2713,26 +3052,52 @@ mod tests {
                 let ctx = egui::Context::default();
                 let mut app = LiteTextApp::default();
                 app.new_document();
-                let original = format!("{{\n{}  \"tail\": true\n}}\n", "  \"key\": 123,\n".repeat(if large { 25_000 } else { 3 }));
+                let original = format!(
+                    "{{\n{}  \"tail\": true\n}}\n",
+                    "  \"key\": 123,\n".repeat(if large { 25_000 } else { 3 })
+                );
                 let file = app.active_mut().unwrap();
                 file.draft_text = Some(original.clone());
                 file.sync_draft();
                 file.language_override = Some("JSON".into());
                 let colors = Colors::preset(dark);
-                configure(file, &WorkspaceTheme { custom: Some(colors), ..Default::default() }, dark);
+                configure(
+                    file,
+                    &WorkspaceTheme {
+                        custom: Some(colors),
+                        ..Default::default()
+                    },
+                    dark,
+                );
                 let output = ctx.run(raw(vec![], egui::vec2(1080.0, 720.0)), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        crate::draft_editor(ui, app.active_mut().unwrap(), if dark { &crate::DARK } else { &crate::LIGHT }, false, Lang::En);
+                        crate::draft_editor(
+                            ui,
+                            app.active_mut().unwrap(),
+                            if dark { &crate::DARK } else { &crate::LIGHT },
+                            false,
+                            Lang::En,
+                        );
                     });
                 });
                 let gutter_bg = crate::editor::gutter_background(colors.background);
-                let lanes: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                    egui::Shape::Rect(rect) if rect.fill == gutter_bg => Some(rect.rect),
-                    _ => None,
-                }).collect();
-                assert!(lanes.len() >= 2, "number and fold lanes must share the darker background");
+                let lanes: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == gutter_bg => Some(rect.rect),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    lanes.len() >= 2,
+                    "number and fold lanes must share the darker background"
+                );
                 assert!(lanes.iter().any(|rect| rect.height() > 500.0));
-                assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(original.as_str()));
+                assert_eq!(
+                    app.active().unwrap().draft_text.as_deref(),
+                    Some(original.as_str())
+                );
             }
         }
     }
@@ -2825,6 +3190,4 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         }
     }
-
-
 }

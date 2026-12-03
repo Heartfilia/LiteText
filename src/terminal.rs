@@ -112,7 +112,10 @@ pub(crate) fn discover() -> Vec<Installed> {
     {
         for &(name, command) in programs.iter() {
             if let Some(path) = in_path(command) {
-                found.push(Installed { name: name.to_owned(), path });
+                found.push(Installed {
+                    name: name.to_owned(),
+                    path,
+                });
             }
         }
         found
@@ -329,12 +332,16 @@ impl LiteTextApp {
 
     pub(crate) fn terminal_settings_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let zh = self.lang == Lang::ZhCn;
-        let toggle = ui.checkbox(&mut self.terminal.show_toolbar_button, if zh {
-            "工具栏显示打开终端"
-        } else {
-            "Show Open terminal in toolbar"
-        });
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("show_terminal_toolbar_rect"), toggle.rect));
+        let toggle = ui.checkbox(
+            &mut self.terminal.show_toolbar_button,
+            if zh {
+                "工具栏显示打开终端"
+            } else {
+                "Show Open terminal in toolbar"
+            },
+        );
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("show_terminal_toolbar_rect"), toggle.rect));
         let installed = self.terminal_installed.get_or_insert_with(discover);
         let label = if self.terminal.custom {
             if zh { "自定义" } else { "Custom" }.to_owned()
@@ -414,13 +421,20 @@ impl LiteTextApp {
             // Keep this secondary action content-sized even inside a justified
             // settings card; a direct button inherits the full card width.
             ui.horizontal(|ui| {
-                let refresh = ui.button(egui::RichText::new(if zh {
-                    "重新检测本机终端"
-                } else {
-                    "Refresh installed terminals"
-                }).size(12.0));
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("terminal_refresh_rect"), refresh.rect));
-                if refresh.clicked() { self.terminal_installed = None; }
+                let refresh = ui.button(
+                    egui::RichText::new(if zh {
+                        "重新检测本机终端"
+                    } else {
+                        "Refresh installed terminals"
+                    })
+                    .size(12.0),
+                );
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("terminal_refresh_rect"), refresh.rect)
+                });
+                if refresh.clicked() {
+                    self.terminal_installed = None;
+                }
             });
         }
         ui.label(
@@ -473,9 +487,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_detection_includes_otty() {
-        assert!(WINDOWS_PROGRAMS
-            .iter()
-            .any(|(name, exe)| *name == "Otty" && *exe == "otty.exe"));
+        assert!(
+            WINDOWS_PROGRAMS
+                .iter()
+                .any(|(name, exe)| *name == "Otty" && *exe == "otty.exe")
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -492,13 +508,31 @@ mod tests {
             assert_eq!(found[0].name, "Otty");
             assert_eq!(found[0].path, bundle);
             let directory = temp.path().join("中文 path ' ; $(touch nope)");
-            let launch = plan(&Settings { program: Some(bundle.clone()), ..Default::default() }, directory.clone()).unwrap();
+            let launch = plan(
+                &Settings {
+                    program: Some(bundle.clone()),
+                    ..Default::default()
+                },
+                directory.clone(),
+            )
+            .unwrap();
             assert_eq!(launch.program, Path::new("/usr/bin/open"));
-            assert_eq!(launch.args, vec![OsString::from("-a"), bundle.into_os_string(), directory.clone().into_os_string()]);
+            assert_eq!(
+                launch.args,
+                vec![
+                    OsString::from("-a"),
+                    bundle.into_os_string(),
+                    directory.clone().into_os_string()
+                ]
+            );
             assert_eq!(launch.directory, directory);
         }
         let found = discover_macos(&[system.clone(), user]);
-        assert_eq!(found.len(), 1, "duplicate installations should appear only once");
+        assert_eq!(
+            found.len(),
+            1,
+            "duplicate installations should appear only once"
+        );
         assert_eq!(found[0].path, system.join("Otty.app"));
     }
 
@@ -624,7 +658,10 @@ mod tests {
             app.new_document();
             let _ = ctx.run(raw(), |ctx| app.top_bar(ctx, &crate::DARK));
             assert!(!app.terminal.show_toolbar_button);
-            assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("terminal_button_rect"))).is_none());
+            assert!(
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("terminal_button_rect")))
+                    .is_none()
+            );
             app.terminal.show_toolbar_button = true;
             for _ in 0..3 {
                 let _ = ctx.run(raw(), |ctx| app.top_bar(ctx, &crate::DARK));
@@ -666,18 +703,29 @@ mod tests {
                     _ => None,
                 });
             assert!(text.is_some());
-            let toggle = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("show_terminal_toolbar_rect"))).unwrap();
+            let toggle = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("show_terminal_toolbar_rect")))
+                .unwrap();
             assert!(toggle.bottom() < text.unwrap().pos.y);
             for pressed in [true, false] {
                 let mut input = raw();
-                input.events = vec![egui::Event::PointerMoved(toggle.center()), egui::Event::PointerButton {
-                    pos: toggle.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-                }];
+                input.events = vec![
+                    egui::Event::PointerMoved(toggle.center()),
+                    egui::Event::PointerButton {
+                        pos: toggle.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ];
                 let _ = ctx.run(input, |ctx| app.settings_window(ctx, &crate::DARK));
             }
             assert!(!app.terminal.show_toolbar_button);
             let _ = ctx.run(raw(), |ctx| app.top_bar(ctx, &crate::DARK));
-            assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("terminal_button_rect"))).is_none());
+            assert!(
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("terminal_button_rect")))
+                    .is_none()
+            );
             let entry = ctx
                 .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_workspace_theme_rect")))
                 .unwrap();

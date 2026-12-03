@@ -101,7 +101,9 @@ pub(crate) fn to_html(markdown: &str, title: &str) -> String {
     render_blocks(&parse_blocks(markdown), &mut body, &mut Slugs::new());
     let mut html = String::with_capacity(body.len() + STYLE.len() + 512);
     html.push_str("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n");
-    html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
+    html.push_str(
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>",
+    );
     push_escaped(&mut html, title);
     html.push_str("</title>\n<style>");
     html.push_str(STYLE);
@@ -277,7 +279,10 @@ fn consume_fence(lines: &[&str], start: usize, fence: &str) -> (String, String, 
 
 /// Keeps only the characters a `language-*` class may safely contain.
 fn fence_language(info: &str) -> String {
-    let token = info.split(|c: char| c.is_whitespace() || c == ',').next().unwrap_or("");
+    let token = info
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next()
+        .unwrap_or("");
     token
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#'))
@@ -368,7 +373,11 @@ fn item_start(line: &str) -> Option<ItemStart> {
     if spaces == 0 {
         return None;
     }
-    Some(ItemStart { ordered, number, text_at: indent + marker_len + spaces })
+    Some(ItemStart {
+        ordered,
+        number,
+        text_at: indent + marker_len + spaces,
+    })
 }
 
 fn consume_list(lines: &[&str], start: usize, first: ItemStart) -> (List, usize) {
@@ -387,10 +396,7 @@ fn consume_list(lines: &[&str], start: usize, first: ItemStart) -> (List, usize)
                 items.push(line[item.text_at..].to_string());
                 index += 1;
             }
-            _ if !items.is_empty()
-                && line.starts_with([' ', '\t'])
-                && !starts_block(line) =>
-            {
+            _ if !items.is_empty() && line.starts_with([' ', '\t']) && !starts_block(line) => {
                 if let Some(last) = items.last_mut() {
                     last.push('\n');
                     last.push_str(line.trim());
@@ -400,7 +406,14 @@ fn consume_list(lines: &[&str], start: usize, first: ItemStart) -> (List, usize)
             _ => break,
         }
     }
-    (List { ordered: first.ordered, start: number, items }, index)
+    (
+        List {
+            ordered: first.ordered,
+            start: number,
+            items,
+        },
+        index,
+    )
 }
 
 fn starts_block(line: &str) -> bool {
@@ -654,7 +667,9 @@ fn inline(out: &mut String, text: &str, allow_links: bool) {
             '!' if rest.starts_with("![") => index += image(out, rest),
             '[' if allow_links => index += link(out, rest),
             '~' if rest.starts_with("~~") => index += emphasis(out, rest, "~~", "del", allow_links),
-            '*' if rest.starts_with("**") => index += emphasis(out, rest, "**", "strong", allow_links),
+            '*' if rest.starts_with("**") => {
+                index += emphasis(out, rest, "**", "strong", allow_links)
+            }
             '*' => index += emphasis(out, rest, "*", "em", allow_links),
             _ => {
                 push_char_escaped(out, ch);
@@ -729,7 +744,10 @@ fn find_single_star(text: &str) -> Option<usize> {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'*' {
-            let run = bytes[index..].iter().take_while(|byte| **byte == b'*').count();
+            let run = bytes[index..]
+                .iter()
+                .take_while(|byte| **byte == b'*')
+                .count();
             if run == 1 {
                 return Some(index);
             }
@@ -744,7 +762,11 @@ fn find_single_star(text: &str) -> Option<usize> {
 fn emphasis(out: &mut String, rest: &str, marker: &str, tag: &str, allow_links: bool) -> usize {
     let width = marker.len();
     let inner = &rest[width..];
-    let close = if marker == "*" { find_single_star(inner) } else { inner.find(marker) };
+    let close = if marker == "*" {
+        find_single_star(inner)
+    } else {
+        inner.find(marker)
+    };
     let Some(close) = close else {
         out.push_str(marker);
         return width;
@@ -836,7 +858,11 @@ fn link_parts(rest: &str, opener: &str) -> Option<(String, String, usize)> {
         return None;
     }
     let (destination, consumed) = parse_destination(tail)?;
-    Some((label.to_string(), destination, opener.len() + close + 1 + consumed))
+    Some((
+        label.to_string(),
+        destination,
+        opener.len() + close + 1 + consumed,
+    ))
 }
 
 /// Returns `Some` for targets that are safe to keep. Relative paths, anchors
@@ -850,7 +876,10 @@ fn sanitize_url(raw: &str) -> Option<String> {
         .filter(|ch| !ch.is_whitespace() && !ch.is_control())
         .collect();
     let scheme = normalized.to_ascii_lowercase();
-    if BLOCKED_SCHEMES.iter().any(|blocked| scheme.starts_with(blocked)) {
+    if BLOCKED_SCHEMES
+        .iter()
+        .any(|blocked| scheme.starts_with(blocked))
+    {
         return None;
     }
     Some(url.to_string())
@@ -901,7 +930,10 @@ fn slug(text: &str, slugs: &mut Slugs) -> String {
         if ch.is_alphanumeric() {
             base.extend(ch.to_lowercase());
             pending_dash = false;
-        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !base.is_empty() && !pending_dash {
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_')
+            && !base.is_empty()
+            && !pending_dash
+        {
             base.push('-');
             pending_dash = true;
         }
@@ -913,7 +945,11 @@ fn slug(text: &str, slugs: &mut Slugs) -> String {
         base.push_str("section");
     }
     let entry = slugs.entry(base.clone()).or_insert(0);
-    let slug = if *entry == 0 { base } else { format!("{base}-{entry}") };
+    let slug = if *entry == 0 {
+        base
+    } else {
+        format!("{base}-{entry}")
+    };
     *entry += 1;
     slug
 }
@@ -929,8 +965,14 @@ mod tests {
     #[test]
     fn atx_headings_emit_slug_ids() {
         let html = body("# Hello, World!\n\n## 二级 标题\n\n###### deep");
-        assert!(html.contains("<h1 id=\"hello-world\">Hello, World!</h1>"), "{html}");
-        assert!(html.contains("<h2 id=\"二级-标题\">二级 标题</h2>"), "{html}");
+        assert!(
+            html.contains("<h1 id=\"hello-world\">Hello, World!</h1>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<h2 id=\"二级-标题\">二级 标题</h2>"),
+            "{html}"
+        );
         assert!(html.contains("<h6 id=\"deep\">deep</h6>"), "{html}");
         assert!(!html.contains("<h7"), "{html}");
         assert!(body("####### seven").contains("####### seven"));
@@ -948,10 +990,19 @@ mod tests {
     #[test]
     fn fenced_code_escapes_markup_and_keeps_language() {
         let html = body("```rust\nfn main() { println!(\"<b>&\"); }\n```");
-        assert!(html.contains("<pre><code class=\"language-rust\">"), "{html}");
-        assert!(html.contains("println!(&quot;&lt;b&gt;&amp;&quot;);"), "{html}");
+        assert!(
+            html.contains("<pre><code class=\"language-rust\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("println!(&quot;&lt;b&gt;&amp;&quot;);"),
+            "{html}"
+        );
         assert!(!html.contains("<b>"), "{html}");
-        assert!(body("```\nplain & <text>\n```").contains("<pre><code>plain &amp; &lt;text&gt;\n</code></pre>"));
+        assert!(
+            body("```\nplain & <text>\n```")
+                .contains("<pre><code>plain &amp; &lt;text&gt;\n</code></pre>")
+        );
     }
 
     #[test]
@@ -973,13 +1024,21 @@ mod tests {
              [spaced](<./my file.md>)",
         );
         assert!(
-            html.contains("<a href=\"https://example.com/a?x=1&amp;y=2\" rel=\"noopener noreferrer\">docs</a>"),
+            html.contains(
+                "<a href=\"https://example.com/a?x=1&amp;y=2\" rel=\"noopener noreferrer\">docs</a>"
+            ),
             "{html}"
         );
-        assert!(html.contains("<img src=\"images/logo.png#v2\" alt=\"logo\" loading=\"lazy\">"), "{html}");
+        assert!(
+            html.contains("<img src=\"images/logo.png#v2\" alt=\"logo\" loading=\"lazy\">"),
+            "{html}"
+        );
         assert!(html.contains("<a href=\"#top\""), "{html}");
         assert!(html.contains("<a href=\"./guide.md\""), "{html}");
-        assert!(html.contains("href=\"https://en.wikipedia.org/wiki/Rust_(language)\""), "{html}");
+        assert!(
+            html.contains("href=\"https://en.wikipedia.org/wiki/Rust_(language)\""),
+            "{html}"
+        );
         assert!(html.contains("href=\"./my file.md\""), "{html}");
     }
 
@@ -989,12 +1048,30 @@ mod tests {
             "| Left | Center | Right |\n| :--- | :---: | ---: |\n| a | **b** | `c|d` |\n| <x> | 2 | 3 |",
         );
         assert!(html.contains("<table>"), "{html}");
-        assert!(html.contains("<th style=\"text-align:left\">Left</th>"), "{html}");
-        assert!(html.contains("<th style=\"text-align:center\">Center</th>"), "{html}");
-        assert!(html.contains("<th style=\"text-align:right\">Right</th>"), "{html}");
-        assert!(html.contains("<td style=\"text-align:left\">a</td>"), "{html}");
-        assert!(html.contains("<td style=\"text-align:center\"><strong>b</strong></td>"), "{html}");
-        assert!(html.contains("<td style=\"text-align:right\"><code>c|d</code></td>"), "{html}");
+        assert!(
+            html.contains("<th style=\"text-align:left\">Left</th>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<th style=\"text-align:center\">Center</th>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<th style=\"text-align:right\">Right</th>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<td style=\"text-align:left\">a</td>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<td style=\"text-align:center\"><strong>b</strong></td>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<td style=\"text-align:right\"><code>c|d</code></td>"),
+            "{html}"
+        );
         assert!(html.contains("&lt;x&gt;"), "{html}");
         assert!(!html.contains("| :--- |"), "{html}");
     }
@@ -1002,15 +1079,24 @@ mod tests {
     #[test]
     fn lists_keep_items_and_ordered_start() {
         let html = body("- one\n- two **bold**\n\n3. third\n4. fourth");
-        assert!(html.contains("<ul>\n<li>one</li>\n<li>two <strong>bold</strong></li>\n</ul>"), "{html}");
-        assert!(html.contains("<ol start=\"3\">\n<li>third</li>\n<li>fourth</li>\n</ol>"), "{html}");
+        assert!(
+            html.contains("<ul>\n<li>one</li>\n<li>two <strong>bold</strong></li>\n</ul>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<ol start=\"3\">\n<li>third</li>\n<li>fourth</li>\n</ol>"),
+            "{html}"
+        );
         assert!(!html.contains("<ul>\n<li>third"), "{html}");
     }
 
     #[test]
     fn blockquote_and_rule() {
         let html = body("> quoted **text**\n\n---\n\n* * *");
-        assert!(html.contains("<blockquote>\n<p>quoted <strong>text</strong></p>\n</blockquote>"), "{html}");
+        assert!(
+            html.contains("<blockquote>\n<p>quoted <strong>text</strong></p>\n</blockquote>"),
+            "{html}"
+        );
         assert_eq!(html.matches("<hr>").count(), 2, "{html}");
         assert!(!html.contains("<em>"), "{html}");
     }
@@ -1019,7 +1105,10 @@ mod tests {
     fn pathological_quote_nesting_degrades_instead_of_overflowing() {
         let html = body(&format!("{} deep", "> ".repeat(4_000)));
         assert!(html.contains("deep"), "{html}");
-        assert!(html.matches("<blockquote>").count() <= MAX_NESTING, "{html}");
+        assert!(
+            html.matches("<blockquote>").count() <= MAX_NESTING,
+            "{html}"
+        );
     }
 
     #[test]
@@ -1041,11 +1130,17 @@ mod tests {
         assert!(!html.contains("javascript:"), "{html}");
         assert!(!html.contains("data:text"), "{html}");
         assert!(!html.contains("<img src=x"), "{html}");
-        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{html}");
+        assert!(
+            html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{html}"
+        );
         assert!(html.contains("XSS"), "{html}");
         assert!(html.contains("pixel"), "{html}");
         assert!(html.contains("spaced"), "{html}");
-        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"), "{html}");
+        assert!(
+            html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+            "{html}"
+        );
         assert_eq!(html.matches("<a ").count(), 0, "{html}");
         assert_eq!(html.matches("<img ").count(), 0, "{html}");
     }
@@ -1055,10 +1150,15 @@ mod tests {
         let html = to_html("", "Empty </title><script>alert(1)</script>");
         assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
         assert!(
-            html.contains("<title>Empty &lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title>"),
+            html.contains(
+                "<title>Empty &lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title>"
+            ),
             "{html}"
         );
-        assert!(html.contains("@media (prefers-color-scheme: dark)"), "{html}");
+        assert!(
+            html.contains("@media (prefers-color-scheme: dark)"),
+            "{html}"
+        );
         assert!(html.contains("<body>\n</body>"), "{html}");
         assert!(html.ends_with("</body>\n</html>\n"), "{html}");
         assert!(to_html("", "T").contains("<title>T</title>"));

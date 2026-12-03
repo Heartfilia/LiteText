@@ -70,36 +70,61 @@ fn performance_section_samples_and_copies_a_report() {
     crate::perf::record_phase("editor.show", std::time::Duration::from_millis(3));
     let mut app = LiteTextApp {
         show_settings: true,
-        diagnostics_settings: Settings { unlocked: true, enabled: true },
+        diagnostics_settings: Settings {
+            unlocked: true,
+            enabled: true,
+        },
         ..Default::default()
     };
     app.diagnostics.page = true;
     app.new_document();
     let mut output = draw(&ctx, &mut app, vec![]);
-    for _ in 0..3 { output = draw(&ctx, &mut app, vec![]); }
-    let painted = |text: &str| output.shapes.iter().any(|shape|
-        matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == text));
+    for _ in 0..3 {
+        output = draw(&ctx, &mut app, vec![]);
+    }
+    let painted = |text: &str| {
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == text))
+    };
     assert!(painted("性能"));
     assert!(painted("启用采样"));
     assert!(painted("复制报告"));
-    assert!(output.shapes.iter().any(|shape| match &shape.shape {
-        egui::Shape::Text(text) => text.galley.text().starts_with("now 7.00 ms"),
-        _ => false,
-    }), "frame stats must be rendered");
-    let copy = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("performance_copy_rect"))).unwrap();
+    assert!(
+        output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.text().starts_with("now 7.00 ms"),
+            _ => false,
+        }),
+        "frame stats must be rendered"
+    );
+    let copy = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("performance_copy_rect")))
+        .unwrap();
     for pressed in [true, false] {
-        output = draw(&ctx, &mut app, vec![
-            egui::Event::PointerMoved(copy.center()),
-            egui::Event::PointerButton {
-                pos: copy.center(), button: egui::PointerButton::Primary, pressed,
-                modifiers: Default::default(),
-            },
-        ]);
+        output = draw(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(copy.center()),
+                egui::Event::PointerButton {
+                    pos: copy.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
     }
-    let copied = output.platform_output.commands.iter().find_map(|command| match command {
-        egui::OutputCommand::CopyText(text) => Some(text.clone()),
-        _ => None,
-    }).unwrap();
+    let copied = output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
     assert!(copied.contains("LiteText performance report"));
     assert!(copied.contains("editor.show:"));
     assert!(copied.contains("document: bytes="));
@@ -290,6 +315,40 @@ fn click(ctx: &egui::Context, app: &mut LiteTextApp, name: &str) {
                 },
             ],
         );
+    }
+}
+
+#[test]
+fn about_entry_shows_build_info_and_returns_without_breaking_version_unlock() {
+    for lang in [Lang::ZhCn, Lang::En] {
+        let ctx = egui::Context::default(); crate::setup_fonts(&ctx);
+        let mut app = LiteTextApp { lang, show_settings: true, ..Default::default() };
+        let mut footer = draw(&ctx, &mut app, vec![]);
+        for _ in 0..3 { footer = draw(&ctx, &mut app, vec![]); }
+        let about = rect(&ctx, "settings_about_rect");
+        let version = rect(&ctx, "settings_version_rect");
+        let home = rect(&ctx, "settings_home_scroll_rect");
+        assert!(about.left() > version.right());
+        assert!((about.right() - home.right()).abs() < 18.0, "icon must sit at footer right: {about:?} {home:?}");
+        assert_eq!(about.size(), egui::vec2(24.0,24.0));
+        assert!(!footer.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "About" || t.galley.text() == "关于")));
+        click(&ctx, &mut app, "settings_about_rect");
+        assert!(app.about_page);
+        let mut output = draw(&ctx, &mut app, vec![]);
+        for _ in 0..3 { output = draw(&ctx, &mut app, vec![]); }
+        for expected in [crate::updater::VERSION, crate::updater::BUILD_COMMIT,
+            std::env::consts::OS, std::env::consts::ARCH] {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == expected)), "missing {expected}");
+        }
+        click(&ctx, &mut app, "settings_about_back_rect");
+        assert!(!app.about_page && app.show_settings);
+        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+        click(&ctx, &mut app, "settings_about_rect");
+        draw(&ctx, &mut app, vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+        }]);
+        assert!(!app.about_page && app.show_settings);
     }
 }
 

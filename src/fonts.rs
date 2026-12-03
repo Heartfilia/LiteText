@@ -147,9 +147,7 @@ pub(crate) fn scan(dirs: &[PathBuf]) -> Vec<SystemFont> {
                 // readable one. Later files never override an earlier Regular.
                 let replace = found
                     .get(&family)
-                    .is_none_or(|(existing, _)| {
-                        regular && !path_is_regular(&existing.path)
-                    });
+                    .is_none_or(|(existing, _)| regular && !path_is_regular(&existing.path));
                 if replace {
                     found.insert(
                         family.clone(),
@@ -187,7 +185,9 @@ fn walk(dir: &Path, depth: usize, visit: &mut impl FnMut(&Path)) {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
         if kind.is_dir() {
             dirs.push(path);
@@ -227,11 +227,15 @@ fn read_at(path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
 }
 
 fn u16be(bytes: &[u8], at: usize) -> Option<u16> {
-    bytes.get(at..at + 2).map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+    bytes
+        .get(at..at + 2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
 }
 
 fn u32be(bytes: &[u8], at: usize) -> Option<u32> {
-    bytes.get(at..at + 4).map(|quad| u32::from_be_bytes([quad[0], quad[1], quad[2], quad[3]]))
+    bytes
+        .get(at..at + 4)
+        .map(|quad| u32::from_be_bytes([quad[0], quad[1], quad[2], quad[3]]))
 }
 
 /// Families (plus face index, face offset and a Regular heuristic) inside one
@@ -464,14 +468,22 @@ fn family_from_name_table(table: &[u8]) -> Option<String> {
     let mut macintosh: Option<String> = None;
     for record in 0..count {
         let at = 6 + record * 12;
-        let (Some(platform), Some(encoding), Some(language), Some(name_id), Some(length), Some(offset)) = (
+        let (
+            Some(platform),
+            Some(encoding),
+            Some(language),
+            Some(name_id),
+            Some(length),
+            Some(offset),
+        ) = (
             u16be(table, at),
             u16be(table, at + 2),
             u16be(table, at + 4),
             u16be(table, at + 6),
             u16be(table, at + 8),
             u16be(table, at + 10),
-        ) else {
+        )
+        else {
             continue;
         };
         if name_id != 1 || length == 0 {
@@ -508,11 +520,7 @@ fn family_from_name_table(table: &[u8]) -> Option<String> {
 /// Reject control characters, replacement runes and absurd lengths; these
 /// point at a mis-decoded or non-family string.
 fn is_clean_family(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| !c.is_control() && c != '\u{FFFD}')
+    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| !c.is_control() && c != '\u{FFFD}')
 }
 
 fn decode_utf16be(bytes: &[u8]) -> Option<String> {
@@ -633,10 +641,7 @@ fn rasterize(text: &str, bytes: &[u8], index: u32) -> Option<egui::ColorImage> {
             outlined.draw(|x, y, value| {
                 let pixel_x = origin_x + x as i64;
                 let pixel_y = origin_y + y as i64;
-                if pixel_x < 0
-                    || pixel_y < 0
-                    || pixel_x >= width as i64
-                    || pixel_y >= height as i64
+                if pixel_x < 0 || pixel_y < 0 || pixel_x >= width as i64 || pixel_y >= height as i64
                 {
                     return;
                 }
@@ -653,9 +658,7 @@ fn rasterize(text: &str, bytes: &[u8], index: u32) -> Option<egui::ColorImage> {
     let trimmed_height = bottom - top;
     let pixels = (top..bottom)
         .flat_map(|y| (left..right).map(move |x| (x, y)))
-        .map(|(x, y)| {
-            egui::Color32::from_white_alpha(coverage[y * width as usize + x])
-        })
+        .map(|(x, y)| egui::Color32::from_white_alpha(coverage[y * width as usize + x]))
         .collect();
     Some(egui::ColorImage {
         size: [trimmed_width, trimmed_height],
@@ -664,13 +667,55 @@ fn rasterize(text: &str, bytes: &[u8], index: u32) -> Option<egui::ColorImage> {
 }
 
 /// Inclusive pixel bounds of the drawn glyphs, or `None` when empty.
-fn trim_bounds(coverage: &[u8], width: usize, height: usize) -> Option<(usize, usize, usize, usize)> {
+fn trim_bounds(
+    coverage: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<(usize, usize, usize, usize)> {
     let has = |x: usize, y: usize| coverage[y * width + x] != 0;
     let left = (0..width).find(|&x| (0..height).any(|y| has(x, y)))?;
     let right = (0..width).rev().find(|&x| (0..height).any(|y| has(x, y)))? + 1;
     let top = (0..height).find(|&y| (0..width).any(|x| has(x, y)))?;
     let bottom = (0..height).rev().find(|&y| (0..width).any(|x| has(x, y)))? + 1;
     Some((left, right, top, bottom))
+}
+
+/// Load an installed bold face, including nonzero faces in CJK collections.
+/// Check the font's OS/2 weight rather than trusting a filename. Never copies
+/// system fonts into the application or downloads a replacement.
+pub(crate) fn installed_bold(paths: &[&str], chinese: bool) -> Option<egui::FontData> {
+    for path in paths {
+        let path = Path::new(path);
+        for (_, index, offset, _) in families_in_file(path) {
+            let Some((start, length)) = table_range(path, offset, b"OS/2") else { continue };
+            if length < 6 { continue; }
+            let Some(weight) = read_at(path, start, 6).and_then(|bytes| u16be(&bytes, 4)) else { continue };
+            // Hiragino Sans GB W6 is a real semibold face (600), visibly
+            // stronger than its regular W3 (300). Prefer it over regular CJK.
+            if weight < if chinese { 600 } else { 700 }
+                || chinese && !chinese_at(path, offset) { continue; }
+            let Ok(mut bytes) = std::fs::read(path) else { continue };
+            let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index) else { continue };
+            if ab_glyph::Font::glyph_id(&font, 'A').0 == 0 { continue; }
+            // patch_cjk_line_gap handles a collection's first face. Point its
+            // header at the selected face while applying the same metric fix.
+            if chinese {
+                if bytes.starts_with(b"ttcf") && bytes.len() >= 16 {
+                    let first = bytes[12..16].to_vec();
+                    bytes[12..16].copy_from_slice(&(offset as u32).to_be_bytes());
+                    crate::patch_cjk_line_gap(&mut bytes);
+                    bytes[12..16].copy_from_slice(&first);
+                } else {
+                    crate::patch_cjk_line_gap(&mut bytes);
+                }
+            }
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = index;
+            if chinese { data.tweak.y_offset_factor = 0.04; }
+            return Some(data);
+        }
+    }
+    None
 }
 
 /// Layer the chosen font over the built-in stack and install it. Invalid or
@@ -689,10 +734,7 @@ pub(crate) fn apply(ctx: &egui::Context, choice: Option<&Choice>) {
         definitions
             .font_data
             .insert("workspace".to_owned(), std::sync::Arc::new(data));
-        if let Some(family) = definitions
-            .families
-            .get_mut(&egui::FontFamily::Monospace)
-        {
+        if let Some(family) = definitions.families.get_mut(&egui::FontFamily::Monospace) {
             // The document font leads; missing glyphs (CJK, symbols) still
             // resolve through the built-in fallback chain behind it.
             family.insert(0, "workspace".to_owned());
@@ -751,7 +793,11 @@ mod tests {
             assert!(
                 fonts.iter().any(|font| font.family.starts_with("Hiragino")),
                 "expected the English Hiragino names, got: {:?}",
-                fonts.iter().map(|f| f.family.as_str()).take(5).collect::<Vec<_>>()
+                fonts
+                    .iter()
+                    .map(|f| f.family.as_str())
+                    .take(5)
+                    .collect::<Vec<_>>()
             );
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -767,6 +813,29 @@ mod tests {
                 fonts.iter().any(|font| !font.chinese),
                 "Latin-only system fonts must stay distinguishable"
             );
+        }
+    }
+
+    #[test]
+    fn bold_family_uses_verified_bold_faces_and_keeps_brand_unchanged() {
+        let definitions = crate::build_font_definitions();
+        let brand = &definitions.families[&egui::FontFamily::Name("brand".into())];
+        assert_eq!(brand[0], "harmonyos-medium");
+        let bold = &definitions.families[&egui::FontFamily::Name("bold".into())];
+        assert!(bold.ends_with(brand));
+        for name in ["strong-latin", "strong-cjk"] {
+            if let Some(data) = definitions.font_data.get(name) {
+                assert!(ab_glyph::FontRef::try_from_slice_and_index(&data.font, data.index).is_ok());
+            }
+        }
+        // A Regular font must never be accepted merely because of its path.
+        let path = temp_font();
+        assert!(installed_bold(&[path.to_str().unwrap()], false).is_none());
+        assert!(installed_bold(&["/missing/bold.ttf"], false).is_none());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(definitions.font_data.contains_key("strong-latin"));
+            assert!(definitions.font_data.contains_key("strong-cjk"));
         }
     }
 
@@ -794,11 +863,13 @@ mod tests {
         // override it and non-Regular faces are skipped in its presence.
         assert_eq!(fonts.len(), 1);
         assert_eq!(fonts[0].family, "HarmonyOS Sans");
-        assert!(fonts[0]
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "a-regular.ttf"));
+        assert!(
+            fonts[0]
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "a-regular.ttf")
+        );
         // Every row points at a file that can actually be loaded.
         for font in &fonts {
             let bytes = std::fs::read(&font.path).unwrap();
@@ -857,7 +928,11 @@ mod tests {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 width = ctx.fonts(|fonts| {
                     fonts
-                        .layout_no_wrap("iiii".to_owned(), egui::FontId::monospace(14.0), egui::Color32::WHITE)
+                        .layout_no_wrap(
+                            "iiii".to_owned(),
+                            egui::FontId::monospace(14.0),
+                            egui::Color32::WHITE,
+                        )
                         .size()
                         .x
                 });

@@ -6,11 +6,16 @@ fn close_tab_settings_offer_all_six_modes_with_unclipped_labels() {
     for lang in Lang::ALL {
         let ctx = egui::Context::default();
         ctx.style_mut(|style| style.animation_time = 0.0);
-        let mut app = LiteTextApp { lang, ..Default::default() };
+        let mut app = LiteTextApp {
+            lang,
+            ..Default::default()
+        };
         let id = egui::Id::new("settings_tab_close_mode");
-        let run = |app: &mut LiteTextApp| ctx.run(input(vec![]), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.shortcuts_ui(ui, &crate::DARK));
-        });
+        let run = |app: &mut LiteTextApp| {
+            ctx.run(input(vec![]), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.shortcuts_ui(ui, &crate::DARK));
+            })
+        };
         let t = tr(lang);
         let modes = [
             (TabCloseMode::DoubleClick, t.close_tab_double),
@@ -24,29 +29,41 @@ fn close_tab_settings_offer_all_six_modes_with_unclipped_labels() {
             assert_eq!(mode.label(lang), label);
             app.tab_close_mode = mode;
             let output = run(&mut app);
-            let chip = ctx.data(|d| d.get_temp::<egui::Rect>(id.with("button_rect"))).unwrap();
-            let text = output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => Some(text),
-                _ => None,
-            }).expect("selected mode must be painted");
+            let chip = ctx
+                .data(|d| d.get_temp::<egui::Rect>(id.with("button_rect")))
+                .unwrap();
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                    _ => None,
+                })
+                .expect("selected mode must be painted");
             assert!(text.galley.size().x + 56.0 <= chip.width() + 1.0);
             ctx.memory_mut(|m| m.open_popup(id));
             run(&mut app);
             run(&mut app);
-            let option = ctx.data(|d| {
-                d.get_temp::<egui::Rect>(id.with(("option_rect", label.to_owned())))
-            }).expect("all six modes must appear in the dropdown");
+            let option = ctx
+                .data(|d| d.get_temp::<egui::Rect>(id.with(("option_rect", label.to_owned()))))
+                .expect("all six modes must appear in the dropdown");
             app.tab_close_mode = TabCloseMode::DoubleClick;
             for pressed in [true, false] {
-                let _ = ctx.run(input(vec![
-                    egui::Event::PointerMoved(option.center()),
-                    egui::Event::PointerButton {
-                        pos: option.center(), button: egui::PointerButton::Primary,
-                        pressed, modifiers: Modifiers::NONE,
+                let _ = ctx.run(
+                    input(vec![
+                        egui::Event::PointerMoved(option.center()),
+                        egui::Event::PointerButton {
+                            pos: option.center(),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]),
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| app.shortcuts_ui(ui, &crate::DARK));
                     },
-                ]), |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.shortcuts_ui(ui, &crate::DARK));
-                });
+                );
             }
             assert_eq!(app.tab_close_mode, mode);
         }
@@ -65,16 +82,42 @@ fn close_tab_settings_offer_all_six_modes_with_unclipped_labels() {
 #[test]
 fn escape_exits_continuous_marker_without_removing_marks() {
     for pen in [0, crate::text_tools::CONCEAL] {
-        let ctx = egui::Context::default(); let mut app = LiteTextApp::default(); app.new_document();
-        let file = app.active_mut().unwrap(); file.draft_text = Some("marked".into());
-        file.editor_state.tools.pen = Some(pen); file.editor_state.tools.pen_menu = true;
-        file.editor_state.tools.marks.push(crate::text_tools::Mark { range: 0..6, color: pen });
-        let _ = ctx.run(egui::RawInput { events: vec![egui::Event::Key {
-            key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
-        }], ..Default::default() }, |ctx| { app.handle_shortcuts(ctx); });
+        let ctx = egui::Context::default();
+        let mut app = LiteTextApp::default();
+        app.new_document();
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some("marked".into());
+        file.editor_state.tools.pen = Some(pen);
+        file.editor_state.tools.pen_menu = true;
+        file.editor_state.tools.marks.push(crate::text_tools::Mark {
+            range: 0..6,
+            color: pen,
+        });
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_shortcuts(ctx);
+            },
+        );
         let file = app.active().unwrap();
-        assert!(file.editor_state.tools.pen.is_none()); assert!(!file.editor_state.tools.pen_menu);
-        assert_eq!(file.editor_state.tools.marks, vec![crate::text_tools::Mark { range: 0..6, color: pen }]);
+        assert!(file.editor_state.tools.pen.is_none());
+        assert!(!file.editor_state.tools.pen_menu);
+        assert_eq!(
+            file.editor_state.tools.marks,
+            vec![crate::text_tools::Mark {
+                range: 0..6,
+                color: pen
+            }]
+        );
         assert_eq!(file.draft_text.as_deref(), Some("marked"));
     }
 }
@@ -509,10 +552,23 @@ fn shortcut_search_is_on_demand_and_replacement_uses_current_result_in_both_edit
                     );
                 });
             });
-            if ctx.data(|data| data.get_temp::<std::sync::Arc<std::sync::Mutex<Option<crate::text_tools::background_search::PendingSearch>>>>(egui::Id::new("search_handoff")).is_some()) {
+            if ctx.data(|data| {
+                data.get_temp::<std::sync::Arc<
+                    std::sync::Mutex<Option<crate::text_tools::background_search::PendingSearch>>,
+                >>(egui::Id::new("search_handoff"))
+                    .is_some()
+            }) {
                 crate::text_tools::background_search::drain(app, &ctx);
                 let _ = ctx.run(input(vec![]), |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, false, Lang::En));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::draft_editor(
+                            ui,
+                            app.active_mut().unwrap(),
+                            &crate::DARK,
+                            false,
+                            Lang::En,
+                        )
+                    });
                 });
             }
             output
@@ -603,14 +659,17 @@ fn settings_shortcuts_entry_opens_secondary_page_and_back_preserves_settings() {
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
             .unwrap();
         for _ in 0..4 {
-            run(&mut app, vec![
-                egui::Event::PointerMoved(home.center()),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -300.0),
-                    modifiers: Modifiers::NONE,
-                },
-            ]);
+            run(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(home.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -300.0),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
         }
         let entry = ctx
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_shortcuts_rect")))
@@ -664,10 +723,8 @@ fn shortcuts_page_uses_at_most_two_columns_and_keeps_labels_next_to_controls() {
                 .unwrap();
             let cards: Vec<egui::Rect> = (0..3)
                 .map(|group| {
-                    ctx.data(|d| {
-                        d.get_temp::<egui::Rect>(egui::Id::new(("shortcut_card", group)))
-                    })
-                    .unwrap()
+                    ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("shortcut_card", group))))
+                        .unwrap()
                 })
                 .collect();
             let two_columns = viewport.width() >= 660.0;
@@ -691,7 +748,10 @@ fn shortcuts_page_uses_at_most_two_columns_and_keeps_labels_next_to_controls() {
             if two_columns {
                 assert!((cards[0].top() - cards[1].top()).abs() < 1.0);
                 assert!(cards[1].left() >= cards[0].right());
-                assert!(cards[2].top() > cards[0].top(), "third card starts a new row");
+                assert!(
+                    cards[2].top() > cards[0].top(),
+                    "third card starts a new row"
+                );
                 assert!((cards[2].left() - cards[0].left()).abs() < 1.0);
             } else {
                 for pair in cards.windows(2) {
@@ -710,11 +770,13 @@ fn shortcuts_page_uses_at_most_two_columns_and_keeps_labels_next_to_controls() {
                     _ => None,
                 })
                 .expect("tab-close label must be painted");
-            let chip = ctx.data(|d| {
-                d.get_temp::<egui::Rect>(
-                    egui::Id::new("settings_tab_close_mode").with("button_rect"),
-                )
-            }).expect("tab-close chip must be painted");
+            let chip = ctx
+                .data(|d| {
+                    d.get_temp::<egui::Rect>(
+                        egui::Id::new("settings_tab_close_mode").with("button_rect"),
+                    )
+                })
+                .expect("tab-close chip must be painted");
             assert!(chip.width() >= 230.0);
             assert!(
                 chip.left() - label_right <= 40.0,
@@ -722,9 +784,20 @@ fn shortcuts_page_uses_at_most_two_columns_and_keeps_labels_next_to_controls() {
                 chip.left()
             );
 
-            assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("shortcut_card", 3usize)))).is_none());
+            assert!(
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("shortcut_card", 3usize))))
+                    .is_some()
+            );
             for action in ACTIONS.iter().filter(|action| action.group() == 3) {
-                assert!(ctx.data(|d| d.get_temp::<(egui::Rect, egui::Rect, f32)>(egui::Id::new(("shortcut_row", *action as usize)))).is_none());
+                assert!(
+                    ctx.data(
+                        |d| d.get_temp::<(egui::Rect, egui::Rect, f32)>(egui::Id::new((
+                            "shortcut_row",
+                            *action as usize
+                        )))
+                    )
+                    .is_none()
+                );
             }
             for &action in ACTIONS.iter().filter(|action| action.group() < 3) {
                 let (row, label, keys) = ctx

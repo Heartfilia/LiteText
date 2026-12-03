@@ -80,7 +80,9 @@ impl crate::LiteTextApp {
             });
             return;
         }
-        let Some(text) = file.draft_text.as_deref() else { return };
+        let Some(text) = file.draft_text.as_deref() else {
+            return;
+        };
         let range = match crate::web_tools::tool_input_range(file, text) {
             Ok(range) => range,
             Err(error) => {
@@ -122,7 +124,10 @@ mod tests {
         let output = format_sql(input).unwrap();
         assert!(output.starts_with("SELECT"));
         assert!(output.ends_with("\r\n"), "{output:?}");
-        assert!(!output.replace("\r\n", "").contains('\n'), "no bare LF may remain");
+        assert!(
+            !output.replace("\r\n", "").contains('\n'),
+            "no bare LF may remain"
+        );
     }
 
     #[test]
@@ -149,7 +154,11 @@ mod tests {
         assert!(text.starts_with("before SELECT"), "{text:?}");
         assert!(text.ends_with(" after"), "{text:?}");
         assert!(text.contains("\n  a,\n  b\nFROM"), "{text:?}");
-        assert_eq!(app.active().unwrap().language_override, None, "a selection keeps the language");
+        assert_eq!(
+            app.active().unwrap().language_override,
+            None,
+            "a selection keeps the language"
+        );
         let _ = id;
     }
 }

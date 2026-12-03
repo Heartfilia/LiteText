@@ -22,16 +22,39 @@ pub(crate) enum Encoding {
 }
 
 impl Encoding {
-    pub(crate) const CHOICES: [Self; 9] = [Self::Utf8, Self::Utf8Bom, Self::Utf16Le, Self::Utf16Be, Self::Gbk, Self::Gb18030, Self::Big5, Self::ShiftJis, Self::Windows1252];
+    pub(crate) const CHOICES: [Self; 9] = [
+        Self::Utf8,
+        Self::Utf8Bom,
+        Self::Utf16Le,
+        Self::Utf16Be,
+        Self::Gbk,
+        Self::Gb18030,
+        Self::Big5,
+        Self::ShiftJis,
+        Self::Windows1252,
+    ];
 
     /// Explicit reopening never substitutes invalid input or guesses another encoding.
     /// BOM variants require their BOM so a clean buffer round-trips exactly.
     pub(crate) fn decode_explicit(self, bytes: &[u8]) -> io::Result<String> {
         let text = if self == Self::Utf8 {
-            if bytes.starts_with(b"\xEF\xBB\xBF") { None }
-            else { std::str::from_utf8(bytes).ok().map(str::to_owned) }
-        } else { self.decode_as(bytes) };
-        text.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("Input is not valid, lossless {} (BOM variants require the matching BOM)", self.name())))
+            if bytes.starts_with(b"\xEF\xBB\xBF") {
+                None
+            } else {
+                std::str::from_utf8(bytes).ok().map(str::to_owned)
+            }
+        } else {
+            self.decode_as(bytes)
+        };
+        text.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Input is not valid, lossless {} (BOM variants require the matching BOM)",
+                    self.name()
+                ),
+            )
+        })
     }
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -191,9 +214,17 @@ struct Record {
     /// Only modified / untitled buffers need a recovery copy of their content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
-    #[serde(default, with = "base64_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "base64_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     baseline: Option<Vec<u8>>,
-    #[serde(default, with = "base64_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "base64_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     raw: Option<Vec<u8>>,
     #[serde(default)]
     line_ending: crate::line_endings::LineEnding,
@@ -356,31 +387,41 @@ fn included_indices(files: &[LoadedFile]) -> Vec<usize> {
 impl Capture {
     pub(crate) fn new(files: &[LoadedFile], active_id: Option<u64>) -> Self {
         let included = included_indices(files);
-        let records: Vec<Record> = included.iter().map(|&index| {
-            let file = &files[index];
-            let modified = file.is_modified();
-            // A scratch mirror owns the text. Storing it in the session too
-            // would double the snapshot size for every unsaved edit.
-            let mirror = file.scratch_path.clone();
-            let inline = mirror.is_none();
-            Record {
-                pinned: file.pinned,
-                id: file.id, path: file.path.clone(), source_path: file.source_path.clone(),
-                name: file.name.clone(), view: file.view, language_override: file.language_override.clone(),
-                encoding: file.encoding, saved_encoding: Some(file.saved_encoding),
-                text: (inline
-                    && (modified || (file.pinned && file.is_untitled()))
-                    && file.draft_text.is_some())
-                .then(String::new),
-                baseline: (inline && modified).then(Vec::new),
-                raw: (file.is_binary && file.path.as_os_str().is_empty()).then(Vec::new),
-                line_ending: file.line_ending,
-                markdown_mode: Some(file.markdown_mode),
-                mirror,
-            }
-        }).collect();
+        let records: Vec<Record> = included
+            .iter()
+            .map(|&index| {
+                let file = &files[index];
+                let modified = file.is_modified();
+                // A scratch mirror owns the text. Storing it in the session too
+                // would double the snapshot size for every unsaved edit.
+                let mirror = file.scratch_path.clone();
+                let inline = mirror.is_none();
+                Record {
+                    pinned: file.pinned,
+                    id: file.id,
+                    path: file.path.clone(),
+                    source_path: file.source_path.clone(),
+                    name: file.name.clone(),
+                    view: file.view,
+                    language_override: file.language_override.clone(),
+                    encoding: file.encoding,
+                    saved_encoding: Some(file.saved_encoding),
+                    text: (inline
+                        && (modified || (file.pinned && file.is_untitled()))
+                        && file.draft_text.is_some())
+                    .then(String::new),
+                    baseline: (inline && modified).then(Vec::new),
+                    raw: (file.is_binary && file.path.as_os_str().is_empty()).then(Vec::new),
+                    line_ending: file.line_ending,
+                    markdown_mode: Some(file.markdown_mode),
+                    mirror,
+                }
+            })
+            .collect();
         Self {
-            record: 0, field: 0, included,
+            record: 0,
+            field: 0,
+            included,
             session: Session {
                 version: 2,
                 active_id,
@@ -398,36 +439,66 @@ impl Capture {
             let record = &mut self.session.files[self.record];
             let file = &files[self.included[self.record]];
             let copied = match self.field {
-                0 => if let Some(target) = &mut record.text {
-                    let source = file.draft_text.as_deref().unwrap();
-                    if target.is_empty() { target.reserve_exact(source.len()); }
-                    let start = target.len();
-                    let mut end = (start + budget).min(source.len());
-                    while !source.is_char_boundary(end) { end -= 1; }
-                    if end == start && start < source.len() { return false; }
-                    target.push_str(&source[start..end]);
-                    if end == source.len() { self.field += 1; }
-                    end - start
-                } else { self.field += 1; 0 },
+                0 => {
+                    if let Some(target) = &mut record.text {
+                        let source = file.draft_text.as_deref().unwrap();
+                        if target.is_empty() {
+                            target.reserve_exact(source.len());
+                        }
+                        let start = target.len();
+                        let mut end = (start + budget).min(source.len());
+                        while !source.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        if end == start && start < source.len() {
+                            return false;
+                        }
+                        target.push_str(&source[start..end]);
+                        if end == source.len() {
+                            self.field += 1;
+                        }
+                        end - start
+                    } else {
+                        self.field += 1;
+                        0
+                    }
+                }
                 1 | 2 => {
-                    let (target, source) = if self.field == 1 { (&mut record.baseline, &file.saved_bytes) } else { (&mut record.raw, &file.bytes) };
+                    let (target, source) = if self.field == 1 {
+                        (&mut record.baseline, &file.saved_bytes)
+                    } else {
+                        (&mut record.raw, &file.bytes)
+                    };
                     if let Some(target) = target {
-                        if target.is_empty() { target.reserve_exact(source.len()); }
+                        if target.is_empty() {
+                            target.reserve_exact(source.len());
+                        }
                         let start = target.len();
                         let end = (start + budget).min(source.len());
                         target.extend_from_slice(&source[start..end]);
-                        if end == source.len() { self.field += 1; }
+                        if end == source.len() {
+                            self.field += 1;
+                        }
                         end - start
-                    } else { self.field += 1; 0 }
+                    } else {
+                        self.field += 1;
+                        0
+                    }
                 }
-                _ => { self.record += 1; self.field = 0; 0 }
+                _ => {
+                    self.record += 1;
+                    self.field = 0;
+                    0
+                }
             };
             budget -= copied;
         }
         self.record == self.session.files.len()
     }
 
-    pub(crate) fn finish(self) -> Session { self.session }
+    pub(crate) fn finish(self) -> Session {
+        self.session
+    }
 }
 
 impl Session {
@@ -493,8 +564,7 @@ impl Session {
                         text: (inline && f.is_modified())
                             .then(|| f.draft_text.clone())
                             .flatten(),
-                        baseline: (inline && f.is_modified())
-                            .then(|| f.saved_bytes.clone()),
+                        baseline: (inline && f.is_modified()).then(|| f.saved_bytes.clone()),
                         raw: (f.is_binary && f.path.as_os_str().is_empty())
                             .then(|| f.bytes.clone()),
                         line_ending: f.line_ending,
@@ -508,17 +578,36 @@ impl Session {
 
     /// Claim before reading; occupied mirror-only records belong to their live
     /// owner. Inline records may recover independently without that mirror.
-    pub(crate) fn restore_claimed(mut self) -> io::Result<(Vec<LoadedFile>, std::collections::HashMap<PathBuf, std::fs::File>)> {
+    pub(crate) fn restore_claimed(
+        mut self,
+    ) -> io::Result<(
+        Vec<LoadedFile>,
+        std::collections::HashMap<PathBuf, std::fs::File>,
+    )> {
         let mut leases = std::collections::HashMap::new();
         let mut failure = None;
         self.files.retain_mut(|record| {
-            let Some(path) = record.mirror.as_ref() else { return true; };
+            let Some(path) = record.mirror.as_ref() else {
+                return true;
+            };
             let key = crate::linkage::resolved(path);
-            if leases.contains_key(&key) { return true; }
+            if leases.contains_key(&key) {
+                return true;
+            }
             match crate::scratch::claim(path) {
-                Ok(lease) => { leases.insert(key, lease); true }
-                Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                    if record.text.is_some() { record.mirror = None; true } else { false }
+                Ok(lease) => {
+                    leases.insert(key, lease);
+                    true
+                }
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    if record.text.is_some() {
+                        record.mirror = None;
+                        true
+                    } else {
+                        false
+                    }
                 }
                 Err(error) => {
                     // A lease failure must not discard unrelated session tabs.
@@ -526,20 +615,30 @@ impl Session {
                     // a write association to the unclaimed mirror.
                     if record.text.is_none() {
                         match std::fs::read(path) {
-                            Ok(bytes) => record.text = Some(if record.path.as_os_str().is_empty() {
-                                Encoding::decode(&bytes).1
-                            } else {
-                                record.encoding.decode_as(&bytes).unwrap_or_else(|| Encoding::decode(&bytes).1)
-                            }),
-                            Err(_) => { failure = Some(error); return true; }
+                            Ok(bytes) => {
+                                record.text = Some(if record.path.as_os_str().is_empty() {
+                                    Encoding::decode(&bytes).1
+                                } else {
+                                    record
+                                        .encoding
+                                        .decode_as(&bytes)
+                                        .unwrap_or_else(|| Encoding::decode(&bytes).1)
+                                })
+                            }
+                            Err(_) => {
+                                failure = Some(error);
+                                return true;
+                            }
                         }
                     }
                     record.mirror = None;
                     true
-                },
+                }
             }
         });
-        if let Some(error) = failure { return Err(error); }
+        if let Some(error) = failure {
+            return Err(error);
+        }
         Ok((self.restore(), leases))
     }
 
@@ -667,10 +766,10 @@ impl Session {
                 let (encoding, text) = if is_binary {
                     (Encoding::default(), String::new())
                 } else {
-                    record.encoding.decode_as(&bytes).map_or_else(
-                        || Encoding::decode(&bytes),
-                        |text| (record.encoding, text),
-                    )
+                    record
+                        .encoding
+                        .decode_as(&bytes)
+                        .map_or_else(|| Encoding::decode(&bytes), |text| (record.encoding, text))
                 };
                 let character_count = text.chars().count();
                 Some(LoadedFile {
@@ -731,7 +830,10 @@ fn tab_key(record: &Record) -> (PathBuf, PathBuf) {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    (PathBuf::from(format!("#{hash:016x}")), PathBuf::from(&record.name))
+    (
+        PathBuf::from(format!("#{hash:016x}")),
+        PathBuf::from(&record.name),
+    )
 }
 
 /// Combine the snapshots of every window from the previous run into a single
@@ -753,7 +855,12 @@ pub(crate) fn merge(sources: impl IntoIterator<Item = Session>) -> Option<Sessio
     let mut next_id = 1;
     for session in sources {
         let meta = session.scratch_meta();
-        let Session { active_id, scratch_active, files, .. } = session;
+        let Session {
+            active_id,
+            scratch_active,
+            files,
+            ..
+        } = session;
         let source_active = active_id
             .and_then(|id| files.iter().find(|file| file.id == id))
             .map(tab_key);
@@ -819,10 +926,21 @@ pub(crate) fn stage(path: &Path, session: &Session) -> io::Result<tempfile::Name
     Ok(temp)
 }
 
-pub(crate) fn publish(path: &Path, temp: tempfile::NamedTempFile, validate: bool) -> io::Result<()> {
-    if validate { preserve_invalid(path)?; }
+pub(crate) fn publish(
+    path: &Path,
+    temp: tempfile::NamedTempFile,
+    validate: bool,
+) -> io::Result<()> {
+    if validate {
+        preserve_invalid(path)?;
+    }
     if let Ok(metadata) = std::fs::metadata(path) {
-        if metadata.permissions().readonly() { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Recovery file is read-only")); }
+        if metadata.permissions().readonly() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Recovery file is read-only",
+            ));
+        }
         temp.as_file().set_permissions(metadata.permissions())?;
     }
     temp.persist(path).map_err(|error| error.error)?;
@@ -830,7 +948,9 @@ pub(crate) fn publish(path: &Path, temp: tempfile::NamedTempFile, validate: bool
 }
 
 pub(crate) fn session_path() -> Option<PathBuf> {
-    if let Some(directory) = crate::new_window::directory() { return Some(directory.join("recovery/session.json")); }
+    if let Some(directory) = crate::new_window::directory() {
+        return Some(directory.join("recovery/session.json"));
+    }
     eframe::storage_dir("LiteText").map(|p| p.join("recovery").join("session.json"))
 }
 
@@ -932,9 +1052,15 @@ fn store_buffers_inner(
         saved_encoding: Encoding,
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<&'a str>,
-        #[serde(with = "base64_borrowed_option", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            with = "base64_borrowed_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         baseline: Option<&'a [u8]>,
-        #[serde(with = "base64_borrowed_option", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            with = "base64_borrowed_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         raw: Option<&'a [u8]>,
         line_ending: crate::line_endings::LineEnding,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -996,8 +1122,12 @@ fn store_buffers_inner(
 /// Only the app's old, well-formed reload backup names in this snapshot's
 /// directory are eligible. Never recurse or touch arbitrary user files.
 pub(crate) fn prune_reload_archives(session: &Path) -> io::Result<()> {
-    let Some(parent) = session.parent() else { return Ok(()); };
-    if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) { return Ok(()); }
+    let Some(parent) = session.parent() else {
+        return Ok(());
+    };
+    if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(());
+    }
     let entries = match std::fs::read_dir(parent) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1005,11 +1135,24 @@ pub(crate) fn prune_reload_archives(session: &Path) -> io::Result<()> {
     };
     for entry in entries {
         let entry = entry?;
-        if entry.path() == session { continue; }
+        if entry.path() == session {
+            continue;
+        }
         let name = entry.file_name();
-        let Some((id, stamp)) = name.to_str().and_then(|s| s.strip_prefix("before-reload-"))
-            .and_then(|s| s.strip_suffix(".json")).and_then(|s| s.split_once('-')) else { continue; };
-        if id.parse::<u64>().is_err() || stamp.parse::<u128>().is_err() || !entry.file_type()?.is_file() { continue; }
+        let Some((id, stamp)) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("before-reload-"))
+            .and_then(|s| s.strip_suffix(".json"))
+            .and_then(|s| s.split_once('-'))
+        else {
+            continue;
+        };
+        if id.parse::<u64>().is_err()
+            || stamp.parse::<u128>().is_err()
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
         if load(&entry.path()).is_ok_and(|session| session.is_some()) {
             std::fs::remove_file(entry.path())?;
         }
@@ -1151,7 +1294,8 @@ mod tests {
         let error = atomic_write_with(&path, |writer| {
             writer.write_all(b"partial replacement")?;
             Err(io::Error::other("simulated disk full / write failure"))
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert!(error.to_string().contains("write failure"));
         assert_eq!(std::fs::read(&path).unwrap(), b"original bytes");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -1163,7 +1307,10 @@ mod tests {
         let path = temp.path().join("source.txt");
         std::fs::write(&path, "original").unwrap();
         let snapshot = temp.path().join("recovery/session.json");
-        let mut app = LiteTextApp { recovery_path_override: Some(snapshot.clone()), ..Default::default() };
+        let mut app = LiteTextApp {
+            recovery_path_override: Some(snapshot.clone()),
+            ..Default::default()
+        };
         app.open_paths(vec![path.clone()]);
         let linked = app.active_id.unwrap();
         app.new_document();
@@ -1176,13 +1323,21 @@ mod tests {
         let kept = app.active_id.unwrap();
         app.active_id = Some(linked);
         assert!(app.backup_or_report());
-        assert!(std::fs::read_to_string(&snapshot).unwrap().contains("closed private draft"));
+        assert!(
+            std::fs::read_to_string(&snapshot)
+                .unwrap()
+                .contains("closed private draft")
+        );
         app.apply_tab_action(crate::TabAction::Close(closed));
         let bytes = std::fs::read_to_string(&snapshot).unwrap();
         assert!(!bytes.contains("closed private draft"));
         let restored = load(&snapshot).unwrap().unwrap().restore();
         assert_eq!(restored.len(), 2);
-        assert!(restored.iter().any(|f| f.id == kept && f.draft_text.as_deref() == Some("keep open but unselected")));
+        assert!(
+            restored.iter().any(
+                |f| f.id == kept && f.draft_text.as_deref() == Some("keep open but unselected")
+            )
+        );
         app.apply_tab_action(crate::TabAction::Close(kept));
         app.apply_tab_action(crate::TabAction::Close(linked));
         assert!(!load(&snapshot).unwrap().unwrap().has_files());
@@ -1205,7 +1360,10 @@ mod tests {
         store_buffers(&session, &[], None, true).unwrap();
         assert!(!archive.exists());
         assert!(unknown.exists());
-        assert_eq!(std::fs::read_to_string(malformed).unwrap(), "unknown user data");
+        assert_eq!(
+            std::fs::read_to_string(malformed).unwrap(),
+            "unknown user data"
+        );
     }
 
     #[test]
@@ -1649,12 +1807,7 @@ mod tests {
             ..Default::default()
         };
         app.open_paths(vec![notes.clone(), plain.clone()]);
-        let notes_id = app
-            .files
-            .iter()
-            .find(|file| file.path == notes)
-            .unwrap()
-            .id;
+        let notes_id = app.files.iter().find(|file| file.path == notes).unwrap().id;
         app.files
             .iter_mut()
             .find(|file| file.id == notes_id)
@@ -1880,8 +2033,6 @@ mod tests {
         assert!(!app.active().unwrap().is_modified());
     }
 
-
-
     #[test]
     fn recovery_snapshot_writes_base64_baseline() {
         let dir = tempfile::tempdir().unwrap();
@@ -1942,7 +2093,11 @@ mod tests {
         assert_eq!(merged.files[0].path, PathBuf::from("/tmp/a.txt"));
         assert_eq!(merged.files[1].path, PathBuf::from(""));
         assert_eq!(merged.files[2].path, PathBuf::from("/tmp/b.txt"));
-        assert_eq!(merged.active_id, Some(2), "the newest source's active tab wins");
+        assert_eq!(
+            merged.active_id,
+            Some(2),
+            "the newest source's active tab wins"
+        );
     }
 
     #[test]
@@ -1960,7 +2115,11 @@ mod tests {
         }))
         .unwrap();
         let merged = merge([first, second]).expect("merged session");
-        assert_eq!(merged.files.len(), 2, "same title but different content is not one tab");
+        assert_eq!(
+            merged.files.len(),
+            2,
+            "same title but different content is not one tab"
+        );
     }
 
     #[test]
@@ -1977,13 +2136,20 @@ mod tests {
         }))
         .unwrap();
         let meta = session.scratch_meta();
-        assert_eq!(meta.len(), 2, "a legacy pin must not duplicate an existing entry");
+        assert_eq!(
+            meta.len(),
+            2,
+            "a legacy pin must not duplicate an existing entry"
+        );
         assert_eq!(meta[0].file_name, "未命名 1.txt");
         assert_eq!(meta[0].language.as_deref(), Some("JSON"));
         assert_eq!(meta[1].file_name, "未命名 2.md");
         assert!(meta[1].pinned);
         assert!(meta[1].language.is_none());
-        assert!(session.has_files(), "a drafts-only session must stay restorable");
+        assert!(
+            session.has_files(),
+            "a drafts-only session must stay restorable"
+        );
     }
 
     #[test]
@@ -2067,9 +2233,8 @@ mod tests {
 
         // Sessions written before the base64 change used a numeric array.
         let mut legacy = value;
-        legacy["files"][0]["baseline"] = serde_json::Value::Array(
-            baseline.iter().map(|byte| (*byte).into()).collect(),
-        );
+        legacy["files"][0]["baseline"] =
+            serde_json::Value::Array(baseline.iter().map(|byte| (*byte).into()).collect());
         let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
         let legacy_back: Session = serde_json::from_slice(&legacy_bytes).unwrap();
         assert_eq!(
@@ -2078,5 +2243,4 @@ mod tests {
             "legacy numeric-array sessions must keep loading"
         );
     }
-
 }

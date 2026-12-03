@@ -290,7 +290,10 @@ fn background_open_wakes_the_ui_before_the_fallback_poll() {
     app.poll_background_io(&ctx); // starts the worker; fallback poll is delayed 30 ms
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !immediate.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < deadline, "worker never woke the UI");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker never woke the UI"
+        );
         std::thread::yield_now();
     }
     app.poll_background_io(&ctx);

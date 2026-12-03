@@ -1,7 +1,7 @@
 //! Lossless JSON whitespace formatting and display-only, logical-line folding.
-use crate::{Lang, LiteTextApp, ViewMode};
 #[cfg(test)]
 use crate::text_tools;
+use crate::{Lang, LiteTextApp, ViewMode};
 use eframe::egui;
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -82,7 +82,9 @@ pub(crate) fn format_json(input: &str) -> Result<String, serde_json::Error> {
 
 impl LiteTextApp {
     pub(crate) fn format_active_json(&mut self, ctx: &egui::Context) {
-        if self.shortcuts_blocked() { return; }
+        if self.shortcuts_blocked() {
+            return;
+        }
         let zh = self.lang == Lang::ZhCn;
         let result = self.active_mut().ok_or_else(|| if zh {
             "请先打开一个文本工作区".to_owned()
@@ -124,18 +126,22 @@ impl LiteTextApp {
             return;
         };
         let mut open = true;
-        egui::Window::new(if self.lang == Lang::ZhCn { "文本工具" } else { "Text tools" })
-            .id(egui::Id::new("plugin_error"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(error);
-                if ui.button(crate::tr(self.lang).done).clicked() {
-                    self.plugin_error = None;
-                }
-            });
+        egui::Window::new(if self.lang == Lang::ZhCn {
+            "文本工具"
+        } else {
+            "Text tools"
+        })
+        .id(egui::Id::new("plugin_error"))
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.label(error);
+            if ui.button(crate::tr(self.lang).done).clicked() {
+                self.plugin_error = None;
+            }
+        });
         if !open || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.plugin_error = None;
         }
@@ -187,7 +193,10 @@ impl Folds {
         self.key = Some(key);
         self.blocks = Default::default();
         self.collapsed = Default::default();
-        self.hidden = Arc::new(vec![false; text.bytes().filter(|&c| c == b'\n').count() + 1]);
+        self.hidden = Arc::new(vec![
+            false;
+            text.bytes().filter(|&c| c == b'\n').count() + 1
+        ]);
         let blocks = Arc::make_mut(&mut self.blocks);
         let mut stack = Vec::new();
         let (mut line, mut quoted, mut escaped) = (0, false, false);
@@ -243,7 +252,9 @@ impl Folds {
     pub(crate) fn collapsed(&self, line: usize) -> bool {
         self.collapsed.contains(&line)
     }
-    pub(crate) fn has_collapsed(&self) -> bool { !self.collapsed.is_empty() }
+    pub(crate) fn has_collapsed(&self) -> bool {
+        !self.collapsed.is_empty()
+    }
     pub(crate) fn width(&self) -> f32 {
         if self.enabled { FOLD_WIDTH } else { 0.0 }
     }
@@ -416,9 +427,13 @@ pub(crate) fn depth_menu(
     let mut response = gutter_response.clone();
     response.id = egui::Id::new(("json_depth_menu", file_id, line));
     #[cfg(test)]
-    response.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("json_depth_rect", file_id, line)), rect));
+    response
+        .ctx
+        .data_mut(|d| d.insert_temp(egui::Id::new(("json_depth_rect", file_id, line)), rect));
     if !response.context_menu_opened()
-        && !response.interact_pointer_pos().is_some_and(|p| rect.contains(p))
+        && !response
+            .interact_pointer_pos()
+            .is_some_and(|p| rect.contains(p))
     {
         return false;
     }
@@ -433,7 +448,9 @@ pub(crate) fn depth_menu(
         crate::editor::line_menu_style(menu, label, label);
         let button = crate::editor::line_menu_button(menu, label);
         #[cfg(test)]
-        menu.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("json_depth_choice", file_id)), button.rect));
+        menu.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new(("json_depth_choice", file_id)), button.rect)
+        });
         if button.clicked() {
             clicked = true;
             menu.close_menu();
@@ -507,7 +524,6 @@ mod tests {
     use super::*;
     use crate::{DARK, LIGHT, LiteTextApp, recovery};
 
-
     pub(super) fn raw(events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -550,23 +566,34 @@ mod tests {
             let ctx = egui::Context::default();
             let mut app = LiteTextApp::default();
             app.new_document();
-            let original = format!("{{\n  \"items\": [\n{}    0\n  ]\n}}\n", "    123,\n".repeat(if large { 40_000 } else { 2 }));
+            let original = format!(
+                "{{\n  \"items\": [\n{}    0\n  ]\n}}\n",
+                "    123,\n".repeat(if large { 40_000 } else { 2 })
+            );
             let file = app.active_mut().unwrap();
             file.draft_text = Some(original.clone());
             file.sync_draft();
             let id = file.id;
-            let draw = |app: &mut LiteTextApp, events| ctx.run(raw(events), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::draft_editor(ui, app.active_mut().unwrap(), &DARK, false, Lang::En);
-                });
-            });
+            let draw = |app: &mut LiteTextApp, events| {
+                ctx.run(raw(events), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::draft_editor(ui, app.active_mut().unwrap(), &DARK, false, Lang::En);
+                    });
+                })
+            };
             draw(&mut app, vec![]);
             assert_eq!(app.active().unwrap().editor_state.folds.width(), 0.0);
             app.active_mut().unwrap().language_override = Some("JSON".into());
-            for _ in 0..2 { draw(&mut app, vec![]); }
+            for _ in 0..2 {
+                draw(&mut app, vec![]);
+            }
             assert_eq!(app.active().unwrap().editor_state.folds.width(), FOLD_WIDTH);
-            let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("json_fold_rect", id, 0usize)))).unwrap();
-            for pressed in [true, false] { draw(&mut app, button(rect.center(), pressed)); }
+            let rect = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("json_fold_rect", id, 0usize))))
+                .unwrap();
+            for pressed in [true, false] {
+                draw(&mut app, button(rect.center(), pressed));
+            }
             draw(&mut app, vec![]);
             assert!(app.active().unwrap().editor_state.folds.hidden(1));
             app.active_mut().unwrap().language_override = Some("text".into());
@@ -580,23 +607,34 @@ mod tests {
             let folds = &app.active().unwrap().editor_state.folds;
             assert_eq!(folds.width(), FOLD_WIDTH);
             assert!(!folds.hidden(1) && !folds.blocks.is_empty());
-            assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(original.as_str()));
+            assert_eq!(
+                app.active().unwrap().draft_text.as_deref(),
+                Some(original.as_str())
+            );
         }
     }
 
     #[test]
     fn detected_and_restored_json_show_fold_lane_including_unformatted_single_line() {
-        for (name, text) in [("data.json", "{\n \"a\": [\n  1\n ]\n}"), ("compact.JSON", "{\"a\":[1,2]}")] {
+        for (name, text) in [
+            ("data.json", "{\n \"a\": [\n  1\n ]\n}"),
+            ("compact.JSON", "{\"a\":[1,2]}"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(name);
             let snapshot = dir.path().join("session.json");
             std::fs::write(&path, text).unwrap();
             let ctx = egui::Context::default();
-            let mut app = LiteTextApp { recovery_path_override: Some(snapshot.clone()), ..Default::default() };
+            let mut app = LiteTextApp {
+                recovery_path_override: Some(snapshot.clone()),
+                ..Default::default()
+            };
             app.open_paths(vec![path.clone()]);
             app.write_recovery().unwrap();
             for restore in [false, true] {
-                if restore { app.files = recovery::load(&snapshot).unwrap().unwrap().restore(); }
+                if restore {
+                    app.files = recovery::load(&snapshot).unwrap().unwrap().restore();
+                }
                 let _ = ctx.run(raw(vec![]), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         crate::draft_editor(ui, app.active_mut().unwrap(), &DARK, false, Lang::En);
@@ -604,7 +642,10 @@ mod tests {
                 });
                 let file = app.active().unwrap();
                 assert_eq!(file.editor_state.folds.width(), FOLD_WIDTH);
-                assert_eq!(file.editor_state.folds.blocks.is_empty(), !text.contains('\n'));
+                assert_eq!(
+                    file.editor_state.folds.blocks.is_empty(),
+                    !text.contains('\n')
+                );
                 assert_eq!(file.draft_text.as_deref(), Some(text));
                 assert!(!file.has_unsaved_changes());
             }
@@ -860,11 +901,18 @@ mod tests {
                 let layout = run(&mut app, vec![]);
                 let rect = fold_rect();
                 // Number, fold control and body occupy separate, non-overlapping columns.
-                let text_rect = |matches: fn(&str) -> bool| layout.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if matches(text.galley.text()) =>
-                        Some(egui::Rect::from_min_size(text.pos, text.galley.size())),
-                    _ => None,
-                }).unwrap();
+                let text_rect = |matches: fn(&str) -> bool| {
+                    layout
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if matches(text.galley.text()) => {
+                                Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap()
+                };
                 let number = text_rect(|s| s == "1");
                 let body = text_rect(|s| s.starts_with('{'));
                 assert!(number.right() < rect.left() && rect.right() < body.left());

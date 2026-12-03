@@ -122,9 +122,15 @@ pub(crate) fn selected_bytes(file: &LoadedFile, text: &str) -> Range<usize> {
         start..end
     } else {
         let cursor = file.editor_state.cursor.unwrap_or_default();
-        let byte = |character| if file.editor_state.large.active && file.editor_state.large.indexed_len == Some(text.len()) {
-            file.editor_state.large.byte_for_char(text, character)
-        } else { text_tools::byte_at(text, character) };
+        let byte = |character| {
+            if file.editor_state.large.active
+                && file.editor_state.large.indexed_len == Some(text.len())
+            {
+                file.editor_state.large.byte_for_char(text, character)
+            } else {
+                text_tools::byte_at(text, character)
+            }
+        };
         byte(cursor.primary.index.min(cursor.secondary.index))
             ..byte(cursor.primary.index.max(cursor.secondary.index))
     }
@@ -270,12 +276,27 @@ pub(crate) fn commit_edits(
     edits: Vec<(Range<usize>, String)>,
     selected: Option<Range<usize>>,
 ) {
-    if ctx.data(|data| data.get_temp::<std::sync::Arc<std::sync::Mutex<Option<PendingBatch>>>>(egui::Id::new("prepared_line_batch")).is_some()) { return; }
-    if file.draft_text.as_ref().is_some_and(|text| text.len() >= 2 * 1024 * 1024) && edits.len() > 1000 {
+    if ctx.data(|data| {
+        data.get_temp::<std::sync::Arc<std::sync::Mutex<Option<PendingBatch>>>>(egui::Id::new(
+            "prepared_line_batch",
+        ))
+        .is_some()
+    }) {
+        return;
+    }
+    if file
+        .draft_text
+        .as_ref()
+        .is_some_and(|text| text.len() >= 2 * 1024 * 1024)
+        && edits.len() > 1000
+    {
         // Stored in Context until the application polls it later in this frame.
         // The worker never owns the live document or commits a result itself.
         let source = file.draft_text.clone().unwrap();
-        let reversed = file.editor_state.cursor.is_some_and(|cursor| cursor.primary.index < cursor.secondary.index);
+        let reversed = file
+            .editor_state
+            .cursor
+            .is_some_and(|cursor| cursor.primary.index < cursor.secondary.index);
         let revision = (file.content_revision, file.editor_state.large.revision);
         let encoding = file.encoding;
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -283,11 +304,28 @@ pub(crate) fn commit_edits(
         std::thread::spawn(move || {
             let mut prepared = prepare_batch(&source, &worker_edits, selected, reversed);
             if let Some(prepared) = &mut prepared {
-                prepared.document = Some(crate::large_editor::prepare_replacement(&source, prepared.range.clone(), std::mem::take(&mut prepared.inserted), prepared.cursor, encoding));
+                prepared.document = Some(crate::large_editor::prepare_replacement(
+                    &source,
+                    prepared.range.clone(),
+                    std::mem::take(&mut prepared.inserted),
+                    prepared.cursor,
+                    encoding,
+                ));
             }
             let _ = sender.send(prepared);
         });
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new("prepared_line_batch"), std::sync::Arc::new(std::sync::Mutex::new(Some(PendingBatch { id: file.id, revision, edits, receiver, line_ending: None })))));
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("prepared_line_batch"),
+                std::sync::Arc::new(std::sync::Mutex::new(Some(PendingBatch {
+                    id: file.id,
+                    revision,
+                    edits,
+                    receiver,
+                    line_ending: None,
+                }))),
+            )
+        });
         ctx.request_repaint();
         return;
     }
@@ -301,8 +339,13 @@ pub(crate) fn commit_edits(
     {
         return;
     }
-    let reversed = file.editor_state.cursor.is_some_and(|cursor| cursor.primary.index < cursor.secondary.index);
-    let Some(prepared) = prepare_batch(text, &edits, selected, reversed) else { return; };
+    let reversed = file
+        .editor_state
+        .cursor
+        .is_some_and(|cursor| cursor.primary.index < cursor.secondary.index);
+    let Some(prepared) = prepare_batch(text, &edits, selected, reversed) else {
+        return;
+    };
     apply_batch(file, ctx, edits, prepared);
 }
 
@@ -321,7 +364,12 @@ pub(crate) struct PendingBatch {
     pub(crate) line_ending: Option<crate::line_endings::LineEnding>,
 }
 
-fn prepare_batch(text: &str, edits: &[(Range<usize>, String)], selected: Option<Range<usize>>, reversed: bool) -> Option<PreparedBatch> {
+fn prepare_batch(
+    text: &str,
+    edits: &[(Range<usize>, String)],
+    selected: Option<Range<usize>>,
+    reversed: bool,
+) -> Option<PreparedBatch> {
     let range = edits.first()?.0.start..edits.last()?.0.end;
     let removed: usize = edits.iter().map(|(range, _)| range.len()).sum();
     let added: usize = edits.iter().map(|(_, value)| value.len()).sum();
@@ -372,11 +420,26 @@ fn prepare_batch(text: &str, edits: &[(Range<usize>, String)], selected: Option<
         egui::text::CCursor::new(anchor),
         egui::text::CCursor::new(primary),
     );
-    Some(PreparedBatch { range, inserted, cursor, document: None })
+    Some(PreparedBatch {
+        range,
+        inserted,
+        cursor,
+        document: None,
+    })
 }
 
-fn apply_batch(file: &mut LoadedFile, ctx: &egui::Context, edits: Vec<(Range<usize>, String)>, prepared: PreparedBatch) {
-    let PreparedBatch { range, inserted, cursor, document } = prepared;
+fn apply_batch(
+    file: &mut LoadedFile,
+    ctx: &egui::Context,
+    edits: Vec<(Range<usize>, String)>,
+    prepared: PreparedBatch,
+) {
+    let PreparedBatch {
+        range,
+        inserted,
+        cursor,
+        document,
+    } = prepared;
     // Preserve marks between individual line prefixes, not just outside the batch.
     for (edit, value) in edits.iter().rev() {
         file.editor_state
@@ -385,8 +448,12 @@ fn apply_batch(file: &mut LoadedFile, ctx: &egui::Context, edits: Vec<(Range<usi
     }
     let marks = std::mem::take(&mut file.editor_state.tools.marks);
     if let Some(document) = document {
-        if !file.editor_state.large.active { file.activate_large(ctx); }
-        file.editor_state.large.commit_prepared(file.draft_text.as_mut().unwrap(), document);
+        if !file.editor_state.large.active {
+            file.activate_large(ctx);
+        }
+        file.editor_state
+            .large
+            .commit_prepared(file.draft_text.as_mut().unwrap(), document);
         file.character_count = file.editor_state.large.characters;
         file.bytes.clear();
         file.lines.clear();
@@ -409,33 +476,63 @@ impl crate::LiteTextApp {
             ctx.data_mut(|data| data.remove_temp::<Handoff>(egui::Id::new("prepared_line_batch")));
             return;
         }
-        if let Some(handoff) = ctx.data_mut(|data| data.remove_temp::<Handoff>(egui::Id::new("prepared_line_batch"))) {
+        if let Some(handoff) =
+            ctx.data_mut(|data| data.remove_temp::<Handoff>(egui::Id::new("prepared_line_batch")))
+        {
             self.pending_batch = handoff.lock().unwrap().take();
         }
-        let Some(job) = self.pending_batch.take() else { return; };
+        let Some(job) = self.pending_batch.take() else {
+            return;
+        };
         match job.receiver.try_recv() {
             Ok(Some(prepared)) => {
-                if let Some(file) = self.files.iter_mut().find(|file| file.id == job.id && (file.content_revision, file.editor_state.large.revision) == job.revision) {
+                if let Some(file) = self.files.iter_mut().find(|file| {
+                    file.id == job.id
+                        && (file.content_revision, file.editor_state.large.revision) == job.revision
+                }) {
                     apply_batch(file, ctx, job.edits, prepared);
-                    if let Some(ending) = job.line_ending { file.line_ending = ending; file.content_revision += 1; }
+                    if let Some(ending) = job.line_ending {
+                        file.line_ending = ending;
+                        file.content_revision += 1;
+                    }
                     if self.active_id == Some(file.id) {
                         file.editor_state.focus_requested = true;
-                        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(if file.editor_state.large.active { "large_editor" } else { "draft_editor" }).with(file.id)));
+                        ctx.memory_mut(|memory| {
+                            memory.request_focus(
+                                egui::Id::new(if file.editor_state.large.active {
+                                    "large_editor"
+                                } else {
+                                    "draft_editor"
+                                })
+                                .with(file.id),
+                            )
+                        });
                     }
                 }
             }
-            Ok(None) => {},
+            Ok(None) => {}
             Err(std::sync::mpsc::TryRecvError::Empty) => self.pending_batch = Some(job),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.io_error = Some("Text processing worker stopped; working copy retained".into()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.io_error = Some("Text processing worker stopped; working copy retained".into())
+            }
         }
         if self.pending_batch.is_some() {
             let mut cancel = false;
-            egui::Window::new(if self.lang == crate::Lang::ZhCn { "正在处理文本" } else { "Processing text" }).id(egui::Id::new("pending_batch"))
-                .collapsible(false).resizable(false).show(ctx, |ui| {
-                    ui.spinner();
-                    cancel = ui.button(crate::tr(self.lang).cancel).clicked();
-                });
-            if cancel { self.pending_batch = None; }
+            egui::Window::new(if self.lang == crate::Lang::ZhCn {
+                "正在处理文本"
+            } else {
+                "Processing text"
+            })
+            .id(egui::Id::new("pending_batch"))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.spinner();
+                cancel = ui.button(crate::tr(self.lang).cancel).clicked();
+            });
+            if cancel {
+                self.pending_batch = None;
+            }
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
     }

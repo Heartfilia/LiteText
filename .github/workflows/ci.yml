@@ -36,6 +36,9 @@ jobs:
             os: windows
             arch: x64
             target: x86_64-pc-windows-msvc
+    env:
+      LITETEXT_VERSION: dev
+      LITETEXT_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,7 +61,7 @@ jobs:
         if: matrix.os == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev xvfb
       - name: Python unit tests
         timeout-minutes: 5
         run: python -m unittest discover -s scripts -p "test_*.py"
@@ -71,3 +74,25 @@ jobs:
       - name: Strict Clippy
         timeout-minutes: 20
         run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+
+      - name: Build native smoke binary
+        timeout-minutes: 20
+        run: cargo build --locked --target ${{ matrix.target }}
+      - name: Native window and feature smoke
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          binary="target/${{ matrix.target }}/debug/litetext"
+          if [ "${{ matrix.os }}" = "windows" ]; then binary="$binary.exe"; fi
+          arch=x86_64
+          if [ "${{ matrix.arch }}" = "arm64" ]; then arch=aarch64; fi
+          launcher=()
+          if [ "${{ matrix.os }}" = "linux" ]; then launcher=(xvfb-run -a); fi
+          "${launcher[@]}" python scripts/smoke_binary.py --binary "$binary" --output smoke-results --version "$LITETEXT_VERSION" --commit "$LITETEXT_COMMIT" --os "${{ matrix.os }}" --arch "$arch"
+      - name: Keep native smoke report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.os }}-${{ matrix.arch }}
+          path: smoke-results/
+          if-no-files-found: warn

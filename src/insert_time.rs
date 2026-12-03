@@ -82,7 +82,9 @@ impl Template {
     fn stamp(self) -> String {
         match self {
             Template::Pattern(pattern) => expand(pattern, &now()),
-            Template::Iso => chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            Template::Iso => {
+                chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            }
             Template::Unix => chrono::Local::now().timestamp().to_string(),
         }
     }
@@ -175,7 +177,11 @@ mod tests {
         let expected = chrono::Local::now().timestamp().to_string();
         assert_eq!(stamp, expected);
         assert!(stamp.chars().all(|c| c.is_ascii_digit()));
-        assert_eq!(stamp.len(), 10, "seconds since the epoch are 10 digits until 2286");
+        assert_eq!(
+            stamp.len(),
+            10,
+            "seconds since the epoch are 10 digits until 2286"
+        );
     }
 
     #[test]

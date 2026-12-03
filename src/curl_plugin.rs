@@ -690,7 +690,10 @@ impl LiteTextApp {
         };
         let range = match crate::web_tools::tool_input_range(file, text) {
             Ok(range) => range,
-            Err(error) => { self.plugin_error = Some(error); return; }
+            Err(error) => {
+                self.plugin_error = Some(error);
+                return;
+            }
         };
         match convert(&text[range.clone()], target) {
             Ok(out) => self.replace_tool_result(ctx, out, target.language(), Some(range)),

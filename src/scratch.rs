@@ -9,7 +9,7 @@
 //! to the saved content. Normal application exit deliberately keeps every
 //! mirror so the drafts are reopened on the next launch.
 
-use crate::{LoadedFile, LiteTextApp, ViewMode, i18n::tr, recovery};
+use crate::{LiteTextApp, LoadedFile, ViewMode, i18n::tr, recovery};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -80,21 +80,31 @@ fn read_draft_meta(root: &Path) -> HashMap<String, DraftMeta> {
 pub(crate) fn claim(path: &Path) -> io::Result<std::fs::File> {
     use fs2::FileExt;
     let path = crate::linkage::resolved(path);
-    let parent = path.parent().ok_or_else(|| io::Error::other("Mirror has no parent"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Mirror has no parent"))?;
     std::fs::create_dir_all(parent)?;
-    let name = path.file_name().ok_or_else(|| io::Error::other("Mirror has no name"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("Mirror has no name"))?;
     let mut sidecar = std::ffi::OsString::from(".");
     sidecar.push(name);
     sidecar.push(".litetext-lock");
-    let file = std::fs::OpenOptions::new().create(true).truncate(false)
-        .read(true).write(true).open(parent.join(sidecar))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(parent.join(sidecar))?;
     file.try_lock_exclusive()?;
     Ok(file)
 }
 
 fn create_mirror(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    let parent = path.parent().ok_or_else(|| io::Error::other("Mirror has no parent"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Mirror has no parent"))?;
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
@@ -106,8 +116,12 @@ fn create_mirror(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn root_lock(root: &Path) -> io::Result<std::fs::File> {
     use fs2::FileExt;
     std::fs::create_dir_all(root)?;
-    let file = std::fs::OpenOptions::new().create(true).truncate(false)
-        .read(true).write(true).open(root.join(".litetext-scratch.lock"))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(".litetext-scratch.lock"))?;
     // Bound contention waits: a subprocess can briefly inherit a root lock
     // during spawn, while another window may be committing metadata. Never
     // enter an unbounded blocking lock on the GUI thread.
@@ -115,8 +129,12 @@ fn root_lock(root: &Path) -> io::Result<std::fs::File> {
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => break,
-            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-                && Instant::now() < deadline => std::thread::yield_now(),
+            Err(error)
+                if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                    && Instant::now() < deadline =>
+            {
+                std::thread::yield_now()
+            }
             Err(error) => return Err(error),
         }
     }
@@ -138,40 +156,64 @@ pub(crate) fn default_root() -> Option<PathBuf> {
 
 pub(crate) fn scan(root: Option<&Path>) -> Vec<Draft> {
     let Some(root) = root else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
     let meta = read_draft_meta(root);
     let mut drafts = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(file_name) = name.to_str() else { continue };
+        let Some(file_name) = name.to_str() else {
+            continue;
+        };
         // Atomic writes stage dot-prefixed temporary files in this directory.
-        if file_name.starts_with('.') || file_name.ends_with(".tmp") { continue; }
+        if file_name.starts_with('.') || file_name.ends_with(".tmp") {
+            continue;
+        }
         // App metadata may live beside the drafts if the user picks the
         // app-data root itself; never open it as a draft.
         if matches!(
             file_name,
-            "session.json" | "preferences.json" | "last-settings.json" | "window.json" | "windows.lock"
+            "session.json"
+                | "preferences.json"
+                | "last-settings.json"
+                | "window.json"
+                | "windows.lock"
         ) || file_name.starts_with("before-reload-")
         {
             continue;
         }
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         // A user-chosen cache directory may contain ordinary documents. Only
         // files this application created — recorded in our metadata, or still
         // carrying our untitled draft name — may be adopted as drafts. Claiming
         // unknown files would also create lock sidecars next to them.
-        if !meta.contains_key(file_name) && untitled_number(file_name).is_none() { continue; }
-        let Ok(metadata) = entry.metadata() else { continue };
-        if metadata.len() == 0 || metadata.len() > MAX_SCAN_BYTES { continue; }
+        if !meta.contains_key(file_name) && untitled_number(file_name).is_none() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.len() == 0 || metadata.len() > MAX_SCAN_BYTES {
+            continue;
+        }
         let path = entry.path();
         let Ok(lease) = claim(&path) else { continue };
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        if crate::detect_binary(&bytes) { continue; }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if crate::detect_binary(&bytes) {
+            continue;
+        }
         let (_, text) = recovery::Encoding::decode(&bytes);
         let entry = meta.get(file_name);
         drafts.push(Draft {
             lease,
-            name: entry.and_then(|meta| meta.name.clone()).unwrap_or_else(|| display_name(file_name)),
+            name: entry
+                .and_then(|meta| meta.name.clone())
+                .unwrap_or_else(|| display_name(file_name)),
             language_override: entry
                 .and_then(|meta| meta.language.clone())
                 .or_else(|| markdown_override(&path)),
@@ -208,9 +250,13 @@ fn markdown_override(path: &Path) -> Option<String> {
 fn sanitize(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for (length, character) in name.chars().enumerate() {
-        if length >= 80 { break; }
-        if matches!(character, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            || character.is_control()
+        if length >= 80 {
+            break;
+        }
+        if matches!(
+            character,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+        ) || character.is_control()
         {
             out.push('_');
         } else {
@@ -218,7 +264,11 @@ fn sanitize(name: &str) -> String {
         }
     }
     let trimmed = out.trim().trim_end_matches('.').trim();
-    if trimmed.is_empty() { "untitled".to_owned() } else { trimmed.to_owned() }
+    if trimmed.is_empty() {
+        "untitled".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn mirror_file_name(name: &str, markdown: bool) -> String {
@@ -234,7 +284,9 @@ fn mirror_file_name(name: &str, markdown: bool) -> String {
         return base;
     }
     let stem = if managed {
-        path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(&base)
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(&base)
     } else {
         &base
     };
@@ -249,27 +301,48 @@ fn mirror_file_name(name: &str, markdown: bool) -> String {
 /// Such suffixes still reserve the original untitled number.
 pub(crate) fn untitled_number(name: &str) -> Option<u64> {
     let stem = draft_stem(name);
-    [crate::tr(crate::Lang::ZhCn).untitled, crate::tr(crate::Lang::En).untitled]
-        .into_iter().find_map(|prefix| {
-            let rest = stem.strip_prefix(&format!("{prefix} "))?;
-            let number = rest.split_once(" (").map_or(rest, |(number, suffix)| {
-                if suffix.strip_suffix(')').is_some_and(|n| n.parse::<u64>().is_ok()) { number } else { rest }
-            });
-            number.parse::<u64>().ok().filter(|number| *number > 0)
-        })
+    [
+        crate::tr(crate::Lang::ZhCn).untitled,
+        crate::tr(crate::Lang::En).untitled,
+    ]
+    .into_iter()
+    .find_map(|prefix| {
+        let rest = stem.strip_prefix(&format!("{prefix} "))?;
+        let number = rest.split_once(" (").map_or(rest, |(number, suffix)| {
+            if suffix
+                .strip_suffix(')')
+                .is_some_and(|n| n.parse::<u64>().is_ok())
+            {
+                number
+            } else {
+                rest
+            }
+        });
+        number.parse::<u64>().ok().filter(|number| *number > 0)
+    })
 }
 
 /// Pick a path that does not overwrite another window's draft.
 fn allocate(root: &Path, name: &str, markdown: bool) -> PathBuf {
     let file_name = mirror_file_name(name, markdown);
     let candidate = root.join(&file_name);
-    if !candidate.exists() { return candidate; }
+    if !candidate.exists() {
+        return candidate;
+    }
     let path = Path::new(&file_name);
-    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("untitled");
-    let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or("txt");
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("untitled");
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("txt");
     for index in 2..10_000 {
         let candidate = root.join(format!("{stem} ({index}).{extension}"));
-        if !candidate.exists() { return candidate; }
+        if !candidate.exists() {
+            return candidate;
+        }
     }
     root.join(format!("{stem}-{}.{extension}", std::process::id()))
 }
@@ -297,7 +370,9 @@ fn maintain_edits(root: &Path, referenced: &std::collections::HashSet<PathBuf>) 
 /// empty; remove it so each launch does not accumulate directories.
 fn remove_empty_edit_dirs(root: &Path) {
     let edits = root.join("edits");
-    let Ok(entries) = std::fs::read_dir(&edits) else { return };
+    let Ok(entries) = std::fs::read_dir(&edits) else {
+        return;
+    };
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
@@ -386,7 +461,9 @@ fn draft_stem(name: &str) -> &str {
             extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md")
         });
     if managed {
-        path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(name)
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(name)
     } else {
         name
     }
@@ -400,9 +477,12 @@ fn wants_markdown(file: &LoadedFile) -> bool {
 
 impl LiteTextApp {
     pub(crate) fn next_untitled_number(&self) -> u64 {
-        let mut used: std::collections::HashSet<u64> = self.files.iter()
+        let mut used: std::collections::HashSet<u64> = self
+            .files
+            .iter()
             .filter(|file| file.is_untitled())
-            .filter_map(|file| untitled_number(&file.name)).collect();
+            .filter_map(|file| untitled_number(&file.name))
+            .collect();
         // A cached draft may belong to another window or still be restoring in
         // the background. Its name must be reserved even if not in this window.
         if let Some(root) = self.scratch_root()
@@ -411,7 +491,9 @@ impl LiteTextApp {
             for entry in entries.flatten() {
                 if entry.file_type().is_ok_and(|kind| kind.is_file())
                     && let Some(number) = entry.file_name().to_str().and_then(untitled_number)
-                { used.insert(number); }
+                {
+                    used.insert(number);
+                }
             }
         }
         (1..).find(|number| !used.contains(number)).unwrap()
@@ -427,8 +509,12 @@ impl LiteTextApp {
     fn scratch_needs_write(&self, file: &LoadedFile, root: &Path) -> bool {
         let revision = (file.content_revision, file.editor_state.large.revision);
         if file.is_untitled() {
-            let Some(text) = file.draft_text.as_deref() else { return false };
-            if text.is_empty() { return file.scratch_path.is_some(); }
+            let Some(text) = file.draft_text.as_deref() else {
+                return false;
+            };
+            if text.is_empty() {
+                return file.scratch_path.is_some();
+            }
             return match &file.scratch_path {
                 None => true,
                 Some(path) => {
@@ -440,12 +526,16 @@ impl LiteTextApp {
         }
         // Detached buffers keep using the inline session fallback; retire any
         // mirror they inherited before the original file was detached.
-        if file.path.as_os_str().is_empty() { return file.scratch_path.is_some(); }
+        if file.path.as_os_str().is_empty() {
+            return file.scratch_path.is_some();
+        }
         let wanted = file.draft_text.is_some()
             && file.encoding != recovery::Encoding::Lossy
             && file.has_unsaved_changes()
             && file.byte_len() <= MAX_EDIT_MIRROR_BYTES;
-        if !wanted { return file.scratch_path.is_some(); }
+        if !wanted {
+            return file.scratch_path.is_some();
+        }
         match &file.scratch_path {
             None => true,
             Some(path) => {
@@ -460,45 +550,83 @@ impl LiteTextApp {
     /// first-time mirror write has no path yet and can safely fall back to an
     /// inline snapshot instead of blocking recovery.
     pub(crate) fn scratch_stale(&self) -> bool {
-        let Some(root) = self.scratch_root() else { return false };
-        self.files.iter().any(|file| {
-            file.scratch_path.is_some() && self.scratch_needs_write(file, &root)
-        })
+        let Some(root) = self.scratch_root() else {
+            return false;
+        };
+        self.files
+            .iter()
+            .any(|file| file.scratch_path.is_some() && self.scratch_needs_write(file, &root))
     }
 
     /// Persist per-draft pin/language/Markdown state beside the drafts. This is
     /// the fallback when the session snapshot is missing or was written by an
     /// older build; a present session still overrides it.
     pub(crate) fn flush_draft_meta(&mut self) {
-        let Some(root) = self.scratch_root() else { return };
+        let Some(root) = self.scratch_root() else {
+            return;
+        };
         // Compare only this window's owned metadata before touching disk. An
         // idle GUI frame must not lock/read/serialize the shared metadata file.
-        let local: std::collections::BTreeMap<_, _> = self.files.iter().filter(|file| file.is_untitled())
+        let local: std::collections::BTreeMap<_, _> = self
+            .files
+            .iter()
+            .filter(|file| file.is_untitled())
             .filter_map(|file| {
                 let path = file.scratch_path.as_ref()?;
-                if path.parent() != Some(root.as_path()) || !self.scratch.leases.contains_key(&crate::linkage::resolved(path)) { return None; }
-                Some((path.file_name()?.to_str()?.to_owned(), DraftMeta {
-                    name: Some(file.name.clone()), pinned: file.pinned, language: file.language_override.clone(), markdown_mode: Some(file.markdown_mode),
-                }))
-            }).collect();
-        let Ok(local_bytes) = serde_json::to_vec(&(root.clone(), &local)) else { return; };
-        if self.scratch.meta_written.as_ref() == Some(&local_bytes) { return; }
+                if path.parent() != Some(root.as_path())
+                    || !self
+                        .scratch
+                        .leases
+                        .contains_key(&crate::linkage::resolved(path))
+                {
+                    return None;
+                }
+                Some((
+                    path.file_name()?.to_str()?.to_owned(),
+                    DraftMeta {
+                        name: Some(file.name.clone()),
+                        pinned: file.pinned,
+                        language: file.language_override.clone(),
+                        markdown_mode: Some(file.markdown_mode),
+                    },
+                ))
+            })
+            .collect();
+        let Ok(local_bytes) = serde_json::to_vec(&(root.clone(), &local)) else {
+            return;
+        };
+        if self.scratch.meta_written.as_ref() == Some(&local_bytes) {
+            return;
+        }
         let _lock = match root_lock(&root) {
             Ok(lock) => lock,
-            Err(error) => { self.report_scratch_error(&error); return; }
+            Err(error) => {
+                self.report_scratch_error(&error);
+                return;
+            }
         };
-        let mut meta: std::collections::BTreeMap<String, DraftMeta> = match std::fs::read(root.join(DRAFT_META_FILE)) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(meta) => meta,
-                Err(error) => { self.report_scratch_error(&io::Error::other(error)); return; }
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
-            Err(error) => { self.report_scratch_error(&error); return; }
-        };
+        let mut meta: std::collections::BTreeMap<String, DraftMeta> =
+            match std::fs::read(root.join(DRAFT_META_FILE)) {
+                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        self.report_scratch_error(&io::Error::other(error));
+                        return;
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
+                Err(error) => {
+                    self.report_scratch_error(&error);
+                    return;
+                }
+            };
         meta.extend(local);
-        let Ok(bytes) = serde_json::to_vec(&meta) else { return };
+        let Ok(bytes) = serde_json::to_vec(&meta) else {
+            return;
+        };
         if std::fs::read(root.join(DRAFT_META_FILE)).ok().as_deref() == Some(bytes.as_slice()) {
-            self.scratch.meta_written = Some(local_bytes); return;
+            self.scratch.meta_written = Some(local_bytes);
+            return;
         }
         match recovery::atomic_write(&root.join(DRAFT_META_FILE), &bytes) {
             Ok(()) => self.scratch.meta_written = Some(local_bytes),
@@ -510,7 +638,9 @@ impl LiteTextApp {
     /// and flatten edit mirrors left in old per-window directories.
     pub(crate) fn scratch_maintenance(&mut self) {
         self.flush_draft_meta();
-        let Some(root) = self.scratch_root() else { return };
+        let Some(root) = self.scratch_root() else {
+            return;
+        };
         let referenced: std::collections::HashSet<PathBuf> = self
             .files
             .iter()
@@ -528,14 +658,22 @@ impl LiteTextApp {
     /// not delayed to the next unrelated repaint.
     pub(crate) fn scratch_flush(&mut self, ctx: Option<&egui::Context>, force: bool) {
         self.flush_draft_meta();
-        let Some(root) = self.scratch_root() else { return };
-        if !self.files.iter().any(|file| self.scratch_needs_write(file, &root)) { return; }
-        if !force
-            && let Some(last) = self.scratch.last_flush
+        let Some(root) = self.scratch_root() else {
+            return;
+        };
+        if !self
+            .files
+            .iter()
+            .any(|file| self.scratch_needs_write(file, &root))
         {
+            return;
+        }
+        if !force && let Some(last) = self.scratch.last_flush {
             let elapsed = last.elapsed();
             if elapsed < DEBOUNCE {
-                if let Some(ctx) = ctx { ctx.request_repaint_after(DEBOUNCE - elapsed); }
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint_after(DEBOUNCE - elapsed);
+                }
                 return;
             }
         }
@@ -559,7 +697,9 @@ impl LiteTextApp {
         for index in 0..self.files.len() {
             let (id, name, source, text, revision, existing, markdown, untitled, encoding, wanted) = {
                 let file = &self.files[index];
-                if !self.scratch_needs_write(file, &root) { continue; }
+                if !self.scratch_needs_write(file, &root) {
+                    continue;
+                }
                 let text = file.draft_text.clone().unwrap_or_default();
                 let untitled = file.is_untitled();
                 let wanted = if untitled {
@@ -586,9 +726,13 @@ impl LiteTextApp {
             };
             if let Some(path) = existing.as_deref() {
                 let key = crate::linkage::resolved(path);
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.scratch.leases.entry(key) {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.scratch.leases.entry(key)
+                {
                     match claim(path) {
-                        Ok(lease) => { entry.insert(lease); }
+                        Ok(lease) => {
+                            entry.insert(lease);
+                        }
                         Err(failure) => {
                             error = Some(failure);
                             self.files[index].scratch_path = None;
@@ -625,11 +769,15 @@ impl LiteTextApp {
                             let number = self.next_untitled_number();
                             let prefix = if name.starts_with(crate::tr(crate::Lang::En).untitled) {
                                 crate::tr(crate::Lang::En).untitled
-                            } else { crate::tr(crate::Lang::ZhCn).untitled };
+                            } else {
+                                crate::tr(crate::Lang::ZhCn).untitled
+                            };
                             let renamed = format!("{prefix} {number}");
                             allocate(&root, &renamed, markdown)
-                        } else { allocate(&root, &name, markdown) }
-                    },
+                        } else {
+                            allocate(&root, &name, markdown)
+                        }
+                    }
                 };
                 (path, text.into_bytes())
             } else {
@@ -662,8 +810,15 @@ impl LiteTextApp {
             let key = crate::linkage::resolved(&path);
             if !self.scratch.leases.contains_key(&key) {
                 match claim(&path) {
-                    Ok(lease) => { self.scratch.leases.insert(crate::linkage::resolved(&path), lease); }
-                    Err(failure) => { error = Some(failure); continue; }
+                    Ok(lease) => {
+                        self.scratch
+                            .leases
+                            .insert(crate::linkage::resolved(&path), lease);
+                    }
+                    Err(failure) => {
+                        error = Some(failure);
+                        continue;
+                    }
                 }
             }
             let previous = self.files[index].scratch_path.clone();
@@ -674,7 +829,9 @@ impl LiteTextApp {
             };
             match write {
                 Ok(()) => {
-                    if untitled && previous.as_deref() != Some(path.as_path()) && untitled_number(&name).is_some()
+                    if untitled
+                        && previous.as_deref() != Some(path.as_path())
+                        && untitled_number(&name).is_some()
                         && let Some(file_name) = path.file_name().and_then(|name| name.to_str())
                         && draft_stem(file_name) != draft_stem(&name)
                     {
@@ -716,11 +873,16 @@ impl LiteTextApp {
         }
         // Drafts whose mirror was just allocated now have a file name to key
         // the metadata sidecar by.
-        let retained: std::collections::HashSet<_> = self.files.iter()
+        let retained: std::collections::HashSet<_> = self
+            .files
+            .iter()
             .filter_map(|file| file.scratch_path.as_deref())
             .chain(self.scratch.pending_retire.iter().map(PathBuf::as_path))
-            .map(crate::linkage::resolved).collect();
-        self.scratch.leases.retain(|path, _| retained.contains(path));
+            .map(crate::linkage::resolved)
+            .collect();
+        self.scratch
+            .leases
+            .retain(|path, _| retained.contains(path));
         drop(allocation_lock);
         self.flush_draft_meta();
         remove_empty_edit_dirs(&root);
@@ -737,10 +899,11 @@ impl LiteTextApp {
         for draft in drafts {
             let draft_path = crate::linkage::resolved(&draft.path);
             if self.files.iter().any(|file| {
-                file.scratch_path.as_deref().is_some_and(|scratch| {
-                    crate::linkage::resolved(scratch) == draft_path
-                }) || (!file.path.as_os_str().is_empty()
-                    && crate::linkage::resolved(&file.path) == draft_path)
+                file.scratch_path
+                    .as_deref()
+                    .is_some_and(|scratch| crate::linkage::resolved(scratch) == draft_path)
+                    || (!file.path.as_os_str().is_empty()
+                        && crate::linkage::resolved(&file.path) == draft_path)
             }) {
                 continue;
             }
@@ -809,72 +972,96 @@ impl LiteTextApp {
                 saved_generation: 0,
                 scratch_path: Some(draft.path),
             };
-            if untitled_number(&file.name).is_some() && self.files.iter().any(|open|
-                open.is_untitled() && draft_stem(&open.name) == draft_stem(&file.name)) {
+            if untitled_number(&file.name).is_some()
+                && self.files.iter().any(|open| {
+                    open.is_untitled() && draft_stem(&open.name) == draft_stem(&file.name)
+                })
+            {
                 file.name = format!("{} {}", tr(self.lang).untitled, self.next_untitled_number());
             }
             file.sync_draft();
-            self.scratch.written.insert(id, (file.content_revision, file.editor_state.large.revision));
+            self.scratch.written.insert(
+                id,
+                (file.content_revision, file.editor_state.large.revision),
+            );
             self.files.push(file);
         }
     }
 
     /// Apply the metadata stored alongside a session. Version 1 kept untitled
-/// drafts outside the file records; version 2 stores them as records, so this
-/// mainly fills in state for older snapshots. Metadata whose mirror is gone
-/// is ignored rather than reopened as an empty tab.
-pub(crate) fn restore_scratch_meta(&mut self, meta: &[recovery::ScratchMeta]) {
-    for entry in meta {
-        let stem = draft_stem(&entry.file_name);
-        let found = self
-            .files
+    /// drafts outside the file records; version 2 stores them as records, so this
+    /// mainly fills in state for older snapshots. Metadata whose mirror is gone
+    /// is ignored rather than reopened as an empty tab.
+    pub(crate) fn restore_scratch_meta(&mut self, meta: &[recovery::ScratchMeta]) {
+        for entry in meta {
+            let stem = draft_stem(&entry.file_name);
+            let found = self.files.iter().position(|file| {
+                file.is_untitled()
+                    && (draft_stem(&file.name) == stem
+                        || file
+                            .scratch_path
+                            .as_ref()
+                            .and_then(|path| path.file_name())
+                            .is_some_and(|name| name == entry.file_name.as_str()))
+            });
+            // A missing mirror must not resurrect a blank tab: older snapshots
+            // could leave metadata behind after the draft itself was deleted.
+            let Some(index) = found else {
+                continue;
+            };
+            let file = &mut self.files[index];
+            file.pinned = entry.pinned;
+            if let Some(language) = &entry.language {
+                file.language_override = Some(language.clone());
+            }
+            if let Some(mode) = entry.markdown_mode
+                && crate::markdown::is_markdown(file)
+            {
+                file.markdown_mode = mode;
+            }
+        }
+        // Pinned tabs belong to the leading region. Drafts come back from the
+        // directory in path order, so move them into the order the session stored
+        // and insert them after any pinned real files.
+        let mut pinned_drafts = Vec::new();
+        let mut rest = Vec::with_capacity(self.files.len());
+        for file in std::mem::take(&mut self.files) {
+            if file.pinned && file.is_untitled() {
+                pinned_drafts.push(file);
+            } else {
+                rest.push(file);
+            }
+        }
+        pinned_drafts.sort_by_key(|file| {
+            meta.iter()
+                .position(|entry| {
+                    draft_stem(&entry.file_name) == draft_stem(&file.name)
+                        || file
+                            .scratch_path
+                            .as_ref()
+                            .and_then(|path| path.file_name())
+                            .is_some_and(|name| name == entry.file_name.as_str())
+                })
+                .unwrap_or(usize::MAX)
+        });
+        let insert_at = rest
             .iter()
-            .position(|file| file.is_untitled() && (draft_stem(&file.name) == stem
-                || file.scratch_path.as_ref().and_then(|path| path.file_name()).is_some_and(|name| name == entry.file_name.as_str())));
-        // A missing mirror must not resurrect a blank tab: older snapshots
-        // could leave metadata behind after the draft itself was deleted.
-        let Some(index) = found else { continue; };
-        let file = &mut self.files[index];
-        file.pinned = entry.pinned;
-        if let Some(language) = &entry.language {
-            file.language_override = Some(language.clone());
-        }
-        if let Some(mode) = entry.markdown_mode
-            && crate::markdown::is_markdown(file)
-        {
-            file.markdown_mode = mode;
-        }
+            .rposition(|file| file.pinned)
+            .map_or(0, |index| index + 1);
+        rest.splice(insert_at..insert_at, pinned_drafts);
+        self.files = rest;
     }
-    // Pinned tabs belong to the leading region. Drafts come back from the
-    // directory in path order, so move them into the order the session stored
-    // and insert them after any pinned real files.
-    let mut pinned_drafts = Vec::new();
-    let mut rest = Vec::with_capacity(self.files.len());
-    for file in std::mem::take(&mut self.files) {
-        if file.pinned && file.is_untitled() {
-            pinned_drafts.push(file);
-        } else {
-            rest.push(file);
-        }
-    }
-    pinned_drafts.sort_by_key(|file| {
-        meta.iter()
-            .position(|entry| draft_stem(&entry.file_name) == draft_stem(&file.name)
-                || file.scratch_path.as_ref().and_then(|path| path.file_name()).is_some_and(|name| name == entry.file_name.as_str()))
-            .unwrap_or(usize::MAX)
-    });
-    let insert_at = rest
-        .iter()
-        .rposition(|file| file.pinned)
-        .map_or(0, |index| index + 1);
-    rest.splice(insert_at..insert_at, pinned_drafts);
-    self.files = rest;
-}
 
     /// Retire migration sources only after their replacement session is durable.
     pub(crate) fn scratch_snapshot_committed(&mut self) {
         for path in std::mem::take(&mut self.scratch.pending_retire) {
-            if self.files.iter().any(|file| file.scratch_path.as_deref() == Some(&path)) { continue; }
+            if self
+                .files
+                .iter()
+                .any(|file| file.scratch_path.as_deref() == Some(&path))
+            {
+                continue;
+            }
             let key = crate::linkage::resolved(&path);
             if self.scratch.leases.contains_key(&key) {
                 if let Err(error) = remove(&path) {
@@ -887,23 +1074,36 @@ pub(crate) fn restore_scratch_meta(&mut self, meta: &[recovery::ScratchMeta]) {
         }
     }
 
-/// Remove the mirror belonging to a tab that is being closed on purpose.
+    /// Remove the mirror belonging to a tab that is being closed on purpose.
     pub(crate) fn retire_file(&mut self, file: LoadedFile) {
         if let Some(path) = &file.scratch_path
-            && self.scratch.leases.contains_key(&crate::linkage::resolved(path))
+            && self
+                .scratch
+                .leases
+                .contains_key(&crate::linkage::resolved(path))
             && let Err(error) = remove(path)
         {
             self.report_scratch_error(&error);
         }
-        if let Some(path) = &file.scratch_path { self.scratch.leases.remove(&crate::linkage::resolved(path)); }
+        if let Some(path) = &file.scratch_path {
+            self.scratch.leases.remove(&crate::linkage::resolved(path));
+        }
         self.scratch.written.remove(&file.id);
     }
 
     /// A successful Save As turns the draft into a real file; its mirror is no
     /// longer needed. Saving to the mirror path itself keeps that file.
-    pub(crate) fn retire_mirror_after_save(&mut self, id: u64, mirror: Option<PathBuf>, target: &Path) {
+    pub(crate) fn retire_mirror_after_save(
+        &mut self,
+        id: u64,
+        mirror: Option<PathBuf>,
+        target: &Path,
+    ) {
         if let Some(path) = mirror {
-            if self.scratch.leases.contains_key(&crate::linkage::resolved(&path))
+            if self
+                .scratch
+                .leases
+                .contains_key(&crate::linkage::resolved(&path))
                 && crate::linkage::resolved(&path) != crate::linkage::resolved(target)
                 && let Err(error) = remove(&path)
             {
@@ -948,7 +1148,13 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|entry| entry.path())
-            .find(|path| path.file_name().is_some_and(|name| !name.to_string_lossy().starts_with('.') && name != "session.json" && name != DRAFT_META_FILE))
+            .find(|path| {
+                path.file_name().is_some_and(|name| {
+                    !name.to_string_lossy().starts_with('.')
+                        && name != "session.json"
+                        && name != DRAFT_META_FILE
+                })
+            })
     }
 
     #[test]
@@ -968,10 +1174,18 @@ mod tests {
         app.scratch_flush(None, true);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old durable");
         assert!(app.active().unwrap().scratch_path.is_none());
-        assert!(claim(&path).is_err(), "stale copy cannot be adopted before commit");
+        assert!(
+            claim(&path).is_err(),
+            "stale copy cannot be adopted before commit"
+        );
         app.write_recovery().unwrap();
-        let session = recovery::load(&dir.path().join("recovery/session.json")).unwrap().unwrap();
-        assert_eq!(session.restore()[0].draft_text.as_deref(), Some("latest text"));
+        let session = recovery::load(&dir.path().join("recovery/session.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session.restore()[0].draft_text.as_deref(),
+            Some("latest text")
+        );
     }
 
     #[test]
@@ -988,8 +1202,13 @@ mod tests {
         // Replacing the content inode must not release sidecar ownership.
         recovery::atomic_write(&path, b"after").unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "scratch::tests::mirror_claim_is_exclusive_across_processes"])
-            .env(CHILD, &path).status().unwrap();
+            .args([
+                "--exact",
+                "scratch::tests::mirror_claim_is_exclusive_across_processes",
+            ])
+            .env(CHILD, &path)
+            .status()
+            .unwrap();
         assert!(status.success());
         drop(lease);
         assert!(claim(&path).is_ok());
@@ -1039,28 +1258,41 @@ mod tests {
         app.active_mut().unwrap().draft_text = Some("private".into());
         app.active_mut().unwrap().sync_draft();
         app.write_recovery().unwrap();
-        let session = recovery::load(&dir.path().join("recovery/session.json")).unwrap().unwrap();
+        let session = recovery::load(&dir.path().join("recovery/session.json"))
+            .unwrap()
+            .unwrap();
         let (files, leases) = session.restore_claimed().unwrap();
         assert!(files.is_empty());
         assert!(leases.is_empty());
         assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("private"));
         let mut other = test_app(dir.path());
-        other.start_restore(dir.path().join("recovery/session.json"), Some(dir.path().to_path_buf()));
+        other.start_restore(
+            dir.path().join("recovery/session.json"),
+            Some(dir.path().to_path_buf()),
+        );
         other.finish_restore();
-        assert!(other.files.is_empty(), "background restore must also skip owned mirrors");
+        assert!(
+            other.files.is_empty(),
+            "background restore must also skip owned mirrors"
+        );
         assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("private"));
     }
 
     #[test]
     fn unchanged_metadata_does_not_try_shared_root_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path()); app.new_document();
+        let mut app = test_app(dir.path());
+        app.new_document();
         app.active_mut().unwrap().draft_text = Some("body".into());
-        app.active_mut().unwrap().sync_draft(); app.scratch_flush(None, true);
+        app.active_mut().unwrap().sync_draft();
+        app.scratch_flush(None, true);
         let lock = root_lock(dir.path()).unwrap();
         app.io_error = None;
         app.flush_draft_meta();
-        assert!(app.io_error.is_none(), "unchanged metadata uses only local cached state");
+        assert!(
+            app.io_error.is_none(),
+            "unchanged metadata uses only local cached state"
+        );
         drop(lock);
     }
 
@@ -1076,21 +1308,35 @@ mod tests {
     #[test]
     fn same_named_inline_and_disk_drafts_with_different_content_are_both_preserved() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path()); app.new_document();
+        let mut app = test_app(dir.path());
+        app.new_document();
         app.active_mut().unwrap().draft_text = Some("new inline".into());
         app.active_mut().unwrap().sync_draft();
         std::fs::write(dir.path().join("未命名 1.txt"), "old disk").unwrap();
         app.open_scratch_files();
         assert_eq!(app.files.len(), 2);
-        assert!(app.files.iter().any(|f| f.draft_text.as_deref() == Some("new inline")));
-        assert!(app.files.iter().any(|f| f.draft_text.as_deref() == Some("old disk")));
+        assert!(
+            app.files
+                .iter()
+                .any(|f| f.draft_text.as_deref() == Some("new inline"))
+        );
+        assert!(
+            app.files
+                .iter()
+                .any(|f| f.draft_text.as_deref() == Some("old disk"))
+        );
         assert_ne!(app.files[0].name, app.files[1].name);
     }
 
     #[test]
     fn new_numbers_reserve_cached_and_legacy_collision_names() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["未命名 1.txt", "未命名 1 (2).txt", "Untitled 2.md", "未命名 3.txt"] {
+        for name in [
+            "未命名 1.txt",
+            "未命名 1 (2).txt",
+            "Untitled 2.md",
+            "未命名 3.txt",
+        ] {
             std::fs::write(dir.path().join(name), "preserve").unwrap();
         }
         let mut app = test_app(dir.path());
@@ -1111,8 +1357,14 @@ mod tests {
         app.active_mut().unwrap().sync_draft();
         app.scratch_flush(None, true);
         assert_eq!(app.active().unwrap().name, "未命名 2");
-        assert_eq!(std::fs::read_to_string(dir.path().join("未命名 1.txt")).unwrap(), "another window");
-        assert_eq!(std::fs::read_to_string(dir.path().join("未命名 2.txt")).unwrap(), "new draft");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("未命名 1.txt")).unwrap(),
+            "another window"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("未命名 2.txt")).unwrap(),
+            "new draft"
+        );
         assert!(!dir.path().join("未命名 1 (2).txt").exists());
     }
 
@@ -1184,15 +1436,26 @@ mod tests {
         std::fs::write(dir.path().join("未命名 3.txt"), "draft body").unwrap();
         std::fs::write(dir.path().join("notes.md"), "# Not a draft").unwrap();
         std::fs::write(dir.path().join("笔记.md"), "renamed draft").unwrap();
-        std::fs::write(dir.path().join(".litetext-drafts.json"),
-            br#"{"\u7b14\u8bb0.md":{"name":"\u7b14\u8bb0","pinned":true}}"#).unwrap();
+        std::fs::write(
+            dir.path().join(".litetext-drafts.json"),
+            br#"{"\u7b14\u8bb0.md":{"name":"\u7b14\u8bb0","pinned":true}}"#,
+        )
+        .unwrap();
         std::fs::write(dir.path().join("ignored.bin"), [0u8, 159, 146, 150]).unwrap();
         std::fs::write(dir.path().join(".hidden"), "hidden").unwrap();
 
         let mut app = test_app(dir.path());
         app.open_scratch_files();
-        assert_eq!(app.files.len(), 2, "ordinary documents in a cache directory stay closed");
-        let draft = app.files.iter().find(|file| file.name == "未命名 3").unwrap();
+        assert_eq!(
+            app.files.len(),
+            2,
+            "ordinary documents in a cache directory stay closed"
+        );
+        let draft = app
+            .files
+            .iter()
+            .find(|file| file.name == "未命名 3")
+            .unwrap();
         assert!(draft.path.as_os_str().is_empty());
         assert!(draft.source_path.is_none());
         assert_eq!(draft.draft_text.as_deref(), Some("draft body"));
@@ -1200,8 +1463,10 @@ mod tests {
         let renamed = app.files.iter().find(|file| file.name == "笔记").unwrap();
         assert_eq!(renamed.draft_text.as_deref(), Some("renamed draft"));
         assert!(renamed.pinned);
-        assert!(!dir.path().join(".notes.md.litetext-lock").exists(),
-            "unrelated files must not gain lock sidecars");
+        assert!(
+            !dir.path().join(".notes.md.litetext-lock").exists(),
+            "unrelated files must not gain lock sidecars"
+        );
     }
 
     #[test]
@@ -1214,7 +1479,9 @@ mod tests {
         app.scratch_flush(None, true);
         app.write_recovery().unwrap();
 
-        let session = recovery::load(&dir.path().join("recovery/session.json")).unwrap().unwrap();
+        let session = recovery::load(&dir.path().join("recovery/session.json"))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             session.record_count_for_testing(),
             1,
@@ -1225,14 +1492,20 @@ mod tests {
             !json.contains("persisted draft"),
             "the mirrored body must not be duplicated in the session"
         );
-        assert!(json.contains("\"mirror\""), "the session must point at the mirror");
+        assert!(
+            json.contains("\"mirror\""),
+            "the session must point at the mirror"
+        );
         assert_eq!(session.scratch_active(), None);
 
         app.scratch.leases.clear();
         let mut restored = test_app(dir.path());
         restored.restore_session();
         assert_eq!(restored.files.len(), 1);
-        assert_eq!(restored.files[0].draft_text.as_deref(), Some("persisted draft"));
+        assert_eq!(
+            restored.files[0].draft_text.as_deref(),
+            Some("persisted draft")
+        );
         assert!(restored.files[0].is_scratch_mirror());
         assert_eq!(restored.active_id, Some(restored.files[0].id));
     }
@@ -1254,9 +1527,20 @@ mod tests {
         first.scratch.leases.clear();
         let mut restored = test_app(dir.path());
         restored.restore_session();
-        assert_eq!(restored.files.len(), 2, "different content with the same name must not be discarded");
-        assert!(restored.files.iter().any(|file| file.draft_text.as_deref() == Some("stale session text")));
-        assert!(restored.files.iter().any(|file| file.draft_text.as_deref() == Some("newer mirror text") && file.is_scratch_mirror()));
+        assert_eq!(
+            restored.files.len(),
+            2,
+            "different content with the same name must not be discarded"
+        );
+        assert!(
+            restored
+                .files
+                .iter()
+                .any(|file| file.draft_text.as_deref() == Some("stale session text"))
+        );
+        assert!(restored.files.iter().any(|file| file.draft_text.as_deref()
+            == Some("newer mirror text")
+            && file.is_scratch_mirror()));
     }
 
     #[test]
@@ -1290,7 +1574,11 @@ mod tests {
             .filter(|record| record["pinned"] == true)
             .map(|record| record["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["未命名 2", "未命名 1"], "pin order follows the tab strip");
+        assert_eq!(
+            names,
+            ["未命名 2", "未命名 1"],
+            "pin order follows the tab strip"
+        );
 
         app.scratch.leases.clear();
         let mut restored = test_app(dir.path());
@@ -1429,7 +1717,12 @@ mod tests {
         restored.restore_session();
         assert_eq!(restored.files[0].language_override.as_deref(), Some("Rust"));
         assert_eq!(
-            restored.files[0].scratch_path.as_ref().unwrap().extension().unwrap(),
+            restored.files[0]
+                .scratch_path
+                .as_ref()
+                .unwrap()
+                .extension()
+                .unwrap(),
             "txt",
             "the mirror extension follows Markdown-ness, not the chosen language"
         );
@@ -1461,11 +1754,31 @@ mod tests {
         first.scratch.leases.clear();
         let mut restored = test_app(dir.path());
         restored.restore_session();
-        assert_eq!(restored.files.len(), 2, "independent inline and mirror content both survive");
-        assert!(restored.files.iter().any(|file| file.draft_text.as_deref() == Some("older session text")));
-        let mirror = restored.files.iter().find(|file| file.draft_text.as_deref() == Some("# newer mirror text")).unwrap();
+        assert_eq!(
+            restored.files.len(),
+            2,
+            "independent inline and mirror content both survive"
+        );
+        assert!(
+            restored
+                .files
+                .iter()
+                .any(|file| file.draft_text.as_deref() == Some("older session text"))
+        );
+        let mirror = restored
+            .files
+            .iter()
+            .find(|file| file.draft_text.as_deref() == Some("# newer mirror text"))
+            .unwrap();
         assert!(crate::markdown::is_markdown(mirror));
-        assert_eq!(mirror.scratch_path.as_ref().and_then(|path| path.file_name()).unwrap(), "未命名 1.md");
+        assert_eq!(
+            mirror
+                .scratch_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .unwrap(),
+            "未命名 1.md"
+        );
     }
 
     #[test]
@@ -1487,8 +1800,14 @@ mod tests {
         assert_eq!(markdown_mirror.extension().unwrap(), "md");
         assert_eq!(markdown_mirror.file_stem(), text_mirror.file_stem());
         app.write_recovery().unwrap();
-        assert!(!text_mirror.exists(), "the old .txt mirror is not left behind");
-        assert_eq!(std::fs::read_to_string(&markdown_mirror).unwrap(), "# Heading\n");
+        assert!(
+            !text_mirror.exists(),
+            "the old .txt mirror is not left behind"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&markdown_mirror).unwrap(),
+            "# Heading\n"
+        );
 
         // A restored draft reads the extension back as the Markdown override.
         app.scratch.leases.clear();
@@ -1569,8 +1888,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&mirror).unwrap(), "edited\n");
 
         app.write_recovery().unwrap();
-        let snapshot =
-            std::fs::read_to_string(dir.path().join("recovery/session.json")).unwrap();
+        let snapshot = std::fs::read_to_string(dir.path().join("recovery/session.json")).unwrap();
         assert!(
             !snapshot.contains("edited"),
             "the session records a path, not the unsaved body"
@@ -1595,7 +1913,11 @@ mod tests {
         assert_eq!(file.draft_text.as_deref(), Some("edited\n"));
         assert!(file.is_modified());
         assert_eq!(file.path, std::fs::canonicalize(&real).unwrap());
-        assert!(file.scratch_path.as_ref().is_some_and(|path| path == &mirror));
+        assert!(
+            file.scratch_path
+                .as_ref()
+                .is_some_and(|path| path == &mirror)
+        );
     }
 
     #[test]
@@ -1691,7 +2013,10 @@ mod tests {
         .unwrap();
         let mut app = test_app(dir.path());
         app.restore_session();
-        assert!(app.files.is_empty(), "metadata without a mirror must not reopen an empty tab");
+        assert!(
+            app.files.is_empty(),
+            "metadata without a mirror must not reopen an empty tab"
+        );
     }
 
     #[test]
@@ -1714,8 +2039,7 @@ mod tests {
             "a failed mirror write must not leave a stale path"
         );
         app.write_recovery().unwrap();
-        let snapshot =
-            std::fs::read_to_string(dir.path().join("recovery/session.json")).unwrap();
+        let snapshot = std::fs::read_to_string(dir.path().join("recovery/session.json")).unwrap();
         assert!(
             snapshot.contains("edited"),
             "the session must retain the text instead of losing it"
@@ -1738,10 +2062,7 @@ mod tests {
         std::fs::write(&real, &original).unwrap();
         let mut app = test_app(dir.path());
         app.open_paths(vec![real.clone()]);
-        assert_eq!(
-            app.active().unwrap().encoding,
-            recovery::Encoding::Utf16Le
-        );
+        assert_eq!(app.active().unwrap().encoding, recovery::Encoding::Utf16Le);
         app.active_mut().unwrap().draft_text = Some("edited\r\n".into());
         app.active_mut().unwrap().sync_draft();
         app.scratch_flush(None, true);
@@ -1757,10 +2078,7 @@ mod tests {
         let mut restored = test_app(dir.path());
         restored.restore_session();
         assert_eq!(restored.files[0].draft_text.as_deref(), Some("edited\r\n"));
-        assert_eq!(
-            restored.files[0].encoding,
-            recovery::Encoding::Utf16Le
-        );
+        assert_eq!(restored.files[0].encoding, recovery::Encoding::Utf16Le);
         assert_eq!(std::fs::read(&real).unwrap(), original);
     }
 
@@ -1781,7 +2099,10 @@ mod tests {
 
         crate::linkage::detach(app.active_mut().unwrap());
         app.scratch_flush(None, true);
-        assert!(!mirror.exists(), "a detached buffer uses the inline session");
+        assert!(
+            !mirror.exists(),
+            "a detached buffer uses the inline session"
+        );
         assert!(app.files[0].scratch_path.is_none());
         app.write_recovery().unwrap();
 
@@ -1824,10 +2145,15 @@ mod tests {
         std::fs::write(old.join("note-aaaaaaaaaaaaaaaa.txt"), "abandoned").unwrap();
         std::fs::write(live.join("note-bbbbbbbbbbbbbbbb.txt"), "in use").unwrap();
         let mut referenced = std::collections::HashSet::new();
-        referenced.insert(crate::linkage::resolved(&live.join("note-bbbbbbbbbbbbbbbb.txt")));
+        referenced.insert(crate::linkage::resolved(
+            &live.join("note-bbbbbbbbbbbbbbbb.txt"),
+        ));
         maintain_edits(dir.path(), &referenced).unwrap();
 
-        assert!(old.exists(), "unclaimed snapshots may still reference old mirrors");
+        assert!(
+            old.exists(),
+            "unclaimed snapshots may still reference old mirrors"
+        );
         assert!(live.exists(), "a referenced mirror stays with its live tab");
         assert_eq!(
             std::fs::read_to_string(old.join("note-aaaaaaaaaaaaaaaa.txt")).unwrap(),
@@ -1852,7 +2178,10 @@ mod tests {
         reopened.restore_session();
         assert_eq!(reopened.files.len(), 1);
         assert!(reopened.files[0].pinned);
-        assert_eq!(reopened.files[0].language_override.as_deref(), Some("Python"));
+        assert_eq!(
+            reopened.files[0].language_override.as_deref(),
+            Some("Python")
+        );
         assert_eq!(reopened.files[0].draft_text.as_deref(), Some("draft text"));
     }
 }

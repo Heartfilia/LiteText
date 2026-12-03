@@ -9,7 +9,11 @@ const EDITOR_LEFT_PADDING: f32 = 4.0;
 /// Keep the number/fold lane distinct without changing the workspace hue.
 pub(crate) fn gutter_background(background: egui::Color32) -> egui::Color32 {
     let darker = |channel: u8| channel.saturating_sub((channel / 16).max(8));
-    egui::Color32::from_rgb(darker(background.r()), darker(background.g()), darker(background.b()))
+    egui::Color32::from_rgb(
+        darker(background.r()),
+        darker(background.g()),
+        darker(background.b()),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,23 +127,47 @@ pub(crate) fn select_word_on_double_click(
 
 /// TextEdit hides selection on focus loss (e.g. opening the app/plugin menu).
 /// Retain the document selection visually without stealing focus from menus.
-pub(crate) fn paint_unfocused_selection(ui: &egui::Ui, output: &mut egui::text_edit::TextEditOutput) {
-    if output.response.has_focus() { return; }
-    let Some(range) = output.state.cursor.char_range().filter(|range| range.primary.index != range.secondary.index) else { return; };
+pub(crate) fn paint_unfocused_selection(
+    ui: &egui::Ui,
+    output: &mut egui::text_edit::TextEditOutput,
+) {
+    if output.response.has_focus() {
+        return;
+    }
+    let Some(range) = output
+        .state
+        .cursor
+        .char_range()
+        .filter(|range| range.primary.index != range.secondary.index)
+    else {
+        return;
+    };
     let old = output.galley.clone();
     let mut galley = std::sync::Arc::new((*old).clone());
     let cursor = egui::text::CursorRange {
-        primary: galley.from_ccursor(range.primary), secondary: galley.from_ccursor(range.secondary),
+        primary: galley.from_ccursor(range.primary),
+        secondary: galley.from_ccursor(range.secondary),
     };
     egui::text_selection::visuals::paint_text_selection(&mut galley, ui.visuals(), &cursor, None);
     ui.ctx().graphics_mut(|graphics| {
         let list = graphics.entry(ui.layer_id());
-        let indices: Vec<_> = list.all_entries().enumerate().filter_map(|(index, shape)| match &shape.shape {
-            egui::Shape::Text(text) if std::sync::Arc::ptr_eq(&text.galley, &old) => Some(index), _ => None,
-        }).collect();
-        for index in indices { list.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
-            if let egui::Shape::Text(text) = &mut shape.shape { text.galley = galley.clone(); }
-        }); }
+        let indices: Vec<_> = list
+            .all_entries()
+            .enumerate()
+            .filter_map(|(index, shape)| match &shape.shape {
+                egui::Shape::Text(text) if std::sync::Arc::ptr_eq(&text.galley, &old) => {
+                    Some(index)
+                }
+                _ => None,
+            })
+            .collect();
+        for index in indices {
+            list.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
+                if let egui::Shape::Text(text) = &mut shape.shape {
+                    text.galley = galley.clone();
+                }
+            });
+        }
     });
     output.galley = galley;
     output.cursor_range = Some(cursor);
@@ -147,13 +175,31 @@ pub(crate) fn paint_unfocused_selection(ui: &egui::Ui, output: &mut egui::text_e
 
 /// Protect the editor on the first frame an overlay appears (egui hit tests
 /// against the previous frame's areas). Navigation must not collapse selection.
-pub(crate) fn minimap_pointer(ui: &egui::Ui, viewport: egui::Rect, file: u64, find_open: bool) -> bool {
-    let mut rect = egui::Rect::from_min_max(egui::pos2(viewport.right() - crate::minimap::WIDTH, viewport.top()), viewport.max);
-    if find_open && let Some(find) = ui.ctx().data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("find_overlay_rect", file)))) {
+pub(crate) fn minimap_pointer(
+    ui: &egui::Ui,
+    viewport: egui::Rect,
+    file: u64,
+    find_open: bool,
+) -> bool {
+    let mut rect = egui::Rect::from_min_max(
+        egui::pos2(viewport.right() - crate::minimap::WIDTH, viewport.top()),
+        viewport.max,
+    );
+    if find_open
+        && let Some(find) = ui
+            .ctx()
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("find_overlay_rect", file))))
+    {
         rect.min.y = rect.min.y.max(find.bottom() + 4.0);
     }
-    ui.input(|input| input.pointer.press_origin().is_some_and(|pos| rect.contains(pos))
-        && (input.pointer.primary_down() || input.pointer.button_released(egui::PointerButton::Primary)))
+    ui.input(|input| {
+        input
+            .pointer
+            .press_origin()
+            .is_some_and(|pos| rect.contains(pos))
+            && (input.pointer.primary_down()
+                || input.pointer.button_released(egui::PointerButton::Primary))
+    })
 }
 
 /// ScrollArea includes the frozen gutter in its viewport, but TextEdit does not
@@ -261,14 +307,24 @@ pub(crate) fn line_menu_style(ui: &mut egui::Ui, copy: &str, clear: &str) {
     ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
     ui.spacing_mut().interact_size.y = 24.0;
     let font = egui::FontId::proportional(13.0);
-    let width = [copy, clear].into_iter().map(|label|
-        ui.painter().layout_no_wrap(label.to_owned(), font.clone(), ui.visuals().text_color()).size().x
-    ).fold(0.0_f32, f32::max) + 16.0;
+    let width = [copy, clear]
+        .into_iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), font.clone(), ui.visuals().text_color())
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max)
+        + 16.0;
     ui.set_min_width(width);
 }
 
 pub(crate) fn line_menu_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(label).size(13.0)).wrap_mode(egui::TextWrapMode::Extend))
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(13.0))
+            .wrap_mode(egui::TextWrapMode::Extend),
+    )
 }
 
 pub(crate) fn scroll_style(ui: &mut egui::Ui, pal: &Palette) {
@@ -359,10 +415,7 @@ fn byte_of_char(text: &str, char_index: usize) -> usize {
 }
 
 /// Byte range of a non-empty TextEdit selection.
-fn selected_bytes(
-    text: &str,
-    selection: Option<egui::text::CCursorRange>,
-) -> Option<Range<usize>> {
+fn selected_bytes(text: &str, selection: Option<egui::text::CCursorRange>) -> Option<Range<usize>> {
     let selection = selection?;
     let start = byte_of_char(text, selection.primary.index.min(selection.secondary.index));
     let end = byte_of_char(text, selection.primary.index.max(selection.secondary.index));
@@ -473,9 +526,10 @@ fn show_impl(
         egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, modifiers, .. }
             if modifiers.alt
     )));
-    if ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary)
-        || (input.pointer.button_pressed(egui::PointerButton::Primary) && !alt_press))
-    {
+    if ui.input(|input| {
+        input.pointer.button_pressed(egui::PointerButton::Secondary)
+            || (input.pointer.button_pressed(egui::PointerButton::Primary) && !alt_press)
+    }) {
         state.block = None;
         state.block_carets.clear();
         state.caret_active = false;
@@ -540,10 +594,19 @@ fn show_impl(
             }
         });
     }
-    if ui.is_enabled() { state.line_ending.remap_enter(ui.ctx(), editor_id, &mut state.composing, text, state.cursor); }
-    let fold_selection = state
-        .folds
-        .prepare_input(ui, state.pending_selection.is_some(), editor_id);
+    if ui.is_enabled() {
+        state.line_ending.remap_enter(
+            ui.ctx(),
+            editor_id,
+            &mut state.composing,
+            text,
+            state.cursor,
+        );
+    }
+    let fold_selection =
+        state
+            .folds
+            .prepare_input(ui, state.pending_selection.is_some(), editor_id);
     if state.pending_selection.is_some() && !fold_selection || !state.folds.has_collapsed() {
         state.fold_scroll_extent = 0.0;
     }
@@ -577,8 +640,7 @@ fn show_impl(
         bounds.min,
         egui::pos2(bounds.left() + gutter_w, bounds.bottom()),
     );
-    ui.painter()
-        .rect_filled(gutter, 0.0, gutter_bg);
+    ui.painter().rect_filled(gutter, 0.0, gutter_bg);
     let mut changed = false;
     let mut fold_pointer = false;
     let mut viewport_offset = egui::Vec2::ZERO;
@@ -1278,33 +1340,81 @@ fn show_impl(
                 )));
             }
         });
-    let mut scroll_output = finish_fold_scroll(ui.ctx(), scroll_output, depth_offset.or((fold_pointer || fold_selection).then_some(viewport_offset)));
-    if state.minimap_enabled && let Some(galley) = minimap_galley {
+    let mut scroll_output = finish_fold_scroll(
+        ui.ctx(),
+        scroll_output,
+        depth_offset.or((fold_pointer || fold_selection).then_some(viewport_offset)),
+    );
+    if state.minimap_enabled
+        && let Some(galley) = minimap_galley
+    {
         let cache_key = egui::Id::new(("text_minimap_layout", file_id));
-        let layout_key = (std::sync::Arc::as_ptr(&galley) as usize, galley.size().x.to_bits(), galley.size().y.to_bits());
-        if changed || ui.ctx().data(|d| d.get_temp::<(usize,u32,u32)>(cache_key)) != Some(layout_key) {
+        let layout_key = (
+            std::sync::Arc::as_ptr(&galley) as usize,
+            galley.size().x.to_bits(),
+            galley.size().y.to_bits(),
+        );
+        if changed
+            || ui
+                .ctx()
+                .data(|d| d.get_temp::<(usize, u32, u32)>(cache_key))
+                != Some(layout_key)
+        {
             state.minimap.invalidate();
             ui.ctx().data_mut(|d| d.insert_temp(cache_key, layout_key));
         }
         let viewport = scroll_output.inner_rect;
         let mut rect = egui::Rect::from_min_max(
-            egui::pos2((viewport.right() - crate::minimap::WIDTH).max(gutter.right() + 8.0), viewport.top()), viewport.max);
-        if let Some(find) = ui.ctx().data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("find_overlay_rect", file_id))))
+            egui::pos2(
+                (viewport.right() - crate::minimap::WIDTH).max(gutter.right() + 8.0),
+                viewport.top(),
+            ),
+            viewport.max,
+        );
+        if let Some(find) = ui
+            .ctx()
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("find_overlay_rect", file_id))))
             .filter(|_| tools.find_open)
-            && rect.intersects(find) { rect.min.y = rect.min.y.max(find.bottom() + 4.0); }
-        let rows_key = (galley.rows.len(), state.folds.generation, galley.size().y.to_bits());
+            && rect.intersects(find)
+        {
+            rect.min.y = rect.min.y.max(find.bottom() + 4.0);
+        }
+        let rows_key = (
+            galley.rows.len(),
+            state.folds.generation,
+            galley.size().y.to_bits(),
+        );
         if state.minimap_rows_key != Some(rows_key) {
-            state.minimap_rows = galley.rows.iter().enumerate().filter(|(_, row)| row.rect.height() >= 1.0).map(|(index, _)| index).collect();
+            state.minimap_rows = galley
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.rect.height() >= 1.0)
+                .map(|(index, _)| index)
+                .collect();
             state.minimap_rows_key = Some(rows_key);
         }
         state.minimap.narrow_trigger = tools.wrap;
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("text_minimap", file_id)).with("persistent"), state.minimap_persistent));
-        if let Some(y) = state.minimap.show(ui, egui::Id::new(("text_minimap", file_id)), rect,
-            state.minimap_rows.len(), scroll_output.state.offset.y, scroll_output.content_size.y, viewport.height(), pal,
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(("text_minimap", file_id)).with("persistent"),
+                state.minimap_persistent,
+            )
+        });
+        if let Some(y) = state.minimap.show(
+            ui,
+            egui::Id::new(("text_minimap", file_id)),
+            rect,
+            state.minimap_rows.len(),
+            scroll_output.state.offset.y,
+            scroll_output.content_size.y,
+            viewport.height(),
+            pal,
             |index| {
                 let row = &galley.rows[state.minimap_rows[index]];
                 crate::minimap::MiniLine::from_glyphs(row, &galley.job, pal.text_main)
-            }) {
+            },
+        ) {
             scroll_output.state = egui::scroll_area::State::default();
             scroll_output.state.offset = egui::vec2(viewport_offset.x, y);
             scroll_output.state.store(ui.ctx(), scroll_output.id);
@@ -1318,9 +1428,23 @@ fn show_impl(
         )
     });
     #[cfg(test)]
-    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("editor_scroll_geometry", file_id)), (scroll_output.id, scroll_output.state.offset, scroll_output.inner_rect)));
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("editor_scroll_geometry", file_id)),
+            (
+                scroll_output.id,
+                scroll_output.state.offset,
+                scroll_output.inner_rect,
+            ),
+        )
+    });
     #[cfg(test)]
-    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("editor_content_geometry", file_id)), (gutter, scroll_output.content_size)));
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("editor_content_geometry", file_id)),
+            (gutter, scroll_output.content_size),
+        )
+    });
     #[cfg(not(test))]
     let _ = scroll_output;
     state.selected_characters = if let Some(selection) = state.selection {
@@ -1374,7 +1498,10 @@ pub(crate) fn depth_scroll_offset(
     content_height: f32,
 ) -> egui::Vec2 {
     let max_offset = (content_height - viewport.height()).max(0.0);
-    egui::vec2(viewport.left(), (viewport.top() + delta).clamp(0.0, max_offset))
+    egui::vec2(
+        viewport.left(),
+        (viewport.top() + delta).clamp(0.0, max_offset),
+    )
 }
 
 /// Split-view line heights are applied to the syntax-highlighted layout job
@@ -1396,7 +1523,9 @@ fn apply_line_heights(job: &mut egui::text::LayoutJob, heights: &[f32], fonts: &
         let mut start = section.byte_range.start;
         let mut first = true;
         while start < section.byte_range.end {
-            let line = starts.partition_point(|offset| *offset <= start).saturating_sub(1);
+            let line = starts
+                .partition_point(|offset| *offset <= start)
+                .saturating_sub(1);
             let end = section.byte_range.end.min(line_end(line).max(start + 1));
             let mut format = section.format.clone();
             // A new line typed in split view arrives before the next measurement
@@ -1453,8 +1582,16 @@ mod tests {
                 );
                 apply_line_heights(&mut job, &[60.0, 22.0, 12.0], &[30.0, 14.0, 14.0]);
                 let galley = ui.fonts(|fonts| fonts.layout_job(job));
-                assert!(galley.rows[0].rect.height() >= 59.0, "{:?}", galley.rows[0].rect);
-                assert!(galley.rows[1].rect.height() >= 21.0, "{:?}", galley.rows[1].rect);
+                assert!(
+                    galley.rows[0].rect.height() >= 59.0,
+                    "{:?}",
+                    galley.rows[0].rect
+                );
+                assert!(
+                    galley.rows[1].rect.height() >= 21.0,
+                    "{:?}",
+                    galley.rows[1].rect
+                );
                 assert!(galley.rows[0].rect.bottom() <= galley.rows[1].rect.top() + 0.5);
                 // The heading row must also carry bigger glyphs, not just a
                 // taller empty row above body-sized text.
@@ -1478,9 +1615,18 @@ mod tests {
         let viewport = |text: &str| {
             let mut h = Harness::new(text);
             h.ctx.style_mut(|s| s.animation_time = 0.0);
-            for _ in 0..5 { h.run(vec![]); }
-            h.ctx.data(|d| d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(
-                egui::Id::new(("editor_scroll_geometry", 1u64)))).unwrap().2
+            for _ in 0..5 {
+                h.run(vec![]);
+            }
+            h.ctx
+                .data(|d| {
+                    d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new((
+                        "editor_scroll_geometry",
+                        1u64,
+                    )))
+                })
+                .unwrap()
+                .2
         };
         let fitting = viewport("hello");
         let vertical = viewport(&"short\n".repeat(100));
@@ -1579,11 +1725,21 @@ mod tests {
                                 let row = &document.galley.rows[line - 1 - base];
                                 let expected = document.pos.y + row.rect.center().y;
                                 let actual = number.pos.y + number.galley.rows[0].rect.center().y;
-                                assert_eq!(number.galley.job.sections[0].format.font_id.size, size - 1.0);
-                                assert_eq!(document.galley.job.sections[0].format.font_id.size, size);
-                                let right_gap = document.pos.x - (number.pos.x + number.galley.size().x);
-                                assert!(number.pos.x + 1.0 / ppp >= right_gap,
-                                    "left padding must balance document gap: large={large}, size={size}, line={line}, left={}, right={right_gap}", number.pos.x);
+                                assert_eq!(
+                                    number.galley.job.sections[0].format.font_id.size,
+                                    size - 1.0
+                                );
+                                assert_eq!(
+                                    document.galley.job.sections[0].format.font_id.size,
+                                    size
+                                );
+                                let right_gap =
+                                    document.pos.x - (number.pos.x + number.galley.size().x);
+                                assert!(
+                                    number.pos.x + 1.0 / ppp >= right_gap,
+                                    "left padding must balance document gap: large={large}, size={size}, line={line}, left={}, right={right_gap}",
+                                    number.pos.x
+                                );
                                 assert!(
                                     (actual - expected).abs() < 1.1 / ppp,
                                     "large={large}, ppp={ppp}, size={size}, line={line}: {actual} != {expected}"
@@ -2056,7 +2212,11 @@ mod tests {
     fn line_menus_are_compact_single_line_and_copy_selected_content() {
         for large in [false, true] {
             for lang in [crate::Lang::ZhCn, crate::Lang::En] {
-                let source = if large { "alpha\nbeta\n".repeat(30000) } else { "alpha\nbeta\ngamma".into() };
+                let source = if large {
+                    "alpha\nbeta\n".repeat(30000)
+                } else {
+                    "alpha\nbeta\ngamma".into()
+                };
                 let mut harness = Harness::new(&source);
                 crate::setup_fonts(&harness.ctx);
                 harness.lang = lang;
@@ -2064,10 +2224,16 @@ mod tests {
                 harness.select_rows(0, 1);
                 let output = harness.open_menu(0);
                 let t = crate::tr(lang);
-                let text = |label| output.shapes.iter().find_map(|s| match &s.shape {
-                    egui::Shape::Text(text) if text.galley.text() == label => Some(text),
-                    _ => None,
-                }).unwrap();
+                let text = |label| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                            _ => None,
+                        })
+                        .unwrap()
+                };
                 let copy = text(t.copy_lines);
                 let cut = text(t.cut);
                 let clear = text(t.clear_content);
@@ -2075,7 +2241,10 @@ mod tests {
                 assert_eq!(cut.galley.rows.len(), 1);
                 assert_eq!(clear.galley.rows.len(), 1);
                 let gap = cut.pos.y - (copy.pos.y + copy.galley.size().y);
-                assert!((0.0..=14.0).contains(&gap), "{lang:?}, large={large}: menu gap={gap}");
+                assert!(
+                    (0.0..=14.0).contains(&gap),
+                    "{lang:?}, large={large}: menu gap={gap}"
+                );
                 assert_eq!(copy.galley.job.sections[0].format.font_id.size, 13.0);
                 let result = harness.click_menu(output, t.copy_lines);
                 assert!(result.platform_output.commands.iter().any(|cmd|
@@ -2134,12 +2303,9 @@ mod tests {
         let menu = harness.open_menu(0);
         let result = harness.click_menu(menu, t.paste);
         assert!(
-            result
-                .viewport_output
-                .values()
-                .any(|viewport| viewport
-                    .commands
-                    .contains(&egui::ViewportCommand::RequestPaste)),
+            result.viewport_output.values().any(|viewport| viewport
+                .commands
+                .contains(&egui::ViewportCommand::RequestPaste)),
             "paste must ask the platform for clipboard contents"
         );
 
@@ -2157,8 +2323,7 @@ mod tests {
         let t = crate::i18n::tr(crate::Lang::En);
         let mut harness = Harness::new("alpha\nbeta");
         crate::setup_fonts(&harness.ctx);
-        let pos = text_pos(harness.run(vec![]), "alpha\nbeta")
-            .expect("body text must be rendered");
+        let pos = text_pos(harness.run(vec![]), "alpha\nbeta").expect("body text must be rendered");
         for pressed in [true, false] {
             harness.button(pos, egui::PointerButton::Secondary, pressed);
         }
@@ -2209,12 +2374,12 @@ mod tests {
         let mut harness = Harness::new(source);
         crate::setup_fonts(&harness.ctx);
         let editor_id = egui::Id::new("draft_editor").with(1u64);
-        let mut edit =
-            egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
-        edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(5),
-        )));
+        let mut edit = egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
+        edit.cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(5),
+            )));
         edit.store(&harness.ctx, editor_id);
         harness.state.cursor = Some(egui::text::CCursorRange::two(
             egui::text::CCursor::new(0),
@@ -2225,11 +2390,9 @@ mod tests {
         let menu = harness.open_body(pos);
         let result = harness.click_menu(menu, t.copy_lines);
         assert!(
-            result
-                .platform_output
-                .commands
-                .iter()
-                .any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == "alpha")),
+            result.platform_output.commands.iter().any(
+                |command| matches!(command, egui::OutputCommand::CopyText(text) if text == "alpha")
+            ),
             "right-clicking must still copy the selected text, not the whole line"
         );
     }
@@ -2240,12 +2403,9 @@ mod tests {
         let mut harness = Harness::new(source);
         crate::setup_fonts(&harness.ctx);
         let editor_id = egui::Id::new("draft_editor").with(1u64);
-        let selected = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(5),
-        );
-        let mut edit =
-            egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
+        let selected =
+            egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(5));
+        let mut edit = egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
         edit.cursor.set_char_range(Some(selected));
         edit.store(&harness.ctx, editor_id);
         harness.state.cursor = Some(selected);
@@ -2254,8 +2414,7 @@ mod tests {
         // `text_pos` is the galley centre; step left into the selected word.
         let inside = pos - egui::vec2(45.0, 0.0);
         let _menu = harness.open_body(inside);
-        let state =
-            egui::TextEdit::load_state(&harness.ctx, editor_id).expect("editor state");
+        let state = egui::TextEdit::load_state(&harness.ctx, editor_id).expect("editor state");
         let range = state.cursor.char_range().expect("selection must survive");
         assert_eq!(
             (
@@ -2286,12 +2445,12 @@ mod tests {
         crate::setup_fonts(&harness.ctx);
         let editor_id = egui::Id::new("draft_editor").with(1u64);
         let select = |harness: &mut Harness, start: usize, end: usize| {
-            let mut edit =
-                egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
-            edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(start),
-                egui::text::CCursor::new(end),
-            )));
+            let mut edit = egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
+            edit.cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(start),
+                    egui::text::CCursor::new(end),
+                )));
             edit.store(&harness.ctx, editor_id);
             harness.state.cursor = Some(egui::text::CCursorRange::two(
                 egui::text::CCursor::new(start),
@@ -2328,12 +2487,12 @@ mod tests {
         crate::setup_fonts(&harness.ctx);
         let editor_id = egui::Id::new("draft_editor").with(1u64);
         let select = |harness: &mut Harness, start: usize, end: usize| {
-            let mut edit =
-                egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
-            edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(start),
-                egui::text::CCursor::new(end),
-            )));
+            let mut edit = egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
+            edit.cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(start),
+                    egui::text::CCursor::new(end),
+                )));
             edit.store(&harness.ctx, editor_id);
             harness.state.cursor = Some(egui::text::CCursorRange::two(
                 egui::text::CCursor::new(start),
@@ -2352,9 +2511,16 @@ mod tests {
         let stamp = harness.text[..19].to_owned();
         let full = regex::Regex::new(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$").unwrap();
         assert!(full.is_match(&stamp), "unexpected stamp: {stamp:?}");
-        assert_eq!(&harness.text[19..], " beta", "the selection must be replaced");
+        assert_eq!(
+            &harness.text[19..],
+            " beta",
+            "the selection must be replaced"
+        );
         let state = egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap();
-        let range = state.cursor.char_range().expect("insert must leave a caret");
+        let range = state
+            .cursor
+            .char_range()
+            .expect("insert must leave a caret");
         assert_eq!(range.primary.index, 19, "the caret must follow the stamp");
         assert!(
             harness.ctx.memory(|memory| memory.has_focus(editor_id)),
@@ -2380,10 +2546,13 @@ mod tests {
         crate::setup_fonts(&harness.ctx);
         harness.state.large.active = true;
         harness.run(vec![]);
-        harness.state.large.set_tool_cursor(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(6),
-            egui::text::CCursor::new(11),
-        ));
+        harness
+            .state
+            .large
+            .set_tool_cursor(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(6),
+                egui::text::CCursor::new(11),
+            ));
         harness.run(vec![]);
         let body = text_pos(harness.run(vec![]), source).expect("large editor body");
         let menu = harness.open_body(body);
@@ -2393,9 +2562,17 @@ mod tests {
         harness.click_menu(submenu, "YYYY/mm/dd");
         harness.run(vec![]);
         let date = regex::Regex::new(r"^alpha \d{4}/\d{2}/\d{2}gamma$").unwrap();
-        assert!(date.is_match(&harness.text), "unexpected text: {:?}", harness.text);
+        assert!(
+            date.is_match(&harness.text),
+            "unexpected text: {:?}",
+            harness.text
+        );
         assert_eq!(
-            harness.state.large.tool_cursor().map(|cursor| cursor.primary.index),
+            harness
+                .state
+                .large
+                .tool_cursor()
+                .map(|cursor| cursor.primary.index),
             Some(16),
             "the caret must follow the inserted stamp"
         );
@@ -2409,10 +2586,13 @@ mod tests {
         crate::setup_fonts(&harness.ctx);
         harness.state.large.active = true;
         harness.run(vec![]);
-        harness.state.large.set_tool_cursor(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(5),
-        ));
+        harness
+            .state
+            .large
+            .set_tool_cursor(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(5),
+            ));
         harness.run(vec![]);
         let body = text_pos(harness.run(vec![]), source).expect("large editor body");
         let menu = harness.open_body(body);
@@ -2435,10 +2615,13 @@ mod tests {
         crate::setup_fonts(&harness.ctx);
         harness.state.large.active = true;
         harness.run(vec![]);
-        harness.state.large.set_tool_cursor(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(11),
-            egui::text::CCursor::new(11),
-        ));
+        harness
+            .state
+            .large
+            .set_tool_cursor(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(11),
+                egui::text::CCursor::new(11),
+            ));
         harness.run(vec![]);
         let body = text_pos(harness.run(vec![]), source).expect("large editor body");
         let menu = harness.open_body(body);
@@ -2485,12 +2668,9 @@ mod tests {
         let menu = harness.open_body(body);
         let result = harness.click_menu(menu, t.paste);
         assert!(
-            result
-                .viewport_output
-                .values()
-                .any(|viewport| viewport
-                    .commands
-                    .contains(&egui::ViewportCommand::RequestPaste)),
+            result.viewport_output.values().any(|viewport| viewport
+                .commands
+                .contains(&egui::ViewportCommand::RequestPaste)),
             "paste must ask the platform for clipboard contents"
         );
 
@@ -2762,12 +2942,12 @@ mod tests {
         let mut harness = Harness::new(&source);
         crate::setup_fonts(&harness.ctx);
         let editor_id = egui::Id::new("draft_editor").with(1u64);
-        let mut edit =
-            egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
-        edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(6),
-        )));
+        let mut edit = egui::TextEdit::load_state(&harness.ctx, editor_id).unwrap_or_default();
+        edit.cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(6),
+            )));
         edit.store(&harness.ctx, editor_id);
         harness.state.cursor = Some(egui::text::CCursorRange::two(
             egui::text::CCursor::new(0),
@@ -2787,7 +2967,11 @@ mod tests {
                 _ => None,
             })
             .expect("body text");
-        let pos = pos + galley.pos_from_ccursor(egui::text::CCursor::new(0)).center().to_vec2();
+        let pos = pos
+            + galley
+                .pos_from_ccursor(egui::text::CCursor::new(0))
+                .center()
+                .to_vec2();
         let menu = harness.open_body(pos);
         harness.click_menu(menu, t.jump_next);
         for _ in 0..3 {

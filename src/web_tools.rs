@@ -249,25 +249,40 @@ pub(crate) fn convert(input: &str, action: Action) -> Result<String, String> {
             }
             let mut options = markup_fmt::config::FormatOptions::default();
             options.layout.indent_width = 2;
-            let mut result =
-                markup_fmt::format_text(&masked, markup_fmt::Language::Html, &options, |code, _| {
-                    Ok(code.into())
-                })
-                .map_err(|e| e.to_string())?;
+            let mut result = markup_fmt::format_text(
+                &masked,
+                markup_fmt::Language::Html,
+                &options,
+                |code, _| Ok(code.into()),
+            )
+            .map_err(|e| e.to_string())?;
             if input.contains("\r\n") {
                 result = result.replace("\r\n", "\n").replace('\n', "\r\n");
             }
             if let Some((first, _)) = attributes.first() {
                 let prefix = first.trim_end_matches(|c: char| c.is_ascii_digit());
-                let pattern = regex::Regex::new(&format!(r#"["']?{}\d+["']?"#, regex::escape(prefix))).map_err(|e| e.to_string())?;
-                let values: std::collections::HashMap<_,_> = attributes.iter().map(|(k,v)| (k.as_str(), v.as_str())).collect();
+                let pattern =
+                    regex::Regex::new(&format!(r#"["']?{}\d+["']?"#, regex::escape(prefix)))
+                        .map_err(|e| e.to_string())?;
+                let values: std::collections::HashMap<_, _> = attributes
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
                 let mut restored = 0;
-                result = pattern.replace_all(&result, |captures: &regex::Captures<'_>| {
-                    let marker = captures[0].trim_matches(['\'', '"']);
-                    if let Some(original) = values.get(marker) { restored += 1; (*original).to_owned() }
-                    else { captures[0].to_owned() }
-                }).into_owned();
-                if restored != attributes.len() { return Err("Unable to preserve a braced attribute; original unchanged".into()); }
+                result = pattern
+                    .replace_all(&result, |captures: &regex::Captures<'_>| {
+                        let marker = captures[0].trim_matches(['\'', '"']);
+                        if let Some(original) = values.get(marker) {
+                            restored += 1;
+                            (*original).to_owned()
+                        } else {
+                            captures[0].to_owned()
+                        }
+                    })
+                    .into_owned();
+                if restored != attributes.len() {
+                    return Err("Unable to preserve a braced attribute; original unchanged".into());
+                }
             }
             Ok(result)
         }
@@ -280,7 +295,9 @@ pub(crate) fn convert(input: &str, action: Action) -> Result<String, String> {
 fn mask_braced_attributes(input: &str) -> Result<(String, Vec<(String, String)>), String> {
     let bytes = input.as_bytes();
     let mut prefix = "litetext_braced_attribute_".to_owned();
-    while input.contains(&prefix) { prefix.push('x'); }
+    while input.contains(&prefix) {
+        prefix.push('x');
+    }
     let mut replacements = Vec::new();
     let mut ranges = Vec::new();
     let mut at = 0;
@@ -288,31 +305,56 @@ fn mask_braced_attributes(input: &str) -> Result<(String, Vec<(String, String)>)
     while at < bytes.len() {
         if let Some(name) = raw.take() {
             let close = format!("</{name}");
-            let Some(next) = bytes[at..].windows(close.len()).position(|w| w.eq_ignore_ascii_case(close.as_bytes())) else { break; };
+            let Some(next) = bytes[at..]
+                .windows(close.len())
+                .position(|w| w.eq_ignore_ascii_case(close.as_bytes()))
+            else {
+                break;
+            };
             at += next;
         }
-        if bytes[at] != b'<' { at += 1; continue; }
+        if bytes[at] != b'<' {
+            at += 1;
+            continue;
+        }
         if input[at..].starts_with("<!--") {
-            at = input[at + 4..].find("-->").map_or(input.len(), |n| at + 4 + n + 3);
+            at = input[at + 4..]
+                .find("-->")
+                .map_or(input.len(), |n| at + 4 + n + 3);
             continue;
         }
         let name_start = at + 1;
-        if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) { at += 1; continue; }
+        if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+            at += 1;
+            continue;
+        }
         let mut name_end = name_start;
-        while bytes.get(name_end).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-')) { name_end += 1; }
+        while bytes
+            .get(name_end)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-'))
+        {
+            name_end += 1;
+        }
         let name = input[name_start..name_end].to_ascii_lowercase();
         at = name_end;
         while at < bytes.len() && bytes[at] != b'>' {
             if matches!(bytes[at], b'\'' | b'"') {
-                let quote = bytes[at]; at += 1;
-                while at < bytes.len() && bytes[at] != quote { at += 1; }
+                let quote = bytes[at];
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += 1;
+                }
                 at = (at + 1).min(bytes.len());
                 continue;
             }
             if bytes[at] == b'=' {
                 at += 1;
-                while bytes.get(at).is_some_and(u8::is_ascii_whitespace) { at += 1; }
-                if bytes.get(at) != Some(&b'{') { continue; }
+                while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+                    at += 1;
+                }
+                if bytes.get(at) != Some(&b'{') {
+                    continue;
+                }
                 let start = at;
                 let mut depth = 0usize;
                 let mut quote = None;
@@ -320,21 +362,41 @@ fn mask_braced_attributes(input: &str) -> Result<(String, Vec<(String, String)>)
                 while at < bytes.len() {
                     let b = bytes[at];
                     at += 1;
-                    if escaped { escaped = false; continue; }
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
                     if let Some(q) = quote {
-                        if b == b'\\' { escaped = true; } else if b == q { quote = None; }
-                    } else if matches!(b, b'\'' | b'"' | b'`') { quote = Some(b); }
-                    else if b == b'{' { depth += 1; }
-                    else if b == b'}' { depth -= 1; if depth == 0 { break; } }
+                        if b == b'\\' {
+                            escaped = true;
+                        } else if b == q {
+                            quote = None;
+                        }
+                    } else if matches!(b, b'\'' | b'"' | b'`') {
+                        quote = Some(b);
+                    } else if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
                 }
-                if depth != 0 || quote.is_some() { return Err("Unbalanced braced HTML attribute".into()); }
+                if depth != 0 || quote.is_some() {
+                    return Err("Unbalanced braced HTML attribute".into());
+                }
                 let marker = format!("{prefix}{}", replacements.len());
                 ranges.push((start..at, format!("\"{marker}\"")));
                 replacements.push((marker, input[start..at].to_owned()));
-            } else { at += 1; }
+            } else {
+                at += 1;
+            }
         }
         at = (at + 1).min(bytes.len());
-        if matches!(name.as_str(), "script" | "style" | "textarea" | "pre") { raw = Some(name); }
+        if matches!(name.as_str(), "script" | "style" | "textarea" | "pre") {
+            raw = Some(name);
+        }
     }
     let mut output = String::with_capacity(input.len());
     let mut last = 0;
@@ -396,13 +458,15 @@ pub(crate) fn tool_input_range(
     file: &crate::LoadedFile,
     text: &str,
 ) -> Result<std::ops::Range<usize>, String> {
-    if crate::markdown::is_markdown(file)
-        && file.markdown_mode == crate::markdown::Mode::Live
-    {
+    if crate::markdown::is_markdown(file) && file.markdown_mode == crate::markdown::Mode::Live {
         return Err("Markdown Live/Rendered 暂不支持选区工具；请切换到 Source/Split / Switch to Source/Split to use text tools".into());
     }
     let range = crate::line_commands::selected_bytes(file, text);
-    if range.is_empty() { Ok(0..text.len()) } else { Ok(range) }
+    if range.is_empty() {
+        Ok(0..text.len())
+    } else {
+        Ok(range)
+    }
 }
 
 impl crate::LiteTextApp {
@@ -421,7 +485,10 @@ impl crate::LiteTextApp {
         };
         let range = match tool_input_range(file, text) {
             Ok(range) => range,
-            Err(error) => { self.plugin_error = Some(error); return; }
+            Err(error) => {
+                self.plugin_error = Some(error);
+                return;
+            }
         };
         match convert(&text[range.clone()], action) {
             Ok(result) => self.replace_tool_result(
@@ -457,7 +524,9 @@ impl crate::LiteTextApp {
             return;
         };
         let range = range.unwrap_or(0..text.len());
-        let Some(input) = text.get(range.clone()) else { return; };
+        let Some(input) = text.get(range.clone()) else {
+            return;
+        };
         let whole_document = range == (0..text.len());
         if input != result {
             crate::line_commands::commit_edits(file, ctx, vec![(range, result)], None);
@@ -485,11 +554,17 @@ mod tests {
     #[test]
     fn selection_tools_preserve_outside_language_and_single_undo() {
         use eframe::egui;
-        let mut cases: Vec<(String, String, usize)> = vec![
-            ("{\"中文\":[1,2]}".into(), "{\n  \"中文\": [\n    1,\n    2\n  ]\n}".into(), 0),
-        ];
+        let mut cases: Vec<(String, String, usize)> = vec![(
+            "{\"中文\":[1,2]}".into(),
+            "{\n  \"中文\": [\n    1,\n    2\n  ]\n}".into(),
+            0,
+        )];
         for action in [Action::Html, Action::Header, Action::Cookie] {
-            let input = match action { Action::Html => "<div><p>中文</p></div>", Action::Header => "X-Test: 中文", Action::Cookie => "a=中文" };
+            let input = match action {
+                Action::Html => "<div><p>中文</p></div>",
+                Action::Header => "X-Test: 中文",
+                Action::Cookie => "a=中文",
+            };
             cases.push((input.into(), convert(input, action).unwrap(), cases.len()));
         }
         for action in crate::text_conversion::ACTIONS {
@@ -499,11 +574,19 @@ mod tests {
                 crate::text_conversion::Action::UrlParse => "https://example.com/?q=中文",
                 _ => "中文🙂",
             };
-            cases.push((input.into(), crate::text_conversion::convert(input, action).unwrap(), cases.len()));
+            cases.push((
+                input.into(),
+                crate::text_conversion::convert(input, action).unwrap(),
+                cases.len(),
+            ));
         }
         for target in crate::curl_plugin::TARGETS {
             let input = "curl 'https://example.com/' --data-raw '中文'";
-            cases.push((input.into(), crate::curl_plugin::convert(input, target).unwrap(), cases.len()));
+            cases.push((
+                input.into(),
+                crate::curl_plugin::convert(input, target).unwrap(),
+                cases.len(),
+            ));
         }
         for large in [false, true] {
             for (input, expected, operation) in &cases {
@@ -517,32 +600,82 @@ mod tests {
                 app.active_mut().unwrap().language_override = Some("Python".into());
                 app.active_mut().unwrap().editor_state.folds.enabled = false;
                 let draw = |app: &mut crate::LiteTextApp, events| {
-                    let _ = ctx.run(egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default()
-                    }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
-                        crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, true, crate::Lang::En);
-                    }); });
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(800.0, 600.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                crate::draft_editor(
+                                    ui,
+                                    app.active_mut().unwrap(),
+                                    &crate::DARK,
+                                    true,
+                                    crate::Lang::En,
+                                );
+                            });
+                        },
+                    );
                 };
                 draw(&mut app, vec![]);
                 draw(&mut app, vec![]);
                 let start = prefix.chars().count();
-                app.active_mut().unwrap().editor_state.cursor = Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(start + input.chars().count()), egui::text::CCursor::new(start)));
+                app.active_mut().unwrap().editor_state.cursor =
+                    Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(start + input.chars().count()),
+                        egui::text::CCursor::new(start),
+                    ));
                 let conversions = crate::text_conversion::ACTIONS.len();
                 let curl_base = 4 + conversions;
                 match *operation {
                     0 => app.format_active_json(&ctx),
-                    1..=3 => app.apply_web_tool(&ctx, [Action::Html, Action::Header, Action::Cookie][operation - 1]),
-                    op if op < curl_base => app.convert_active_text(&ctx, crate::text_conversion::ACTIONS[op - 4]),
-                    op => app.convert_active_curl(&ctx, crate::curl_plugin::TARGETS[op - curl_base]),
+                    1..=3 => app.apply_web_tool(
+                        &ctx,
+                        [Action::Html, Action::Header, Action::Cookie][operation - 1],
+                    ),
+                    op if op < curl_base => {
+                        app.convert_active_text(&ctx, crate::text_conversion::ACTIONS[op - 4])
+                    }
+                    op => {
+                        app.convert_active_curl(&ctx, crate::curl_plugin::TARGETS[op - curl_base])
+                    }
                 }
-                assert!(app.plugin_error.is_none(), "op={operation} {:?}", app.plugin_error);
-                assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(format!("{prefix}{expected}{suffix}").as_str()), "op={operation} large={large}");
-                assert_eq!(app.active().unwrap().language_override.as_deref(), Some("Python"));
+                assert!(
+                    app.plugin_error.is_none(),
+                    "op={operation} {:?}",
+                    app.plugin_error
+                );
+                assert_eq!(
+                    app.active().unwrap().draft_text.as_deref(),
+                    Some(format!("{prefix}{expected}{suffix}").as_str()),
+                    "op={operation} large={large}"
+                );
+                assert_eq!(
+                    app.active().unwrap().language_override.as_deref(),
+                    Some("Python")
+                );
                 assert!(!app.active().unwrap().editor_state.folds.enabled);
                 draw(&mut app, vec![]);
-                draw(&mut app, vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
-                assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(original.as_str()), "undo op={operation} large={large}");
+                draw(
+                    &mut app,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    }],
+                );
+                assert_eq!(
+                    app.active().unwrap().draft_text.as_deref(),
+                    Some(original.as_str()),
+                    "undo op={operation} large={large}"
+                );
             }
         }
     }
@@ -551,7 +684,11 @@ mod tests {
     fn selection_tools_errors_and_markdown_modes_are_safe() {
         use eframe::egui;
         let ctx = egui::Context::default();
-        for mode in [crate::markdown::Mode::Source, crate::markdown::Mode::Split, crate::markdown::Mode::Live] {
+        for mode in [
+            crate::markdown::Mode::Source,
+            crate::markdown::Mode::Split,
+            crate::markdown::Mode::Live,
+        ] {
             for operation in 0..4 {
                 let mut app = crate::LiteTextApp::default();
                 app.new_document();
@@ -559,7 +696,10 @@ mod tests {
                 file.draft_text = Some("前%GG后".into());
                 file.language_override = Some("Markdown".into());
                 file.markdown_mode = mode;
-                file.editor_state.cursor = Some(egui::text::CCursorRange::two(egui::text::CCursor::new(1), egui::text::CCursor::new(4)));
+                file.editor_state.cursor = Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(1),
+                    egui::text::CCursor::new(4),
+                ));
                 match operation {
                     0 => app.format_active_json(&ctx),
                     1 => app.apply_web_tool(&ctx, Action::Header),
@@ -568,7 +708,10 @@ mod tests {
                 }
                 assert!(app.plugin_error.is_some());
                 assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("前%GG后"));
-                assert_eq!(app.active().unwrap().language_override.as_deref(), Some("Markdown"));
+                assert_eq!(
+                    app.active().unwrap().language_override.as_deref(),
+                    Some("Markdown")
+                );
             }
             let mut app = crate::LiteTextApp::default();
             app.new_document();
@@ -576,18 +719,35 @@ mod tests {
             file.draft_text = Some("前中文后".into());
             file.language_override = Some("Markdown".into());
             file.markdown_mode = mode;
-            file.editor_state.cursor = Some(egui::text::CCursorRange::two(egui::text::CCursor::new(1), egui::text::CCursor::new(3)));
+            file.editor_state.cursor = Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(1),
+                egui::text::CCursor::new(3),
+            ));
             app.convert_active_text(&ctx, crate::text_conversion::Action::Base64Encode);
-            assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(if mode == crate::markdown::Mode::Live { "前中文后" } else { "前5Lit5paH后" }));
-            assert_eq!(app.plugin_error.is_some(), mode == crate::markdown::Mode::Live);
+            assert_eq!(
+                app.active().unwrap().draft_text.as_deref(),
+                Some(if mode == crate::markdown::Mode::Live {
+                    "前中文后"
+                } else {
+                    "前5Lit5paH后"
+                })
+            );
+            assert_eq!(
+                app.plugin_error.is_some(),
+                mode == crate::markdown::Mode::Live
+            );
         }
         // A collapsed caret is not a non-empty selection, even away from BOF.
         let mut app = crate::LiteTextApp::default();
         app.new_document();
         app.active_mut().unwrap().draft_text = Some("中文".into());
-        app.active_mut().unwrap().editor_state.cursor = Some(egui::text::CCursorRange::one(egui::text::CCursor::new(1)));
+        app.active_mut().unwrap().editor_state.cursor =
+            Some(egui::text::CCursorRange::one(egui::text::CCursor::new(1)));
         app.convert_active_text(&ctx, crate::text_conversion::Action::Base64Encode);
-        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("5Lit5paH"));
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some("5Lit5paH")
+        );
     }
 
     #[test]
@@ -671,7 +831,8 @@ mod tests {
     #[test]
     fn html_accepts_unquoted_braced_attributes_and_switches_workspace_language() {
         let attr = r#"data-cost={"renderCost":"0.4","dataCost":1}"#;
-        let source = format!(r#"<div {attr} data-extra={{"nested":{{"a":"中文 > b"}}}}><p>text</p></div>"#);
+        let source =
+            format!(r#"<div {attr} data-extra={{"nested":{{"a":"中文 > b"}}}}><p>text</p></div>"#);
         let output = convert(&source, Action::Html).unwrap();
         assert!(output.contains(attr), "{output}");
         assert!(output.contains(r#"data-extra={"nested":{"a":"中文 > b"}}"#));
@@ -681,25 +842,46 @@ mod tests {
         assert!(attrs.is_empty());
         assert_eq!(masked, opaque);
         let multiline = "<div data-cost={\"a\":1,\n\"b\":2}>\r\ntext</div>\r\n";
-        assert!(convert(multiline, Action::Html).unwrap().contains("{\"a\":1,\n\"b\":2}"), "attribute bytes must survive document newline conversion");
+        assert!(
+            convert(multiline, Action::Html)
+                .unwrap()
+                .contains("{\"a\":1,\n\"b\":2}"),
+            "attribute bytes must survive document newline conversion"
+        );
         let ctx = eframe::egui::Context::default();
-        for (action, input, language) in [(Action::Html, source.as_str(), "HTML"), (Action::Header, "A: 1", "JSON"), (Action::Cookie, "a=1", "JSON")] {
+        for (action, input, language) in [
+            (Action::Html, source.as_str(), "HTML"),
+            (Action::Header, "A: 1", "JSON"),
+            (Action::Cookie, "a=1", "JSON"),
+        ] {
             let mut app = crate::LiteTextApp::default();
             app.new_document();
             app.active_mut().unwrap().language_override = Some("Python".into());
             app.active_mut().unwrap().draft_text = Some(input.into());
             app.apply_web_tool(&ctx, action);
             assert!(app.plugin_error.is_none(), "{:?}", app.plugin_error);
-            assert_eq!(crate::workspace_theme::effective_language(app.active().unwrap()), language);
-            let output = ctx.run(eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1080.0, 720.0))),
-                ..Default::default()
-            }, |ctx| app.status_bar(ctx, &crate::DARK));
+            assert_eq!(
+                crate::workspace_theme::effective_language(app.active().unwrap()),
+                language
+            );
+            let output = ctx.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(1080.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.status_bar(ctx, &crate::DARK),
+            );
             assert!(output.shapes.iter().any(|s| matches!(&s.shape,
                 eframe::egui::Shape::Text(text) if text.galley.text() == format!("{language}  ▴")
             )), "status bar must show {language}");
         }
-        let many = format!("<html><body>{}</body></html>", "<div><span>x</span></div>".repeat(2200));
+        let many = format!(
+            "<html><body>{}</body></html>",
+            "<div><span>x</span></div>".repeat(2200)
+        );
         assert!(convert(&many, Action::Html).is_ok());
     }
 

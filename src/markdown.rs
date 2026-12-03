@@ -70,9 +70,8 @@ enum ImageEntry {
     },
     /// Remote image download/decode running on a worker thread.
     Loading {
-        receiver: std::sync::Arc<
-            std::sync::Mutex<std::sync::mpsc::Receiver<Result<DecodedImage, ()>>>,
-        >,
+        receiver:
+            std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Result<DecodedImage, ()>>>>,
     },
     Failed,
 }
@@ -119,7 +118,10 @@ pub(crate) struct TablePicker {
 
 #[derive(Clone)]
 enum InsertAction {
-    Table { rows: usize, columns: usize },
+    Table {
+        rows: usize,
+        columns: usize,
+    },
     Callout(CalloutKind),
     /// Insert one empty line before or after the current source line. The
     /// line boundaries are captured when the menu opens so the command keeps
@@ -130,13 +132,21 @@ enum InsertAction {
         before: bool,
     },
     /// Cut a whole rendered block, including one blank-line separator.
-    Cut { start: usize, end: usize },
+    Cut {
+        start: usize,
+        end: usize,
+    },
     /// Insert the clipboard after this byte offset once the platform delivers
     /// the paste event. The rendered view has no focused text box of its own.
-    Paste { at: usize },
+    Paste {
+        at: usize,
+    },
     /// Insert a formatted local timestamp at the caret of the inline editor
     /// or at the end of the right-clicked block.
-    InsertTime { at: usize, stamp: String },
+    InsertTime {
+        at: usize,
+        stamp: String,
+    },
 }
 
 /// GitHub-style alert kinds (`> [!NOTE]` …). Their Markdown stays portable;
@@ -271,7 +281,11 @@ pub(crate) fn picker(
     if enabled {
         // A permanent accent tint marks the Markdown view control as the
         // active workspace feature; hover/open just strengthens it.
-        let tint = if response.hovered() || open { 0.34 } else { 0.18 };
+        let tint = if response.hovered() || open {
+            0.34
+        } else {
+            0.18
+        };
         ui.painter().rect_filled(
             rect.expand2(egui::vec2(2.0, 3.0)),
             4.0,
@@ -318,7 +332,11 @@ pub(crate) fn picker(
                         .iter()
                         .map(|mode| {
                             ui.painter()
-                                .layout_no_wrap(mode.label(zh).to_owned(), font.clone(), pal.text_main)
+                                .layout_no_wrap(
+                                    mode.label(zh).to_owned(),
+                                    font.clone(),
+                                    pal.text_main,
+                                )
                                 .size()
                                 .x
                         })
@@ -335,7 +353,11 @@ pub(crate) fn picker(
                             ui.painter().rect_filled(
                                 row,
                                 4.0,
-                                if selected { pal.bg_elevated } else { pal.bg_inset },
+                                if selected {
+                                    pal.bg_elevated
+                                } else {
+                                    pal.bg_inset
+                                },
                             );
                         }
                         paint_icon(
@@ -483,11 +505,7 @@ fn block_at(blocks: &[Block], byte: usize) -> Option<usize> {
     blocks
         .iter()
         .position(|block| block.range.start <= byte && byte < block.range.end)
-        .or_else(|| {
-            blocks
-                .iter()
-                .rposition(|block| block.range.start <= byte)
-        })
+        .or_else(|| blocks.iter().rposition(|block| block.range.start <= byte))
 }
 
 /// Vertical band of the line that contains `byte` inside an already rendered
@@ -586,9 +604,10 @@ pub(crate) fn live_editor(
     let mut editing = file.markdown.editing.take();
     let mut cell_editing = file.markdown.cell_editing.take();
     // External undo/source edits are authoritative; never replay a stale cell.
-    if cell_editing.as_ref().is_some_and(|edit| {
-        text.get(edit.source.clone()) != Some(edit.committed.as_str())
-    }) {
+    if cell_editing
+        .as_ref()
+        .is_some_and(|edit| text.get(edit.source.clone()) != Some(edit.committed.as_str()))
+    {
         cell_editing = None;
     }
     // While a paragraph is edited, an unfinished fence must not be parsed as
@@ -638,12 +657,7 @@ pub(crate) fn live_editor(
     let content = (body_avail - 48.0).clamp(240.0, 860.0);
     let left = ((body_avail - content) * 0.5).max(18.0);
     let base = image_base(file);
-    ensure_images(
-        ui.ctx(),
-        &mut file.markdown.images,
-        &base,
-        &blocks,
-    );
+    ensure_images(ui.ctx(), &mut file.markdown.images, &base, &blocks);
     let images = &file.markdown.images;
     let mut table_picker = file.markdown.table_picker.take();
     let mut lang_change: Option<(usize, String)> = None;
@@ -810,6 +824,9 @@ pub(crate) fn live_editor(
                                     pending = Some((edit.range.clone(), edit.text.clone()));
                                     changed = true;
                                 }
+                            }
+                            if !code && ui.memory(|m| m.has_focus(edit_id)) {
+                                apply_format_shortcut(ui, edit_id, &mut edit.text, &mut pending, &edit.range, &mut changed);
                             }
                             let mut layouter = |ui: &egui::Ui, text: &str, width: f32| {
                                 let job = if matches!(block.kind, Kind::Table) {
@@ -1232,7 +1249,8 @@ pub(crate) fn live_editor(
             if edit.source == range {
                 edit.source.end = range.start + new_len;
             } else if edit.source.start >= range.end {
-                edit.source = edit.source.start.saturating_add_signed(delta)..edit.source.end.saturating_add_signed(delta);
+                edit.source = edit.source.start.saturating_add_signed(delta)
+                    ..edit.source.end.saturating_add_signed(delta);
             }
         }
         if fence_focus.is_none()
@@ -1394,7 +1412,10 @@ pub(crate) fn live_editor(
         }
     }
     if let Some(edit) = cell_editing.as_ref() {
-        cursor_line = text[..edit.source.start.min(text.len())].bytes().filter(|byte| *byte == b'\n').count();
+        cursor_line = text[..edit.source.start.min(text.len())]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
     }
     file.editor_state.cursor_line = cursor_line;
     file.editor_state.selected_characters = selected;
@@ -1439,8 +1460,7 @@ pub(crate) fn split_editor(
     let total_width = available.width().max(1.0);
     let left_width = (total_width * 0.5).floor();
     let right_width = (total_width - left_width - 8.0).max(120.0);
-    let right_content =
-        (right_width - LEFT_PADDING - RIGHT_PADDING - SCROLLBAR_GUTTER).max(80.0);
+    let right_content = (right_width - LEFT_PADDING - RIGHT_PADDING - SCROLLBAR_GUTTER).max(80.0);
     let base = image_base(file);
     let blocks = parse(&preview);
     ensure_images(ui.ctx(), &mut file.markdown.images, &base, &blocks);
@@ -1458,8 +1478,7 @@ pub(crate) fn split_editor(
     } else {
         right_content
     };
-    let (heights, fonts) =
-        line_layout(ui, &preview, pal, right_content, body, images, true);
+    let (heights, fonts) = line_layout(ui, &preview, pal, right_content, body, images, true);
     // The find bar edits and navigates the source buffer; mirror its current
     // match on the rendered side so both panes point at the same element.
     let highlight = file
@@ -1598,7 +1617,11 @@ pub(crate) fn split_editor(
                 ctx.data_mut(|data| {
                     data.insert_temp(
                         egui::Id::new(("markdown_split_geometry", file_id)),
-                        (output.content_size, output.inner_rect, output.state.offset.x),
+                        (
+                            output.content_size,
+                            output.inner_rect,
+                            output.state.offset.x,
+                        ),
                     )
                 });
                 if in_right {
@@ -1607,8 +1630,14 @@ pub(crate) fn split_editor(
             },
         );
         ctx.data_mut(|data| {
-            data.insert_temp(egui::Id::new(("markdown_split_left", file_id)), left.response.rect);
-            data.insert_temp(egui::Id::new(("markdown_split_right", file_id)), right.response.rect);
+            data.insert_temp(
+                egui::Id::new(("markdown_split_left", file_id)),
+                left.response.rect,
+            );
+            data.insert_temp(
+                egui::Id::new(("markdown_split_right", file_id)),
+                right.response.rect,
+            );
         });
     });
     file.markdown.split_offset = offset;
@@ -1753,8 +1782,7 @@ fn parse(text: &str) -> Vec<Block> {
                 }
                 end += 1;
             }
-            let kind = callout_kind(trimmed)
-                .map_or(Kind::Quote, Kind::Callout);
+            let kind = callout_kind(trimmed).map_or(Kind::Quote, Kind::Callout);
             blocks.push(block(&lines, index, end, text, kind));
             index = end;
             continue;
@@ -1964,21 +1992,38 @@ fn table_cells(line: &str) -> Vec<Range<usize>> {
     let bytes = line.as_bytes();
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => { i = (i + 2).min(bytes.len()); }
-            b'`' => {
-                if let Some((len, _, _)) = backtick_span(&line[i..]) { i += len; }
-                else { i += bytes[i..].iter().take_while(|b| **b == b'`').count(); }
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
             }
-            b'|' => { pipes.push(i); i += 1; }
-            _ => { i += 1; }
+            b'`' => {
+                if let Some((len, _, _)) = backtick_span(&line[i..]) {
+                    i += len;
+                } else {
+                    i += bytes[i..].iter().take_while(|b| **b == b'`').count();
+                }
+            }
+            b'|' => {
+                pipes.push(i);
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
     let mut ranges = Vec::with_capacity(pipes.len() + 1);
     let mut start = 0;
-    for end in pipes { ranges.push(start..end); start = end + 1; }
+    for end in pipes {
+        ranges.push(start..end);
+        start = end + 1;
+    }
     ranges.push(start..line.len());
-    if ranges.len() > 1 && line[ranges[0].clone()].trim().is_empty() { ranges.remove(0); }
-    if ranges.len() > 1 && line[ranges.last().unwrap().clone()].trim().is_empty() { ranges.pop(); }
+    if ranges.len() > 1 && line[ranges[0].clone()].trim().is_empty() {
+        ranges.remove(0);
+    }
+    if ranges.len() > 1 && line[ranges.last().unwrap().clone()].trim().is_empty() {
+        ranges.pop();
+    }
     for range in &mut ranges {
         let cell = &line[range.clone()];
         let lead = cell.len() - cell.trim_start().len();
@@ -1990,21 +2035,28 @@ fn table_cells(line: &str) -> Vec<Range<usize>> {
 }
 
 fn table_alignments(line: &str) -> Option<Vec<egui::Align>> {
-    table_cells(line).into_iter().map(|range| {
-        let cell = &line[range];
-        let dashes = cell.strip_prefix(':').unwrap_or(cell);
-        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
-        (dashes.len() >= 3 && dashes.bytes().all(|b| b == b'-')).then_some(
-            if cell.starts_with(':') && cell.ends_with(':') { egui::Align::Center }
-            else if cell.ends_with(':') { egui::Align::RIGHT }
-            else { egui::Align::LEFT }
-        )
-    }).collect()
+    table_cells(line)
+        .into_iter()
+        .map(|range| {
+            let cell = &line[range];
+            let dashes = cell.strip_prefix(':').unwrap_or(cell);
+            let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+            (dashes.len() >= 3 && dashes.bytes().all(|b| b == b'-')).then_some(
+                if cell.starts_with(':') && cell.ends_with(':') {
+                    egui::Align::Center
+                } else if cell.ends_with(':') {
+                    egui::Align::RIGHT
+                } else {
+                    egui::Align::LEFT
+                },
+            )
+        })
+        .collect()
 }
 
 fn table_start(header: &str, separator: &str) -> bool {
-    header.contains('|') && table_alignments(separator)
-        .is_some_and(|align| align.len() == table_cells(header).len())
+    header.contains('|')
+        && table_alignments(separator).is_some_and(|align| align.len() == table_cells(header).len())
 }
 
 struct TableCellLayout {
@@ -2018,55 +2070,101 @@ struct TableLayout {
     row_height: f32,
 }
 impl TableLayout {
-    fn width(&self) -> f32 { self.columns.iter().sum() }
-    fn height(&self) -> f32 { self.rows.len() as f32 * self.row_height }
+    fn width(&self) -> f32 {
+        self.columns.iter().sum()
+    }
+    fn height(&self) -> f32 {
+        self.rows.len() as f32 * self.row_height
+    }
 }
 
-fn table_cell_job(raw: &str, range: Range<usize>, header: bool, body: f32,
-    pal: &Palette, highlight: Option<&Range<usize>>) -> egui::text::LayoutJob {
+fn table_cell_job(
+    raw: &str,
+    range: Range<usize>,
+    header: bool,
+    body: f32,
+    pal: &Palette,
+    highlight: Option<&Range<usize>>,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
-    let font = if header { FontId::new(body, FontFamily::Name("brand".into())) }
-        else { FontId::proportional(body) };
-    let base = egui::TextFormat { font_id: font.clone(), color: pal.text_main, ..Default::default() };
-    push_inline_fmt(&mut job, &raw[range.clone()], &base, pal, highlight, range.start);
-    if job.sections.is_empty() { job.append("", 0.0, base); }
+    let font = if header {
+        FontId::new(body, FontFamily::Name("brand".into()))
+    } else {
+        FontId::proportional(body)
+    };
+    let base = egui::TextFormat {
+        font_id: font.clone(),
+        color: pal.text_main,
+        ..Default::default()
+    };
+    push_inline_fmt(
+        &mut job,
+        &raw[range.clone()],
+        &base,
+        pal,
+        highlight,
+        range.start,
+    );
+    if job.sections.is_empty() {
+        job.append("", 0.0, base);
+    }
     apply_body_line_height(&mut job, &font);
     job
 }
 
-fn table_layout(ui: &egui::Ui, raw: &str, body: f32, pal: &Palette,
-    highlight: Option<&Range<usize>>) -> TableLayout {
+fn table_layout(
+    ui: &egui::Ui,
+    raw: &str,
+    body: f32,
+    pal: &Palette,
+    highlight: Option<&Range<usize>>,
+) -> TableLayout {
     let lines = line_ranges(raw);
-    let align = lines.get(1).and_then(|&(s, e)| table_alignments(&raw[s..e])).unwrap_or_default();
+    let align = lines
+        .get(1)
+        .and_then(|&(s, e)| table_alignments(&raw[s..e]))
+        .unwrap_or_default();
     let mut columns = vec![48.0_f32; align.len()];
     let mut rows = Vec::new();
     let mut row_height = body * BODY_LINE_HEIGHT + 14.0;
     for (index, &(start, end)) in lines.iter().enumerate() {
-        if index == 1 || (index > 1 && raw[start..end].trim().is_empty()) { continue; }
+        if index == 1 || (index > 1 && raw[start..end].trim().is_empty()) {
+            continue;
+        }
         let mut cells = table_cells(&raw[start..end]);
-        cells.resize(align.len(), end-start..end-start);
+        cells.resize(align.len(), end - start..end - start);
         cells.truncate(align.len());
-        let row = cells.into_iter().enumerate().map(|(column, range)| {
-            let source = start + range.start..start + range.end;
-            let job = table_cell_job(raw, source.clone(), index == 0, body, pal, highlight);
-            let galley = ui.fonts(|fonts| fonts.layout_job(job));
-            columns[column] = columns[column].max(galley.size().x + 20.0);
-            row_height = row_height.max(galley.size().y + 14.0);
-            TableCellLayout { source, galley }
-        }).collect();
+        let row = cells
+            .into_iter()
+            .enumerate()
+            .map(|(column, range)| {
+                let source = start + range.start..start + range.end;
+                let job = table_cell_job(raw, source.clone(), index == 0, body, pal, highlight);
+                let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                columns[column] = columns[column].max(galley.size().x + 20.0);
+                row_height = row_height.max(galley.size().y + 14.0);
+                TableCellLayout { source, galley }
+            })
+            .collect();
         rows.push(row);
     }
     // Editing exposes the separator too; reserve enough room for every source
     // row without changing the following block's position on entry.
     if !rows.is_empty() {
-        row_height = row_height.max(lines.len() as f32 * body * BODY_LINE_HEIGHT / rows.len() as f32);
+        row_height =
+            row_height.max(lines.len() as f32 * body * BODY_LINE_HEIGHT / rows.len() as f32);
         // egui rounds each TextEdit source row to whole points. Reserve the
         // same total in the grid, including fractional editor font sizes.
         let per_source = (row_height * rows.len() as f32 / lines.len() as f32).ceil();
         row_height = per_source * lines.len() as f32 / rows.len() as f32;
     }
-    TableLayout { rows, columns, align, row_height }
+    TableLayout {
+        rows,
+        columns,
+        align,
+        row_height,
+    }
 }
 
 /// Serialize only the edited cell. Existing escapes are retained byte-for-byte;
@@ -2075,30 +2173,47 @@ fn table_cell_source(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut slashes = 0;
     for ch in text.chars() {
-        if ch == '|' && slashes % 2 == 0 { result.push('\\'); }
+        if ch == '|' && slashes % 2 == 0 {
+            result.push('\\');
+        }
         result.push(if ch == '\r' || ch == '\n' { ' ' } else { ch });
         slashes = if ch == '\\' { slashes + 1 } else { 0 };
     }
     // With no padding before the row delimiter, an odd trailing slash would
     // escape that delimiter and merge the following column into this one.
-    if slashes % 2 != 0 { result.push('\\'); }
+    if slashes % 2 != 0 {
+        result.push('\\');
+    }
     result
 }
 
 #[allow(clippy::too_many_arguments)]
-fn live_table(ui: &mut egui::Ui, raw: &str, table: usize, width: f32, body: f32,
-    pal: &Palette, file_id: u64, lang: Lang, highlight: Option<&Range<usize>>, editing: &mut Option<CellEditing>,
-    pending: &mut Option<(Range<usize>, String)>) -> egui::Response {
+fn live_table(
+    ui: &mut egui::Ui,
+    raw: &str,
+    table: usize,
+    width: f32,
+    body: f32,
+    pal: &Palette,
+    file_id: u64,
+    lang: Lang,
+    highlight: Option<&Range<usize>>,
+    editing: &mut Option<CellEditing>,
+    pending: &mut Option<(Range<usize>, String)>,
+) -> egui::Response {
     let layout = table_layout(ui, raw, body, pal, highlight);
     ui.add_space(5.0);
     ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
     let scroll = egui::ScrollArea::horizontal()
         .id_salt(("markdown_table_scroll", file_id, table))
-        .drag_to_scroll(false).auto_shrink([false, true])
+        .drag_to_scroll(false)
+        .auto_shrink([false, true])
         .max_width(width)
         .show(ui, |ui| {
             let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(layout.width(), layout.height()), egui::Sense::hover());
+                egui::vec2(layout.width(), layout.height()),
+                egui::Sense::hover(),
+            );
             paint_table(ui, &layout, rect.min, pal);
             let mut next = None;
             let mut finish = false;
@@ -2108,84 +2223,183 @@ fn live_table(ui: &mut egui::Ui, raw: &str, table: usize, width: f32, body: f32,
                 for (column, _cell) in cells.iter().enumerate() {
                     let cell_rect = egui::Rect::from_min_size(
                         egui::pos2(x, rect.top() + row as f32 * layout.row_height),
-                        egui::vec2(layout.columns[column], layout.row_height));
+                        egui::vec2(layout.columns[column], layout.row_height),
+                    );
                     x += layout.columns[column];
                     #[cfg(test)]
-                    ui.ctx().data_mut(|data| data.insert_temp(
-                        egui::Id::new(("markdown_cell", file_id, table, row, column)), cell_rect));
-                    let active = editing.as_ref().is_some_and(|edit|
-                        edit.table == table && edit.row == row && edit.column == column);
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(
+                            egui::Id::new(("markdown_cell", file_id, table, row, column)),
+                            cell_rect,
+                        )
+                    });
+                    let active = editing.as_ref().is_some_and(|edit| {
+                        edit.table == table && edit.row == row && edit.column == column
+                    });
                     if active {
                         let edit = editing.as_mut().unwrap();
                         let id = egui::Id::new(("markdown_cell_edit", file_id, table, row, column));
                         let focused = ui.memory(|memory| memory.has_focus(id));
-                        if ui.input(|input| input.key_pressed(egui::Key::Escape)) { finish = true; }
-                        if focused && !ui.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))) {
-                            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                                || input.key_pressed(egui::Key::Escape)) { finish = true; }
-                            let backwards = ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
-                            if backwards || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                            finish = true;
+                        }
+                        if focused
+                            && !ui.input(|input| {
+                                input
+                                    .events
+                                    .iter()
+                                    .any(|e| matches!(e, egui::Event::Ime(_)))
+                            })
+                        {
+                            if ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                    || input.key_pressed(egui::Key::Escape)
+                            }) {
+                                finish = true;
+                            }
+                            let backwards = ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)
+                            });
+                            if backwards
+                                || ui.input_mut(|input| {
+                                    input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                                })
+                            {
                                 let count = layout.rows.len() * layout.columns.len();
                                 let current = row * layout.columns.len() + column;
-                                let index = if backwards { (current + count - 1) % count } else { (current + 1) % count };
-                                next = Some((index / layout.columns.len(), index % layout.columns.len()));
+                                let index = if backwards {
+                                    (current + count - 1) % count
+                                } else {
+                                    (current + 1) % count
+                                };
+                                next = Some((
+                                    index / layout.columns.len(),
+                                    index % layout.columns.len(),
+                                ));
                             }
                         }
                         // Cover just the active glyphs, never the grid lines.
-                        ui.painter().rect_filled(cell_rect.shrink(1.0), 0.0,
-                            if row == 0 { pal.bg_elevated } else { pal.bg_inset });
-                        let font = if row == 0 { FontId::new(body, FontFamily::Name("brand".into())) }
-                            else { FontId::proportional(body) };
+                        ui.painter().rect_filled(
+                            cell_rect.shrink(1.0),
+                            0.0,
+                            if row == 0 {
+                                pal.bg_elevated
+                            } else {
+                                pal.bg_inset
+                            },
+                        );
+                        let font = if row == 0 {
+                            FontId::new(body, FontFamily::Name("brand".into()))
+                        } else {
+                            FontId::proportional(body)
+                        };
                         crate::undo_settings::configure(ui.ctx(), id, &edit.text);
                         // Use the exact preview origin and body line metrics;
                         // ui.put over a tall cell otherwise centers a natural
                         // font row differently from the rendered table galley.
                         let free = (layout.columns[column] - 20.0 - _cell.galley.size().x).max(0.0);
-                        let offset = match layout.align[column] { egui::Align::Center => free * 0.5, egui::Align::Max => free, _ => 0.0 };
+                        let offset = match layout.align[column] {
+                            egui::Align::Center => free * 0.5,
+                            egui::Align::Max => free,
+                            _ => 0.0,
+                        };
                         let origin = cell_rect.min + egui::vec2(10.0 + offset, 7.0);
-                        let edit_rect = egui::Rect::from_min_size(origin,
-                            egui::vec2((cell_rect.right() - origin.x - 4.0).max(12.0), _cell.galley.size().y));
+                        let edit_rect = egui::Rect::from_min_size(
+                            origin,
+                            egui::vec2(
+                                (cell_rect.right() - origin.x - 4.0).max(12.0),
+                                _cell.galley.size().y,
+                            ),
+                        );
                         let mut layouter = |ui: &egui::Ui, text: &str, _width: f32| {
                             let mut job = egui::text::LayoutJob::default();
                             job.wrap.max_width = f32::INFINITY;
                             let base = egui::TextFormat {
-                                font_id: font.clone(), color: pal.text_main,
-                                line_height: Some(body * BODY_LINE_HEIGHT), ..Default::default()
+                                font_id: font.clone(),
+                                color: pal.text_main,
+                                line_height: Some(body * BODY_LINE_HEIGHT),
+                                ..Default::default()
                             };
                             // Keep paired inline syntax rendered while the raw
                             // characters remain available for caret/undo. An
                             // incomplete delimiter falls back to visible source.
                             push_inline_editing(&mut job, text, &base, pal);
-                            if job.sections.is_empty() { job.append("", 0.0, base); }
+                            if job.sections.is_empty() {
+                                job.append("", 0.0, base);
+                            }
                             apply_body_line_height(&mut job, &font);
                             ui.fonts(|fonts| fonts.layout_job(job))
                         };
-                        let output = ui.put(edit_rect,
-                            egui::TextEdit::singleline(&mut edit.text).id(id).font(font.clone())
-                                .text_color(pal.text_main).frame(false).margin(egui::Margin::ZERO)
+                        let output = ui.put(
+                            edit_rect,
+                            egui::TextEdit::singleline(&mut edit.text)
+                                .id(id)
+                                .font(font.clone())
+                                .text_color(pal.text_main)
+                                .frame(false)
+                                .margin(egui::Margin::ZERO)
                                 .vertical_align(egui::Align::TOP)
-                                .layouter(&mut layouter).desired_width(edit_rect.width()));
+                                .layouter(&mut layouter)
+                                .desired_width(edit_rect.width()),
+                        );
                         let cell_menu_open = output.context_menu_opened();
                         output.context_menu(|menu| {
-                            if let Some(action) = table_structure_menu(menu, file_id, table, row, column,
-                                layout.rows.len(), layout.columns.len(), lang) { structural = Some((row, column, action)); }
+                            if let Some(action) = table_structure_menu(
+                                menu,
+                                file_id,
+                                table,
+                                row,
+                                column,
+                                layout.rows.len(),
+                                layout.columns.len(),
+                                lang,
+                            ) {
+                                structural = Some((row, column, action));
+                            }
                         });
-                        if edit.focus { output.request_focus(); edit.focus = false; }
+                        if edit.focus {
+                            output.request_focus();
+                            edit.focus = false;
+                        }
                         if output.changed() {
                             let replacement = table_cell_source(&edit.text);
                             edit.committed = replacement.clone();
                             *pending = Some((edit.source.clone(), replacement));
                         }
-                        if focused && !cell_menu_open && ui.input(|input| input.pointer.any_pressed())
-                            && ui.input(|input| input.pointer.interact_pos().is_some_and(|pos| !cell_rect.contains(pos))) {
+                        if focused
+                            && !cell_menu_open
+                            && ui.input(|input| input.pointer.any_pressed())
+                            && ui.input(|input| {
+                                input
+                                    .pointer
+                                    .interact_pos()
+                                    .is_some_and(|pos| !cell_rect.contains(pos))
+                            })
+                        {
                             finish = true;
                         }
                     } else {
-                        let hit = ui.interact(cell_rect, egui::Id::new(("markdown_cell_hit", file_id, table, row, column)), egui::Sense::click());
-                        if hit.clicked() { next = Some((row, column)); }
+                        let hit = ui.interact(
+                            cell_rect,
+                            egui::Id::new(("markdown_cell_hit", file_id, table, row, column)),
+                            egui::Sense::click(),
+                        );
+                        if hit.clicked() {
+                            next = Some((row, column));
+                        }
                         hit.context_menu(|menu| {
-                            if let Some(action) = table_structure_menu(menu, file_id, table, row, column,
-                                layout.rows.len(), layout.columns.len(), lang) { structural = Some((row, column, action)); }
+                            if let Some(action) = table_structure_menu(
+                                menu,
+                                file_id,
+                                table,
+                                row,
+                                column,
+                                layout.rows.len(),
+                                layout.columns.len(),
+                                lang,
+                            ) {
+                                structural = Some((row, column, action));
+                            }
                         });
                     }
                 }
@@ -2193,62 +2407,156 @@ fn live_table(ui: &mut egui::Ui, raw: &str, table: usize, width: f32, body: f32,
             if let Some((row, column, action)) = structural
                 && let Some(replacement) = table_ops::edit(raw, row, column, action)
             {
-                    *pending = Some((table..table + raw.len(), replacement));
-                    *editing = None;
-                    next = None;
-                    ui.ctx().request_repaint();
+                *pending = Some((table..table + raw.len(), replacement));
+                *editing = None;
+                next = None;
+                ui.ctx().request_repaint();
             }
-            if finish { *editing = None; }
+            if finish {
+                *editing = None;
+            }
             if let Some((row, column)) = next {
                 let source = layout.rows[row][column].source.clone();
-                *editing = Some(CellEditing { table, row, column,
+                *editing = Some(CellEditing {
+                    table,
+                    row,
+                    column,
                     text: raw[source.clone()].to_owned(),
                     committed: raw[source.clone()].to_owned(),
-                    source: table + source.start..table + source.end, focus: true });
+                    source: table + source.start..table + source.end,
+                    focus: true,
+                });
                 ui.ctx().request_repaint();
             }
             response
         });
-    ui.ctx().data_mut(|data| data.insert_temp(
-        egui::Id::new(("markdown_table_offset", file_id, table)), scroll.state.offset.x));
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("markdown_table_offset", file_id, table)),
+            scroll.state.offset.x,
+        )
+    });
     ui.add_space(6.0);
     scroll.inner
 }
 
 #[allow(clippy::too_many_arguments)]
-fn table_structure_menu(ui: &mut egui::Ui, file: u64, table: usize, row: usize, column: usize,
-    rows: usize, columns: usize, lang: Lang) -> Option<table_ops::Action> {
+fn table_structure_menu(
+    ui: &mut egui::Ui,
+    file: u64,
+    table: usize,
+    row: usize,
+    column: usize,
+    rows: usize,
+    columns: usize,
+    lang: Lang,
+) -> Option<table_ops::Action> {
     let zh = lang == Lang::ZhCn;
     let mut action = None;
     for (kind, label, entries) in [
-        ("row", if zh { "插入行" } else { "Insert row" }, [
-            (if zh { "上方插入一行" } else { "Insert row above" }, table_ops::Action::RowAbove),
-            (if zh { "下方插入一行" } else { "Insert row below" }, table_ops::Action::RowBelow)]),
-        ("column", if zh { "插入列" } else { "Insert column" }, [
-            (if zh { "左侧插入一列" } else { "Insert column left" }, table_ops::Action::ColumnLeft),
-            (if zh { "右侧插入一列" } else { "Insert column right" }, table_ops::Action::ColumnRight)]),
+        (
+            "row",
+            if zh { "插入行" } else { "Insert row" },
+            [
+                (
+                    if zh {
+                        "上方插入一行"
+                    } else {
+                        "Insert row above"
+                    },
+                    table_ops::Action::RowAbove,
+                ),
+                (
+                    if zh {
+                        "下方插入一行"
+                    } else {
+                        "Insert row below"
+                    },
+                    table_ops::Action::RowBelow,
+                ),
+            ],
+        ),
+        (
+            "column",
+            if zh { "插入列" } else { "Insert column" },
+            [
+                (
+                    if zh {
+                        "左侧插入一列"
+                    } else {
+                        "Insert column left"
+                    },
+                    table_ops::Action::ColumnLeft,
+                ),
+                (
+                    if zh {
+                        "右侧插入一列"
+                    } else {
+                        "Insert column right"
+                    },
+                    table_ops::Action::ColumnRight,
+                ),
+            ],
+        ),
     ] {
         let response = ui.menu_button(label, |menu| {
             for (index, (label, value)) in entries.into_iter().enumerate() {
                 let response = menu.button(label);
-                menu.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("table_insert_action", file, table, kind, index)), response.rect));
-                if response.clicked() { action = Some(value); menu.close_menu(); }
+                menu.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new(("table_insert_action", file, table, kind, index)),
+                        response.rect,
+                    )
+                });
+                if response.clicked() {
+                    action = Some(value);
+                    menu.close_menu();
+                }
             }
         });
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("table_insert_menu", file, table, kind)), response.response.rect));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(("table_insert_menu", file, table, kind)),
+                response.response.rect,
+            )
+        });
     }
     ui.separator();
-    let delete_row = ui.add_enabled(row > 0 || rows > 1,
-        egui::Button::new(if zh { "删除当前行" } else { "Delete current row" }));
-    let delete_column = ui.add_enabled(columns > 1,
-        egui::Button::new(if zh { "删除当前列" } else { "Delete current column" }));
+    let delete_row = ui.add_enabled(
+        row > 0 || rows > 1,
+        egui::Button::new(if zh {
+            "删除当前行"
+        } else {
+            "Delete current row"
+        }),
+    );
+    let delete_column = ui.add_enabled(
+        columns > 1,
+        egui::Button::new(if zh {
+            "删除当前列"
+        } else {
+            "Delete current column"
+        }),
+    );
     ui.ctx().data_mut(|d| {
-        d.insert_temp(egui::Id::new(("table_delete_row", file, table)), delete_row.rect);
-        d.insert_temp(egui::Id::new(("table_delete_column", file, table)), delete_column.rect);
+        d.insert_temp(
+            egui::Id::new(("table_delete_row", file, table)),
+            delete_row.rect,
+        );
+        d.insert_temp(
+            egui::Id::new(("table_delete_column", file, table)),
+            delete_column.rect,
+        );
     });
-    if delete_row.clicked() { action = Some(table_ops::Action::DeleteRow); }
-    if delete_column.clicked() { action = Some(table_ops::Action::DeleteColumn); }
-    if action.is_some() { ui.close_menu(); }
+    if delete_row.clicked() {
+        action = Some(table_ops::Action::DeleteRow);
+    }
+    if delete_column.clicked() {
+        action = Some(table_ops::Action::DeleteColumn);
+    }
+    if action.is_some() {
+        ui.close_menu();
+    }
     let _ = column;
     action
 }
@@ -2260,25 +2568,80 @@ fn paint_table(ui: &egui::Ui, layout: &TableLayout, origin: egui::Pos2, pal: &Pa
     for (row_index, row) in layout.rows.iter().enumerate() {
         let y = origin.y + row_index as f32 * layout.row_height;
         if row_index == 0 {
-            ui.painter().rect_filled(egui::Rect::from_min_size(origin, egui::vec2(layout.width(), layout.row_height)), 0.0, pal.bg_elevated);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(origin, egui::vec2(layout.width(), layout.row_height)),
+                0.0,
+                pal.bg_elevated,
+            );
         }
         if y + layout.row_height >= ui.clip_rect().top() && y <= ui.clip_rect().bottom() {
             let mut x = origin.x;
             for (column, cell) in row.iter().enumerate() {
                 let free = (layout.columns[column] - 20.0 - cell.galley.size().x).max(0.0);
-                let offset = match layout.align[column] { egui::Align::Center => free * 0.5, egui::Align::Max => free, _ => 0.0 };
-                ui.painter().galley(egui::pos2(x + 10.0 + offset, y + 7.0), cell.galley.clone(), pal.text_main);
+                let offset = match layout.align[column] {
+                    egui::Align::Center => free * 0.5,
+                    egui::Align::Max => free,
+                    _ => 0.0,
+                };
+                ui.painter().galley(
+                    egui::pos2(x + 10.0 + offset, y + 7.0),
+                    cell.galley.clone(),
+                    pal.text_main,
+                );
                 x += layout.columns[column];
             }
-            ui.painter().line_segment([egui::pos2(origin.x, y), egui::pos2(rect.right(), y)], stroke);
+            ui.painter().line_segment(
+                [egui::pos2(origin.x, y), egui::pos2(rect.right(), y)],
+                stroke,
+            );
         }
     }
     let mut x = origin.x;
     for width in layout.columns.iter().chain(std::iter::once(&0.0)) {
-        ui.painter().line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], stroke);
+        ui.painter().line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            stroke,
+        );
         x += width;
     }
-    ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], stroke);
+    ui.painter()
+        .line_segment([rect.left_bottom(), rect.right_bottom()], stroke);
+}
+
+/// Character-based selection wrapper; byte conversion is done only at edit time.
+fn wrap_selection(text: &mut String, selection: Range<usize>, left: &str, right: &str) -> Range<usize> {
+    let count = text.chars().count();
+    let start = selection.start.min(count);
+    let end = selection.end.min(count).max(start);
+    let a = char_to_byte(text, start);
+    let b = char_to_byte(text, end);
+    text.insert_str(b, right);
+    text.insert_str(a, left);
+    start + left.chars().count()..end + left.chars().count()
+}
+
+fn apply_format_shortcut(
+    ui: &egui::Ui, id: egui::Id, text: &mut String,
+    pending: &mut Option<(Range<usize>, String)>, block: &Range<usize>, changed: &mut bool,
+) {
+    if ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Ime(_)))) { return; }
+    let markers = ui.input_mut(|input| {
+        for (key, left, right) in [(egui::Key::B, "**", "**"), (egui::Key::I, "*", "*"),
+            (egui::Key::Backtick, "`", "`"), (egui::Key::K, "[", "](https://)")] {
+            if input.consume_key(egui::Modifiers::COMMAND, key) { return Some((left,right)); }
+        }
+        None
+    });
+    let Some((left,right)) = markers else { return; };
+    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    let range = state.cursor.char_range().unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count())));
+    let selected = range.primary.index.min(range.secondary.index)..range.primary.index.max(range.secondary.index);
+    let selected = wrap_selection(text, selected, left, right);
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(selected.start), egui::text::CCursor::new(selected.end))));
+    state.store(ui.ctx(), id);
+    *pending = Some((block.clone(),text.clone()));
+    *changed = true;
 }
 
 fn heading_text(raw: &str) -> String {
@@ -2298,23 +2661,39 @@ struct OutlineState {
 }
 
 impl OutlineState {
-    fn update(&mut self, headings: &[(usize, f32)], viewport: egui::Rect,
-        at_bottom: bool, editing: Option<usize>, manual_scroll: bool,
+    fn update(
+        &mut self,
+        headings: &[(usize, f32)],
+        viewport: egui::Rect,
+        at_bottom: bool,
+        editing: Option<usize>,
+        manual_scroll: bool,
     ) -> Option<usize> {
-        if manual_scroll { self.clicked = None; }
+        if manual_scroll {
+            self.clicked = None;
+        }
         let valid = |at: &usize| headings.iter().any(|(id, _)| id == at);
         self.clicked = self.clicked.filter(valid);
         let forced = editing.filter(valid).or(self.clicked);
         let line = viewport.top() + viewport.height() * 0.2;
         let candidate = forced.or_else(|| {
             if at_bottom {
-                headings.iter().rev().find(|(_, top)| *top < viewport.bottom()).map(|(at, _)| *at)
+                headings
+                    .iter()
+                    .rev()
+                    .find(|(_, top)| *top < viewport.bottom())
+                    .map(|(at, _)| *at)
             } else {
-                headings.iter().rev().find(|(_, top)| *top <= line)
-                    .or_else(|| headings.first()).map(|(at, _)| *at)
+                headings
+                    .iter()
+                    .rev()
+                    .find(|(_, top)| *top <= line)
+                    .or_else(|| headings.first())
+                    .map(|(at, _)| *at)
             }
         });
-        if forced.is_none() && !at_bottom
+        if forced.is_none()
+            && !at_bottom
             && let (Some(previous), Some(next)) = (self.active, candidate)
         {
             let old = headings.iter().position(|(at, _)| *at == previous);
@@ -2325,7 +2704,9 @@ impl OutlineState {
                 let boundary = if new > old { new } else { old };
                 let mut gap = if boundary > 0 {
                     (headings[boundary].1 - headings[boundary - 1].1).abs()
-                } else { 64.0 };
+                } else {
+                    64.0
+                };
                 if boundary + 1 < headings.len() {
                     gap = gap.min((headings[boundary + 1].1 - headings[boundary].1).abs());
                 }
@@ -2362,12 +2743,18 @@ fn active_outline_heading(headings: &[(usize, f32)], viewport_top: f32) -> Optio
 /// line, so use the last visible heading instead of leaving its parent lit.
 #[cfg(test)]
 fn outline_heading_for_view(
-    headings: &[(usize, f32)], viewport: egui::Rect, at_bottom: bool,
+    headings: &[(usize, f32)],
+    viewport: egui::Rect,
+    at_bottom: bool,
     editing_heading: Option<usize>,
 ) -> Option<usize> {
     editing_heading.or_else(|| {
         if at_bottom {
-            headings.iter().rev().find(|(_, top)| *top < viewport.bottom()).map(|(at, _)| *at)
+            headings
+                .iter()
+                .rev()
+                .find(|(_, top)| *top < viewport.bottom())
+                .map(|(at, _)| *at)
         } else {
             active_outline_heading(headings, viewport.top())
         }
@@ -2405,8 +2792,8 @@ fn heading_outline(
                         }
                         let response = ui.add(
                             egui::Label::new(label)
-                            .sense(egui::Sense::click())
-                            .truncate(),
+                                .sense(egui::Sense::click())
+                                .truncate(),
                         );
                         if response.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2505,7 +2892,11 @@ fn insert_block(text: &mut String, at: usize, block: &str) -> Range<usize> {
     let before = &text[..at];
     let after = &text[at..];
     let mut insertion = String::new();
-    let newlines_before = before.chars().rev().take_while(|character| *character == '\n').count();
+    let newlines_before = before
+        .chars()
+        .rev()
+        .take_while(|character| *character == '\n')
+        .count();
     if !before.is_empty() && newlines_before == 0 {
         insertion.push_str("\n\n");
     } else if newlines_before == 1 {
@@ -2513,7 +2904,10 @@ fn insert_block(text: &mut String, at: usize, block: &str) -> Range<usize> {
     }
     let start = at + insertion.len();
     insertion.push_str(block);
-    let newlines_after = after.chars().take_while(|character| *character == '\n').count();
+    let newlines_after = after
+        .chars()
+        .take_while(|character| *character == '\n')
+        .count();
     if !after.is_empty() {
         if newlines_after == 0 {
             insertion.push_str("\n\n");
@@ -2624,9 +3018,8 @@ fn insert_context_menu(
         }
         let cut = crate::editor::line_menu_button(menu, t.cut);
         #[cfg(test)]
-        menu.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new(("markdown_menu_cut", at)), cut.rect)
-        });
+        menu.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new(("markdown_menu_cut", at)), cut.rect));
         if cut.clicked() {
             menu.ctx().copy_text(contents.to_owned());
             *action = Some((
@@ -2649,11 +3042,31 @@ fn insert_context_menu(
         }
         menu.separator();
     }
-    let table_label = if zh { "插入表格…" } else { "Insert table…" };
-    let callout_label = if zh { "插入警告框" } else { "Insert callout" };
-    let blank_label = if zh { "插入空行" } else { "Insert blank line" };
-    let before_label = if zh { "当前行前" } else { "Before current line" };
-    let after_label = if zh { "当前行后" } else { "After current line" };
+    let table_label = if zh {
+        "插入表格…"
+    } else {
+        "Insert table…"
+    };
+    let callout_label = if zh {
+        "插入警告框"
+    } else {
+        "Insert callout"
+    };
+    let blank_label = if zh {
+        "插入空行"
+    } else {
+        "Insert blank line"
+    };
+    let before_label = if zh {
+        "当前行前"
+    } else {
+        "Before current line"
+    };
+    let after_label = if zh {
+        "当前行后"
+    } else {
+        "After current line"
+    };
     crate::editor::line_menu_style(menu, table_label, blank_label);
     if let Some(stamp) = crate::insert_time::submenu(menu, t.insert_time, t.unix_timestamp) {
         *action = Some((at, InsertAction::InsertTime { at, stamp }));
@@ -2661,11 +3074,14 @@ fn insert_context_menu(
     }
     let table = crate::editor::line_menu_button(menu, table_label);
     #[cfg(test)]
-    menu.ctx().data_mut(|data| {
-        data.insert_temp(egui::Id::new(("markdown_menu_table", at)), table.rect)
-    });
+    menu.ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::new(("markdown_menu_table", at)), table.rect));
     if table.clicked() {
-        *picker = Some(TablePicker { at, rows: 3, columns: 3 });
+        *picker = Some(TablePicker {
+            at,
+            rows: 3,
+            columns: 3,
+        });
         menu.close_menu();
     }
     let callout = menu.menu_button(callout_label, |menu| {
@@ -2695,8 +3111,14 @@ fn insert_context_menu(
         let before = crate::editor::line_menu_button(menu, before_label);
         #[cfg(test)]
         menu.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new(("markdown_menu_blank_before", at)), before.rect);
-            data.insert_temp(egui::Id::new("markdown_menu_blank_before_last"), before.rect);
+            data.insert_temp(
+                egui::Id::new(("markdown_menu_blank_before", at)),
+                before.rect,
+            );
+            data.insert_temp(
+                egui::Id::new("markdown_menu_blank_before_last"),
+                before.rect,
+            );
         });
         if before.clicked() {
             *action = Some((
@@ -2754,11 +3176,7 @@ fn highlight_color(pal: &Palette) -> Color32 {
 
 /// Apply the find-hit background to an already highlighted layout job,
 /// splitting token sections at the hit boundaries.
-fn highlight_sections(
-    job: &mut egui::text::LayoutJob,
-    range: Range<usize>,
-    pal: &Palette,
-) {
+fn highlight_sections(job: &mut egui::text::LayoutJob, range: Range<usize>, pal: &Palette) {
     let color = highlight_color(pal);
     let sections = std::mem::take(&mut job.sections);
     let mut out = Vec::with_capacity(sections.len() + 2);
@@ -2859,6 +3277,30 @@ fn inline_job(
     job.wrap.max_width = width.max(24.0);
     push_inline(&mut job, text, &font, color, pal, highlight.as_ref());
     apply_body_line_height(&mut job, &font);
+    job
+}
+
+/// Headings parse inline syntax too, but retain their natural font metrics.
+/// Applying body line spacing at the heading font size shifts glyph baselines
+/// relative to the source-preserving editing layout.
+fn heading_job(
+    text: &str,
+    level: u8,
+    body: f32,
+    pal: &Palette,
+    width: f32,
+    highlight: Option<Range<usize>>,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(24.0);
+    push_inline(
+        &mut job,
+        text,
+        &heading_font(level, body),
+        pal.text_main,
+        pal,
+        highlight.as_ref(),
+    );
     job
 }
 
@@ -3041,14 +3483,8 @@ fn push_inline_fmt(
                         pal,
                     );
                 }
-                let bold = egui::TextFormat {
-                    font_id: FontId::new(
-                        base.font_id.size,
-                        FontFamily::Name("brand".into()),
-                    ),
-                    color: base.color,
-                    ..Default::default()
-                };
+                let mut bold = base.clone();
+                bold.font_id = FontId::new(base.font_id.size, FontFamily::Name("bold".into()));
                 push_inline_fmt(
                     job,
                     inner,
@@ -3150,7 +3586,15 @@ fn paint_list_marker(
     body: f32,
     pal: &Palette,
 ) {
-    paint_list_marker_at(ui, output.galley_pos, &output.galley, ordered, marker, body, pal);
+    paint_list_marker_at(
+        ui,
+        output.galley_pos,
+        &output.galley,
+        ordered,
+        marker,
+        body,
+        pal,
+    );
 }
 
 fn paint_list_marker_at(
@@ -3162,9 +3606,15 @@ fn paint_list_marker_at(
     body: f32,
     pal: &Palette,
 ) {
-    let Some(row) = text.rows.first() else { return; };
+    let Some(row) = text.rows.first() else {
+        return;
+    };
     let galley = ui.painter().layout_no_wrap(
-        if ordered { marker.to_owned() } else { "•".to_owned() },
+        if ordered {
+            marker.to_owned()
+        } else {
+            "•".to_owned()
+        },
         FontId::proportional(body),
         pal.accent,
     );
@@ -3271,7 +3721,11 @@ fn code_language_row(
                     .min((width - 12.0).max(min_width));
                 let mut value = info.to_owned();
                 let response = egui::Frame::new()
-                    .fill(if focused { pal.bg_elevated } else { pal.bg_panel })
+                    .fill(if focused {
+                        pal.bg_elevated
+                    } else {
+                        pal.bg_panel
+                    })
                     .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(6, 1))
                     .show(ui, |ui| {
@@ -3330,9 +3784,7 @@ fn code_language_row(
 /// Replace a fenced block's info string, returning the byte-length delta.
 fn set_code_language(text: &mut String, at: usize, language: &str) -> Option<isize> {
     let at = at.min(text.len());
-    let end = text[at..]
-        .find('\n')
-        .map_or(text.len(), |index| at + index);
+    let end = text[at..].find('\n').map_or(text.len(), |index| at + index);
     let line = text[at..end].to_owned();
     let trimmed = line.trim_start();
     let fence = fence_marker(trimmed)?;
@@ -3504,7 +3956,9 @@ fn code_body_between(segments: &[&str], start: usize, end: usize) -> String {
         .iter()
         .map(|segment| {
             let without_newline = segment.strip_suffix('\n').unwrap_or(segment);
-            without_newline.strip_suffix('\r').unwrap_or(without_newline)
+            without_newline
+                .strip_suffix('\r')
+                .unwrap_or(without_newline)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -3524,14 +3978,16 @@ impl CodeBodyEdit {
         let start = raw.find('\n').map_or(raw.len(), |at| at + 1);
         let last_end = raw.strip_suffix('\n').unwrap_or(raw).len();
         let last_start = raw[..last_end].rfind('\n').map_or(0, |at| at + 1);
-        let closed = last_start >= start
-            && fence_marker(raw[last_start..last_end].trim()).is_some();
+        let closed =
+            last_start >= start && fence_marker(raw[last_start..last_end].trim()).is_some();
         let mut end = if closed { last_start } else { raw.len() };
         // The newline separating body from closing fence is structural, not
         // an extra editable blank row. Actual trailing blank body rows remain.
         if closed && end > start && raw.as_bytes()[end - 1] == b'\n' {
             end -= 1;
-            if end > start && raw.as_bytes()[end - 1] == b'\r' { end -= 1; }
+            if end > start && raw.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
+            }
         }
         Self {
             range: start..end,
@@ -3544,8 +4000,12 @@ impl CodeBodyEdit {
         let body = &raw[self.range.clone()];
         let mut count = 0;
         for (byte, ch) in body.char_indices() {
-            if count == chars { return self.range.start + byte; }
-            if ch == '\r' && body[byte..].starts_with("\r\n") { continue; }
+            if count == chars {
+                return self.range.start + byte;
+            }
+            if ch == '\r' && body[byte..].starts_with("\r\n") {
+                continue;
+            }
             count += 1;
         }
         self.range.end
@@ -3553,38 +4013,70 @@ impl CodeBodyEdit {
 
     fn body_cursor(&self, raw: &str, raw_chars: usize) -> usize {
         let byte = char_to_byte(raw, raw_chars).clamp(self.range.start, self.range.end);
-        raw[self.range.start..byte].replace("\r\n", "\n").chars().count()
+        raw[self.range.start..byte]
+            .replace("\r\n", "\n")
+            .chars()
+            .count()
     }
 
     fn commit(&self, raw: &mut String, edited: &str) {
         // Replace only the changed span: untouched source, even mixed line
         // endings, remains byte-for-byte intact. This also handles TextEdit undo.
-        let prefix = self.text.chars().zip(edited.chars()).take_while(|(a, b)| a == b).count();
-        let suffix = self.text.chars().rev().take(self.text.chars().count() - prefix)
+        let prefix = self
+            .text
+            .chars()
+            .zip(edited.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = self
+            .text
+            .chars()
+            .rev()
+            .take(self.text.chars().count() - prefix)
             .zip(edited.chars().rev().take(edited.chars().count() - prefix))
-            .take_while(|(a, b)| a == b).count();
+            .take_while(|(a, b)| a == b)
+            .count();
         let old_end = self.text.chars().count() - suffix;
         let new_start = char_to_byte(edited, prefix);
         let new_end = char_to_byte(edited, edited.chars().count() - suffix);
         let replacement = if self.crlf {
             edited[new_start..new_end].replace('\n', "\r\n")
-        } else { edited[new_start..new_end].to_owned() };
+        } else {
+            edited[new_start..new_end].to_owned()
+        };
         let range = self.raw_byte(raw, prefix)..self.raw_byte(raw, old_end);
-        let needs_separator = self.range.is_empty() && !edited.is_empty()
+        let needs_separator = self.range.is_empty()
+            && !edited.is_empty()
             && !raw[self.range.end..].starts_with(['\r', '\n'])
             && fence_marker(raw[self.range.end..].trim()).is_some();
         let replacement = if needs_separator {
             format!("{replacement}{}", if self.crlf { "\r\n" } else { "\n" })
-        } else { replacement };
+        } else {
+            replacement
+        };
         raw.replace_range(range, &replacement);
     }
 }
 
-fn code_body_edit_job(text: &str, language: &str, body: f32, width: f32, pal: &Palette) -> egui::text::LayoutJob {
+fn code_body_edit_job(
+    text: &str,
+    language: &str,
+    body: f32,
+    width: f32,
+    pal: &Palette,
+) -> egui::text::LayoutJob {
     let font = FontId::monospace((body - 1.0).max(9.0));
     let mut job = crate::workspace_theme::code_job(text, language, font.clone(), width, pal.dark);
     if text.is_empty() {
-        job.append("", 0.0, egui::TextFormat { font_id: font, color: pal.text_main, ..Default::default() });
+        job.append(
+            "",
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: pal.text_main,
+                ..Default::default()
+            },
+        );
     }
     job
 }
@@ -3625,9 +4117,7 @@ fn fence_shortcut(text: &str, cursor: usize) -> Option<FenceShortcut> {
         (line_start, line_end)
     } else if cursor == line_start && line_start > 0 {
         let opener_end = line_start - 1;
-        let opener_start = text[..opener_end]
-            .rfind('\n')
-            .map_or(0, |index| index + 1);
+        let opener_start = text[..opener_end].rfind('\n').map_or(0, |index| index + 1);
         (opener_start, opener_end)
     } else {
         return None;
@@ -3741,8 +4231,8 @@ fn editing_job_for(
         }
         let mut newline = base.clone();
         if let Kind::Code(language) = &kind {
-            let block_start = line_index == 0
-                || !matches!(kinds.get(line_index - 1), Some(Kind::Code(_)));
+            let block_start =
+                line_index == 0 || !matches!(kinds.get(line_index - 1), Some(Kind::Code(_)));
             if block_start {
                 // Opening fence: find this block's last line so interior
                 // fence-looking text stays part of the code body.
@@ -3817,21 +4307,14 @@ fn push_editing_line(
         Kind::Heading(level) => {
             let trimmed = &line[lead..];
             let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
-            if hashes == 0
-                || hashes != *level as usize
-                || !trimmed[hashes..].starts_with(' ')
-            {
+            if hashes == 0 || hashes != *level as usize || !trimmed[hashes..].starts_with(' ') {
                 push_inline_editing(job, line, base, pal);
                 return;
             }
             job.append(&line[..lead + hashes], 0.0, marker_format(base, pal, true));
             let after_hashes = &line[lead + hashes..];
             let spaces = after_hashes.len() - after_hashes.trim_start().len();
-            job.append(
-                &after_hashes[..spaces],
-                0.0,
-                marker_format(base, pal, true),
-            );
+            job.append(&after_hashes[..spaces], 0.0, marker_format(base, pal, true));
             let content_all = &after_hashes[spaces..];
             let content = content_all.trim_end().trim_end_matches('#').trim_end();
             let heading = egui::TextFormat {
@@ -3922,11 +4405,7 @@ fn hidden_line_format(base: &egui::TextFormat) -> egui::TextFormat {
     format
 }
 
-fn marker_format(
-    base: &egui::TextFormat,
-    _pal: &Palette,
-    _small: bool,
-) -> egui::TextFormat {
+fn marker_format(base: &egui::TextFormat, _pal: &Palette, _small: bool) -> egui::TextFormat {
     // Markers stay in the buffer so caret, selection and IME mapping remain
     // exact, but they take no visible width. Otherwise entering edit mode
     // pushes the rendered text to the right by the marker width.
@@ -3995,11 +4474,7 @@ fn push_inline_editing(
             let mut code_format = base.clone();
             code_format.font_id = FontId::monospace((base.font_id.size - 1.0).max(9.0));
             code_format.background = pal.bg_elevated;
-            job.append(
-                &rest[code_start..code_start + code_len],
-                0.0,
-                code_format,
-            );
+            job.append(&rest[code_start..code_start + code_len], 0.0, code_format);
             job.append(
                 &rest[code_start + code_len..consumed],
                 0.0,
@@ -4015,7 +4490,7 @@ fn push_inline_editing(
             job.append(&text[plain_start..index], 0.0, base.clone());
             job.append(&rest[..2], 0.0, marker_format(base, pal, true));
             let mut bold = base.clone();
-            bold.font_id = FontId::new(base.font_id.size, FontFamily::Name("brand".into()));
+            bold.font_id = FontId::new(base.font_id.size, FontFamily::Name("bold".into()));
             push_inline_editing(job, inner, &bold, pal);
             job.append(&rest[..2], 0.0, marker_format(base, pal, true));
             index += consumed;
@@ -4061,17 +4536,23 @@ fn push_inline_editing(
 fn table_visible_cursor_byte(raw: &str, cursor: usize, body: f32, pal: &Palette) -> usize {
     let mut job = egui::text::LayoutJob::default();
     let base = egui::TextFormat {
-        font_id: FontId::proportional(body), color: pal.text_main, ..Default::default()
+        font_id: FontId::proportional(body),
+        color: pal.text_main,
+        ..Default::default()
     };
     push_inline_editing(&mut job, raw, &base, pal);
     debug_assert_eq!(job.text, raw);
     let mut visible = 0;
     let mut end = 0;
     for section in &job.sections {
-        if section.format.color == Color32::TRANSPARENT { continue; }
+        if section.format.color == Color32::TRANSPARENT {
+            continue;
+        }
         for (byte, ch) in raw[section.byte_range.clone()].char_indices() {
             let byte = section.byte_range.start + byte;
-            if visible == cursor { return byte; }
+            if visible == cursor {
+                return byte;
+            }
             visible += 1;
             end = byte + ch.len_utf8();
         }
@@ -4093,15 +4574,26 @@ fn editing_cursor_from_click(
 ) -> usize {
     if matches!(kind, Kind::Table) {
         let layout = table_layout(ui, raw, body, pal, None);
-        if layout.rows.is_empty() { return 0; }
-        let row = (((relative.y - 5.0).max(0.0) / layout.row_height) as usize).min(layout.rows.len() - 1);
+        if layout.rows.is_empty() {
+            return 0;
+        }
+        let row =
+            (((relative.y - 5.0).max(0.0) / layout.row_height) as usize).min(layout.rows.len() - 1);
         let mut x = 0.0;
         for (column, cell) in layout.rows[row].iter().enumerate() {
             let right = x + layout.columns[column];
             if relative.x <= right || column + 1 == layout.columns.len() {
                 let free = (layout.columns[column] - 20.0 - cell.galley.size().x).max(0.0);
-                let aligned = match layout.align[column] { egui::Align::Center => free * 0.5, egui::Align::Max => free, _ => 0.0 };
-                let cursor = cell.galley.cursor_from_pos(egui::vec2(relative.x - x - 10.0 - aligned, 0.0)).ccursor.index;
+                let aligned = match layout.align[column] {
+                    egui::Align::Center => free * 0.5,
+                    egui::Align::Max => free,
+                    _ => 0.0,
+                };
+                let cursor = cell
+                    .galley
+                    .cursor_from_pos(egui::vec2(relative.x - x - 10.0 - aligned, 0.0))
+                    .ccursor
+                    .index;
                 // The source-preserving inline job identifies hidden syntax
                 // explicitly. Matching characters greedily against raw text can
                 // otherwise land in a hidden URL containing the same words.
@@ -4115,18 +4607,9 @@ fn editing_cursor_from_click(
     }
     let (top, _) = editing_space(kind, body);
     let (width, inset) = match kind {
-        Kind::Quote | Kind::Callout(_) => (
-            (content - 28.0).max(24.0),
-            egui::vec2(14.0, top),
-        ),
-        Kind::Code(_) => (
-            (content - 20.0).max(24.0),
-            egui::vec2(10.0, top + 6.0),
-        ),
-        Kind::Table => (
-            (content - 16.0).max(24.0),
-            egui::vec2(8.0, top),
-        ),
+        Kind::Quote | Kind::Callout(_) => ((content - 28.0).max(24.0), egui::vec2(14.0, top)),
+        Kind::Code(_) => ((content - 20.0).max(24.0), egui::vec2(10.0, top + 6.0)),
+        Kind::Table => ((content - 16.0).max(24.0), egui::vec2(8.0, top)),
         Kind::List { .. } => ((content - 22.0).max(24.0), egui::vec2(22.0, top)),
         _ => (content, egui::vec2(0.0, top)),
     };
@@ -4137,8 +4620,16 @@ fn editing_cursor_from_click(
     );
     let code_body = matches!(kind, Kind::Code(_)).then(|| CodeBodyEdit::new(raw));
     let job = if let Some(code) = &code_body {
-        code_body_edit_job(&code.text, &fence_info_raw(raw.lines().next().unwrap_or("")), body, width, pal)
-    } else { editing_job(raw, &FontId::proportional(body), pal.text_main, pal, width) };
+        code_body_edit_job(
+            &code.text,
+            &fence_info_raw(raw.lines().next().unwrap_or("")),
+            body,
+            width,
+            pal,
+        )
+    } else {
+        editing_job(raw, &FontId::proportional(body), pal.text_main, pal, width)
+    };
     let galley = ui.fonts(|fonts| fonts.layout_job(job));
     let relative = if matches!(kind, Kind::Heading(_)) {
         let centered = ((width - galley.size().x) * 0.5).max(0.0);
@@ -4147,14 +4638,24 @@ fn editing_cursor_from_click(
         relative
     };
     let cursor = galley.cursor_from_pos(relative).ccursor.index;
-    code_body.map_or(cursor, |code| raw[..code.raw_byte(raw, cursor)].chars().count())
+    code_body.map_or(cursor, |code| {
+        raw[..code.raw_byte(raw, cursor)].chars().count()
+    })
 }
 
 /// Returns the consumed byte length and the inner text for a paired delimiter.
 fn delimited<'a>(text: &'a str, open: &str, close: &str) -> Option<(usize, &'a str)> {
     let rest = text.strip_prefix(open)?;
     let end = rest.find(close)?;
-    Some((open.len() + end + close.len(), &rest[..end]))
+    let inner = &rest[..end];
+    // In-progress emphasis is literal until it encloses real content.
+    // In particular ** must not be treated as an empty *...* span.
+    if matches!(open, "*" | "**" | "_" | "__" | "~~")
+        && (inner.trim().is_empty() || inner.chars().all(|ch| matches!(ch, '*' | '_' | '~') || ch.is_whitespace()))
+    {
+        return None;
+    }
+    Some((open.len() + end + close.len(), inner))
 }
 
 /// Backtick run at the start of `text` and the content it encloses, as
@@ -4212,13 +4713,7 @@ fn galley_width(ui: &egui::Ui, job: egui::text::LayoutJob) -> f32 {
 
 /// Natural width of a block when its content must not wrap. Only code, tables
 /// and HTML use this; prose keeps wrapping at the reading-column width.
-fn block_natural_width(
-    ui: &egui::Ui,
-    block: &Block,
-    raw: &str,
-    pal: &Palette,
-    body: f32,
-) -> f32 {
+fn block_natural_width(ui: &egui::Ui, block: &Block, raw: &str, pal: &Palette, body: f32) -> f32 {
     match &block.kind {
         Kind::Code(_) => {
             galley_width(
@@ -4480,11 +4975,15 @@ fn blank_line_height(ui: &egui::Ui, body: f32, split: bool) -> f32 {
         // its resting height equal to that row instead of a collapsed gap.
         let font = FontId::proportional(body);
         let mut job = egui::text::LayoutJob::default();
-        job.append("", 0.0, egui::TextFormat {
-            font_id: font.clone(),
-            line_height: Some(body * BODY_LINE_HEIGHT),
-            ..Default::default()
-        });
+        job.append(
+            "",
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                line_height: Some(body * BODY_LINE_HEIGHT),
+                ..Default::default()
+            },
+        );
         return galley_height(ui, job).max(ui.fonts(|fonts| fonts.row_height(&font)));
     }
     // `body` is clamped for very large editor fonts, so size this from the
@@ -4509,12 +5008,7 @@ fn measure_block(
         Kind::Blank => blank_line_height(ui, body, nowrap),
         Kind::Heading(level) => {
             let (top, bottom) = heading_space(*level, body);
-            let job = plain_job(
-                &heading_text(raw),
-                heading_font(*level, body),
-                pal.text_main,
-                width,
-            );
+            let job = heading_job(&heading_text(raw), *level, body, pal, width, None);
             galley_height(ui, job) + top + bottom
         }
         Kind::Paragraph => {
@@ -4637,7 +5131,9 @@ fn rendered_offset(raw: &str, kind: &Kind, byte: usize) -> Option<usize> {
         Kind::List { .. } => {
             let lead = raw.len() - raw.trim_start().len();
             let trimmed = raw.trim_start();
-            let marker = list_marker(trimmed).map(|(_, marker)| marker).unwrap_or_default();
+            let marker = list_marker(trimmed)
+                .map(|(_, marker)| marker)
+                .unwrap_or_default();
             let rest = &trimmed[marker.len()..];
             let spaces = rest.len() - rest.trim_start().len();
             let start = lead + marker.len() + spaces;
@@ -4769,13 +5265,13 @@ fn render_block(
                     // column; body content stays left-aligned.
                     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                         ui.add(
-                            egui::Label::new(plain_job_highlighted(
+                            egui::Label::new(heading_job(
                                 &heading_text(raw),
-                                heading_font(*level, body),
-                                pal.text_main,
+                                *level,
+                                body,
+                                pal,
                                 width,
                                 hit.clone(),
-                                pal,
                             ))
                             // Center the whole title band, not the glyphs a
                             // second time inside its galley. TextEdit centers
@@ -4803,8 +5299,12 @@ fn render_block(
                 Kind::List { ordered, marker } => {
                     let (_, item) = list_text(raw);
                     let job = inline_job(
-                        &item, FontId::proportional(body), pal.text_main, pal,
-                        width - 22.0, hit.clone(),
+                        &item,
+                        FontId::proportional(body),
+                        pal.text_main,
+                        pal,
+                        width - 22.0,
+                        hit.clone(),
                     );
                     let galley = ui.fonts(|fonts| fonts.layout_job(job));
                     let text_pos = rect.min + egui::vec2(22.0, 0.0);
@@ -4840,10 +5340,7 @@ fn render_block(
                     let color = kind.color(pal);
                     ui.painter().rect_filled(rect, 6.0, pal.bg_inset);
                     ui.painter().rect_filled(
-                        egui::Rect::from_min_size(
-                            rect.min,
-                            egui::vec2(3.0, rect.height()),
-                        ),
+                        egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
                         1.0,
                         color,
                     );
@@ -4853,10 +5350,7 @@ fn render_block(
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(kind.label(lang == Lang::ZhCn))
-                                    .font(FontId::new(
-                                        body * 0.9,
-                                        FontFamily::Name("brand".into()),
-                                    ))
+                                    .font(FontId::new(body * 0.9, FontFamily::Name("brand".into())))
                                     .color(color),
                             )
                             .selectable(false),
@@ -4913,11 +5407,8 @@ fn render_block(
                     // body-only TextEdit. Paint at its exact content origin so
                     // both the glyph baselines and pixels stay put on entry.
                     let galley = ui.fonts(|fonts| fonts.layout_job(job));
-                    ui.painter().galley(
-                        rect.min + egui::vec2(10.0, 6.0),
-                        galley,
-                        pal.text_main,
-                    );
+                    ui.painter()
+                        .galley(rect.min + egui::vec2(10.0, 6.0), galley, pal.text_main);
                     let row_top = rect.top() + (rect.height() - lang_h).max(0.0);
                     ui.add_space((row_top - ui.cursor().top()).max(0.0));
                     lang_row = code_language_row(
@@ -4950,14 +5441,32 @@ fn render_block(
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(layout.width(), layout.height()), egui::Sense::hover());
+                                    egui::vec2(layout.width(), layout.height()),
+                                    egui::Sense::hover(),
+                                );
                                 paint_table(ui, &layout, rect.min, pal);
                             });
-                        ui.ctx().data_mut(|data| data.insert_temp(
-                            egui::Id::new(("markdown_table_offset", file_id, block.range.start)), scroll.state.offset.x));
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new((
+                                    "markdown_table_offset",
+                                    file_id,
+                                    block.range.start,
+                                )),
+                                scroll.state.offset.x,
+                            )
+                        });
                     } else {
-                        ui.ctx().data_mut(|data| data.insert_temp(
-                            egui::Id::new(("markdown_table_offset", file_id, block.range.start)), 0.0_f32));
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new((
+                                    "markdown_table_offset",
+                                    file_id,
+                                    block.range.start,
+                                )),
+                                0.0_f32,
+                            )
+                        });
                         paint_table(ui, &layout, rect.min + egui::vec2(0.0, 5.0), pal);
                     }
                 }
@@ -4980,11 +5489,8 @@ fn render_block(
                         ui.add_space(4.0);
                         let display = image_display(*size, width);
                         ui.add(
-                            egui::Image::new(egui::load::SizedTexture::new(
-                                texture.id(),
-                                display,
-                            ))
-                            .corner_radius(4.0),
+                            egui::Image::new(egui::load::SizedTexture::new(texture.id(), display))
+                                .corner_radius(4.0),
                         );
                         ui.add_space(body * 0.45);
                     }
@@ -5005,10 +5511,7 @@ fn render_block(
             }
         },
     );
-    (
-        inner.response.interact(egui::Sense::click()),
-        lang_row,
-    )
+    (inner.response.interact(egui::Sense::click()), lang_row)
 }
 
 /// Rendered heights for every source line. Used by the split view to stretch
@@ -5059,35 +5562,111 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_emphasis_stays_visible_until_text_and_a_pair_exist() {
+        for (source, visible) in [("*", "*"), ("**", "**"), ("***", "***"), ("****", "****"),
+            ("**xx", "**xx"), ("*xx*", "xx"), ("**xx**", "xx"), ("**xx*", "*xx"), ("** **", "** **")] {
+            let job = inline_job(source, FontId::proportional(14.0), crate::DARK.text_main, &crate::DARK, 500.0, None);
+            assert_eq!(job.text, visible, "preview: {source}");
+            let base = egui::TextFormat {font_id: FontId::proportional(14.0), color:crate::DARK.text_main, ..Default::default()};
+            let mut editing = egui::text::LayoutJob::default();
+            push_inline_editing(&mut editing,source,&base,&crate::DARK);
+            assert_eq!(editing.text,source);
+            let visible_edit: String = editing.sections.iter().filter(|s| s.format.color != egui::Color32::TRANSPARENT)
+                .map(|s| &editing.text[s.byte_range.clone()]).collect();
+            assert_eq!(visible_edit,visible,"editing: {source}");
+        }
+    }
+
+    #[test]
+    fn formatting_wrappers_keep_unicode_selection_and_empty_caret() {
+        let mut text = "前 中文 后".to_owned();
+        assert_eq!(wrap_selection(&mut text, 2..4, "**", "**"), 4..6);
+        assert_eq!(text, "前 **中文** 后");
+        let mut text = "hello".to_owned();
+        assert_eq!(wrap_selection(&mut text, 5..5, "*", "*"), 6..6);
+        assert_eq!(text, "hello**");
+        let mut text = "site".to_owned();
+        assert_eq!(wrap_selection(&mut text, 0..4, "[", "](https://)"), 1..5);
+        assert_eq!(text, "[site](https://)");
+    }
+
+    #[test]
+    fn command_b_changes_focused_live_block_and_retains_selection() {
+        let ctx=egui::Context::default();
+        let id=egui::Id::new("format_shortcut_test");
+        let mut text="中文 text".to_owned();
+        let mut state=egui::text_edit::TextEditState::default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0),egui::text::CCursor::new(2))));
+        state.store(&ctx,id);
+        let mut pending=None;let mut changed=false;
+        let _=ctx.run(egui::RawInput {events:vec![egui::Event::Key {
+            key:egui::Key::B,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::COMMAND,
+        }],..Default::default()},|ctx| {
+            egui::CentralPanel::default().show(ctx,|ui| apply_format_shortcut(ui,id,&mut text,&mut pending,&(10..19),&mut changed));
+        });
+        assert!(changed); assert_eq!(text,"**中文** text");
+        assert_eq!(pending,Some((10..19,text)));
+        let range=egui::TextEdit::load_state(&ctx,id).unwrap().cursor.char_range().unwrap();
+        assert_eq!(range.primary.index.min(range.secondary.index),2);
+        assert_eq!(range.primary.index.max(range.secondary.index),4);
+    }
+
+    #[test]
     fn table_parser_preserves_cells_alignment_and_source() {
         for newline in ["\n", "\r\n"] {
             for outer in [false, true] {
-                let row = |s: &str| if outer { format!("| {s} |") } else { s.to_owned() };
-                let text = [row("中文 | **标题** | 数量"), row(":--- | :---: | ---:"),
-                    row(r"甲\|乙 | ``a|b`` | *二*")].join(newline);
+                let row = |s: &str| {
+                    if outer {
+                        format!("| {s} |")
+                    } else {
+                        s.to_owned()
+                    }
+                };
+                let text = [
+                    row("中文 | **标题** | 数量"),
+                    row(":--- | :---: | ---:"),
+                    row(r"甲\|乙 | ``a|b`` | *二*"),
+                ]
+                .join(newline);
                 let original = text.clone();
                 let blocks = parse(&text);
                 assert_eq!(blocks.len(), 1);
                 assert_eq!(blocks[0].kind, Kind::Table);
                 assert_eq!(&text[blocks[0].range.clone()], text);
-                assert_eq!(table_alignments(&row(":--- | :---: | ---:")).unwrap(),
-                    [egui::Align::LEFT, egui::Align::Center, egui::Align::RIGHT]);
+                assert_eq!(
+                    table_alignments(&row(":--- | :---: | ---:")).unwrap(),
+                    [egui::Align::LEFT, egui::Align::Center, egui::Align::RIGHT]
+                );
                 let last = text.lines().last().unwrap();
                 let cells: Vec<_> = table_cells(last).into_iter().map(|r| &last[r]).collect();
                 assert_eq!(cells, [r"甲\|乙", "``a|b``", "*二*"]);
                 assert_eq!(text, original);
             }
         }
-        for invalid in ["a | b\n--- | --", "a | b\n---", "a | b\n:--: | ---", "a | b\n--- | --- | ---"] {
-            assert!(!parse(invalid).iter().any(|b| b.kind == Kind::Table), "{invalid}");
+        for invalid in [
+            "a | b\n--- | --",
+            "a | b\n---",
+            "a | b\n:--: | ---",
+            "a | b\n--- | --- | ---",
+        ] {
+            assert!(
+                !parse(invalid).iter().any(|b| b.kind == Kind::Table),
+                "{invalid}"
+            );
         }
-        assert_eq!(parse("paragraph\na | b\n--- | ---\nx | y")[1].kind, Kind::Table);
+        assert_eq!(
+            parse("paragraph\na | b\n--- | ---\nx | y")[1].kind,
+            Kind::Table
+        );
     }
 
     #[test]
     fn table_live_click_edit_keeps_following_layout_and_source() {
         for font_size in [12.5, 16.0, 28.5] {
-            for row in ["甲乙 | value".to_owned(), format!("{} | value", "宽内容".repeat(80))] {
+            for row in [
+                "甲乙 | value".to_owned(),
+                format!("{} | value", "宽内容".repeat(80)),
+            ] {
                 let source = format!("中文 | Right\n:--- | ---:\n{row}\n\nFollowing paragraph.");
                 let ctx = egui::Context::default();
                 crate::setup_fonts(&ctx);
@@ -5097,143 +5676,372 @@ mod tests {
                 file.sync_draft();
                 file.editor_state.font_size = font_size;
                 file.markdown_mode = Mode::Live;
-                for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
                 let id = app.active_id.unwrap();
-                let rect = |at| ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, at)))).unwrap();
+                let rect = |at| {
+                    ctx.data(|data| {
+                        data.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, at)))
+                    })
+                    .unwrap()
+                };
                 let following = source.find("Following").unwrap();
                 let before = rect(following);
                 click(&ctx, &mut app, rect(0).min + egui::vec2(20.0, 15.0));
                 assert!(app.active().unwrap().markdown.cell_editing.is_some());
                 assert!(app.active().unwrap().markdown.editing.is_none());
-                for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
-                assert!((before.top() - rect(following).top()).abs() < 1.1,
-                    "font {font_size}: before {before:?}, after {:?}", rect(following));
-                assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(source.as_str()));
-                draw(&ctx, &mut app, vec![egui::Event::Key {
-                    key: egui::Key::Escape, physical_key: None, pressed: true,
-                    repeat: false, modifiers: egui::Modifiers::NONE,
-                }]);
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
+                assert!(
+                    (before.top() - rect(following).top()).abs() < 1.1,
+                    "font {font_size}: before {before:?}, after {:?}",
+                    rect(following)
+                );
+                assert_eq!(
+                    app.active().unwrap().draft_text.as_deref(),
+                    Some(source.as_str())
+                );
+                draw(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
                 draw(&ctx, &mut app, vec![]);
                 assert!(app.active().unwrap().markdown.cell_editing.is_none());
                 assert!((before.top() - rect(following).top()).abs() < 1.1);
-                assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(source.as_str()));
+                assert_eq!(
+                    app.active().unwrap().draft_text.as_deref(),
+                    Some(source.as_str())
+                );
             }
         }
     }
 
     #[test]
     fn table_inline_code_stays_styled_until_a_backtick_is_deleted() {
-        let ctx = egui::Context::default(); crate::setup_fonts(&ctx);
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
         let mut app = markdown_app();
         let source = "| API | Note |\n| --- | --- |\n| `https://api.example.com` | keep |";
-        let file = app.active_mut().unwrap(); file.draft_text = Some(source.into()); file.sync_draft(); file.markdown_mode = Mode::Live;
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some(source.into());
+        file.sync_draft();
+        file.markdown_mode = Mode::Live;
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
         let id = app.active_id.unwrap();
-        let cell = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_cell", id, 0usize, 1usize, 0usize)))).unwrap();
+        let cell = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new((
+                    "markdown_cell",
+                    id,
+                    0usize,
+                    1usize,
+                    0usize,
+                )))
+            })
+            .unwrap();
         click(&ctx, &mut app, cell.center());
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
-        let inspect = |output: egui::FullOutput| output.shapes.iter().rev().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text().contains("https://api.example.com") && text.galley.text().starts_with('`') => Some(text.galley.job.clone()), _ => None,
-        }).unwrap();
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let inspect = |output: egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text().contains("https://api.example.com")
+                            && text.galley.text().starts_with('`') =>
+                    {
+                        Some(text.galley.job.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
         let job = inspect(draw(&ctx, &mut app, vec![]));
-        assert!(job.sections.iter().filter(|section| job.text[section.byte_range.clone()].contains('`'))
-            .all(|section| section.format.color == Color32::TRANSPARENT));
-        assert!(job.sections.iter().any(|section| section.format.font_id.family == FontFamily::Monospace
-            && section.format.background != Color32::TRANSPARENT));
+        assert!(
+            job.sections
+                .iter()
+                .filter(|section| job.text[section.byte_range.clone()].contains('`'))
+                .all(|section| section.format.color == Color32::TRANSPARENT)
+        );
+        assert!(
+            job.sections
+                .iter()
+                .any(
+                    |section| section.format.font_id.family == FontFamily::Monospace
+                        && section.format.background != Color32::TRANSPARENT
+                )
+        );
         let edit_id = egui::Id::new(("markdown_cell_edit", id, 0usize, 1usize, 0usize));
         let mut state = egui::TextEdit::load_state(&ctx, edit_id).unwrap();
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(1)))); state.store(&ctx, edit_id);
-        draw(&ctx, &mut app, vec![egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true,
-            repeat: false, modifiers: Default::default() }]);
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(1),
+            )));
+        state.store(&ctx, edit_id);
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
         let result = draw(&ctx, &mut app, vec![]);
         assert!(result.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "https://api.example.com`"
                 && text.galley.job.sections.iter().all(|s| s.format.color != Color32::TRANSPARENT))));
-        assert!(app.active().unwrap().draft_text.as_deref().unwrap().contains("| https://api.example.com` | keep |"));
+        assert!(
+            app.active()
+                .unwrap()
+                .draft_text
+                .as_deref()
+                .unwrap()
+                .contains("| https://api.example.com` | keep |")
+        );
     }
 
     #[test]
     fn table_cell_glyph_baselines_stay_put_on_entry() {
         for size in [12.5, 16.0, 22.0, 28.5] {
             for row in [0usize, 1] {
-                let ctx = egui::Context::default(); crate::setup_fonts(&ctx);
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
                 let mut app = markdown_app();
                 let source = "| Header中文 | Other |\n| --- | --- |\n| value中文 | end |";
-                let file = app.active_mut().unwrap(); file.draft_text = Some(source.into()); file.sync_draft();
-                file.markdown_mode = Mode::Live; file.editor_state.font_size = size;
-                for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
-                let label = if row == 0 { "Header中文" } else { "value中文" };
+                let file = app.active_mut().unwrap();
+                file.draft_text = Some(source.into());
+                file.sync_draft();
+                file.markdown_mode = Mode::Live;
+                file.editor_state.font_size = size;
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
+                let label = if row == 0 {
+                    "Header中文"
+                } else {
+                    "value中文"
+                };
                 let positions = |output: egui::FullOutput| {
-                    output.shapes.iter().rev().find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(text) if text.galley.text() == label => Some(text.galley.rows.iter()
-                            .flat_map(|r| r.glyphs.iter().map(|g| text.pos + g.pos.to_vec2())).collect::<Vec<_>>()),
-                        _ => None,
-                    }).unwrap()
+                    output
+                        .shapes
+                        .iter()
+                        .rev()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => Some(
+                                text.galley
+                                    .rows
+                                    .iter()
+                                    .flat_map(|r| {
+                                        r.glyphs.iter().map(|g| text.pos + g.pos.to_vec2())
+                                    })
+                                    .collect::<Vec<_>>(),
+                            ),
+                            _ => None,
+                        })
+                        .unwrap()
                 };
                 let before = positions(draw(&ctx, &mut app, vec![]));
                 let id = app.active_id.unwrap();
-                let cell = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_cell", id, 0usize, row, 0usize)))).unwrap();
+                let cell = ctx
+                    .data(|d| {
+                        d.get_temp::<egui::Rect>(egui::Id::new((
+                            "markdown_cell",
+                            id,
+                            0usize,
+                            row,
+                            0usize,
+                        )))
+                    })
+                    .unwrap();
                 click(&ctx, &mut app, cell.center());
-                for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
                 let after = positions(draw(&ctx, &mut app, vec![]));
                 assert_eq!(before.len(), after.len());
-                for (a,b) in before.iter().zip(after) { assert!(a.distance(b) < 0.25, "size={size} row={row}: {a:?} -> {b:?}"); }
+                for (a, b) in before.iter().zip(after) {
+                    assert!(
+                        a.distance(b) < 0.25,
+                        "size={size} row={row}: {a:?} -> {b:?}"
+                    );
+                }
             }
         }
     }
 
     #[test]
     fn table_right_click_insert_submenu_changes_column_count() {
-        let ctx = egui::Context::default(); crate::setup_fonts(&ctx);
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
         let mut app = markdown_app();
-        let file = app.active_mut().unwrap(); file.draft_text = Some("| A | B |\n| --- | --- |\n| one | two |".into());
-        file.sync_draft(); file.markdown_mode = Mode::Live;
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some("| A | B |\n| --- | --- |\n| one | two |".into());
+        file.sync_draft();
+        file.markdown_mode = Mode::Live;
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
         let id = app.active_id.unwrap();
-        let cell = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_cell", id, 0usize, 1usize, 0usize)))).unwrap();
-        for pressed in [true, false] { draw(&ctx, &mut app, vec![egui::Event::PointerMoved(cell.center()), egui::Event::PointerButton {
-            pos: cell.center(), button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
-        }]); }
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
-        let submenu = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("table_insert_menu", id, 0usize, "column")))).unwrap();
-        for _ in 0..4 { draw(&ctx, &mut app, vec![egui::Event::PointerMoved(submenu.center())]); }
-        let action = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("table_insert_action", id, 0usize, "column", 1usize)))).unwrap();
+        let cell = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new((
+                    "markdown_cell",
+                    id,
+                    0usize,
+                    1usize,
+                    0usize,
+                )))
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            draw(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(cell.center()),
+                    egui::Event::PointerButton {
+                        pos: cell.center(),
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let submenu = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(("table_insert_menu", id, 0usize, "column")))
+            })
+            .unwrap();
+        for _ in 0..4 {
+            draw(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(submenu.center())],
+            );
+        }
+        let action = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new((
+                    "table_insert_action",
+                    id,
+                    0usize,
+                    "column",
+                    1usize,
+                )))
+            })
+            .unwrap();
         click(&ctx, &mut app, action.center());
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
         let source = app.active().unwrap().draft_text.as_deref().unwrap();
-        assert_eq!(table_cells(source.lines().next().unwrap()).len(), 3, "{source}");
-        assert!(source.contains("one")); assert!(source.contains("two"));
+        assert_eq!(
+            table_cells(source.lines().next().unwrap()).len(),
+            3,
+            "{source}"
+        );
+        assert!(source.contains("one"));
+        assert!(source.contains("two"));
     }
 
     #[test]
     fn table_right_click_delete_targets_the_clicked_cell_and_preserves_surroundings() {
         for active in [false, true] {
-            let ctx = egui::Context::default(); crate::setup_fonts(&ctx);
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
             let mut app = markdown_app();
-            let source = "before\n\n| A | B |\n| --- | --- |\n| keep | one |\n| remove | two |\n\nafter";
+            let source =
+                "before\n\n| A | B |\n| --- | --- |\n| keep | one |\n| remove | two |\n\nafter";
             let start = source.find("| A").unwrap();
-            let file = app.active_mut().unwrap(); file.draft_text = Some(source.into()); file.sync_draft(); file.markdown_mode = Mode::Live;
-            for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+            let file = app.active_mut().unwrap();
+            file.draft_text = Some(source.into());
+            file.sync_draft();
+            file.markdown_mode = Mode::Live;
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
             let id = app.active_id.unwrap();
-            let cell = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_cell", id, start, 2usize, 1usize)))).unwrap();
-            if active { click(&ctx, &mut app, cell.center()); for _ in 0..3 { draw(&ctx, &mut app, vec![]); } }
-            for pressed in [true, false] { draw(&ctx, &mut app, vec![egui::Event::PointerMoved(cell.center()), egui::Event::PointerButton {
-                pos: cell.center(), button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
-            }]); }
-            for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
-            let row = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("table_delete_row", id, start)))).unwrap();
+            let cell = ctx
+                .data(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new((
+                        "markdown_cell",
+                        id,
+                        start,
+                        2usize,
+                        1usize,
+                    )))
+                })
+                .unwrap();
+            if active {
+                click(&ctx, &mut app, cell.center());
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
+            }
+            for pressed in [true, false] {
+                draw(
+                    &ctx,
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(cell.center()),
+                        egui::Event::PointerButton {
+                            pos: cell.center(),
+                            button: egui::PointerButton::Secondary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            let row = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("table_delete_row", id, start))))
+                .unwrap();
             click(&ctx, &mut app, row.center());
-            for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
             let result = app.active().unwrap().draft_text.as_deref().unwrap();
-            assert!(result.starts_with("before\n\n| A | B |")); assert!(result.ends_with("\n\nafter"));
-            assert!(result.contains("| keep | one |")); assert!(!result.contains("remove"), "active={active}: {result}");
-            assert!(parse(result).iter().any(|block| matches!(block.kind, Kind::Table)));
+            assert!(result.starts_with("before\n\n| A | B |"));
+            assert!(result.ends_with("\n\nafter"));
+            assert!(result.contains("| keep | one |"));
+            assert!(!result.contains("remove"), "active={active}: {result}");
+            assert!(
+                parse(result)
+                    .iter()
+                    .any(|block| matches!(block.kind, Kind::Table))
+            );
         }
     }
 
     #[test]
     fn table_cell_live_input_tab_escape_preserves_other_source_bytes() {
-        let source = "| 中文 | **Right** |\r\n| :--- | ---: |\r\n| 甲\\|乙 | `二` |\r\n\r\nFollowing.";
+        let source =
+            "| 中文 | **Right** |\r\n| :--- | ---: |\r\n| 甲\\|乙 | `二` |\r\n\r\nFollowing.";
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
         let mut app = markdown_app();
@@ -5241,59 +6049,162 @@ mod tests {
         file.draft_text = Some(source.to_owned());
         file.sync_draft();
         file.markdown_mode = Mode::Live;
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
         let id = app.active_id.unwrap();
-        let cell = ctx.data(|data| data.get_temp::<egui::Rect>(
-            egui::Id::new(("markdown_cell", id, 0usize, 1usize, 0usize)))).unwrap();
+        let cell = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new((
+                    "markdown_cell",
+                    id,
+                    0usize,
+                    1usize,
+                    0usize,
+                )))
+            })
+            .unwrap();
         click(&ctx, &mut app, cell.center());
         draw(&ctx, &mut app, vec![]);
         assert!(app.active().unwrap().markdown.editing.is_none());
-        assert_eq!(app.active().unwrap().markdown.cell_editing.as_ref().unwrap().text, r"甲\|乙");
+        assert_eq!(
+            app.active()
+                .unwrap()
+                .markdown
+                .cell_editing
+                .as_ref()
+                .unwrap()
+                .text,
+            r"甲\|乙"
+        );
         draw(&ctx, &mut app, vec![egui::Event::Text("新|字".into())]);
         let edited = app.active().unwrap().draft_text.clone().unwrap();
         assert!(edited.contains(r"新\|字"), "{edited:?}");
         assert!(edited.starts_with("| 中文 | **Right** |\r\n| :--- | ---: |\r\n| "));
         assert!(edited.ends_with(" | `二` |\r\n\r\nFollowing."));
         assert_eq!(parse(&edited)[0].kind, Kind::Table);
-        let key = |key, modifiers| egui::Event::Key { key, physical_key: None,
-            pressed: true, repeat: false, modifiers };
-        let command = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let command = egui::Modifiers {
+            command: true,
+            mac_cmd: true,
+            ..Default::default()
+        };
         draw(&ctx, &mut app, vec![]);
         draw(&ctx, &mut app, vec![key(egui::Key::Z, command)]);
         assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(source));
         assert!(app.active().unwrap().markdown.cell_editing.is_some());
         draw(&ctx, &mut app, vec![egui::Event::Text("新|字".into())]);
         let edited = app.active().unwrap().draft_text.clone().unwrap();
-        draw(&ctx, &mut app, vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+        draw(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
         draw(&ctx, &mut app, vec![]);
-        let next = app.active().unwrap().markdown.cell_editing.as_ref().unwrap();
+        let next = app
+            .active()
+            .unwrap()
+            .markdown
+            .cell_editing
+            .as_ref()
+            .unwrap();
         assert_eq!((next.row, next.column, next.text.as_str()), (1, 1, "`二`"));
         assert_eq!(&edited[next.source.clone()], "`二`");
-        draw(&ctx, &mut app, vec![key(egui::Key::Tab, egui::Modifiers::SHIFT)]);
+        draw(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Tab, egui::Modifiers::SHIFT)],
+        );
         draw(&ctx, &mut app, vec![]);
-        assert_eq!(app.active().unwrap().markdown.cell_editing.as_ref().unwrap().column, 0);
-        draw(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert_eq!(
+            app.active()
+                .unwrap()
+                .markdown
+                .cell_editing
+                .as_ref()
+                .unwrap()
+                .column,
+            0
+        );
+        draw(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
         assert!(app.active().unwrap().markdown.cell_editing.is_none());
-        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(edited.as_str()));
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some(edited.as_str())
+        );
         assert_eq!(table_cell_source(r"中\|文|值\\|末"), r"中\|文\|值\\\|末");
         click(&ctx, &mut app, cell.center());
         draw(&ctx, &mut app, vec![]);
-        draw(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        draw(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
         assert!(app.active().unwrap().markdown.cell_editing.is_none());
-        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(edited.as_str()));
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some(edited.as_str())
+        );
         assert_eq!(table_cell_source("末\\"), "末\\\\");
-        assert_eq!(table_cells(&format!("{}|next", table_cell_source("末\\"))).len(), 2);
+        assert_eq!(
+            table_cells(&format!("{}|next", table_cell_source("末\\"))).len(),
+            2
+        );
     }
 
     #[test]
     fn table_click_mapping_skips_hidden_link_destinations() {
-        for cell in ["[x](world)world", "[x](abc)abc", "[x](hello world) world", "[中](中文)中文", "**[x](world)**world"] {
-            let suffix = if cell.ends_with("中文") { "中文" } else if cell.ends_with("abc") { "abc" } else { "world" };
+        for cell in [
+            "[x](world)world",
+            "[x](abc)abc",
+            "[x](hello world) world",
+            "[中](中文)中文",
+            "**[x](world)**world",
+        ] {
+            let suffix = if cell.ends_with("中文") {
+                "中文"
+            } else if cell.ends_with("abc") {
+                "abc"
+            } else {
+                "world"
+            };
             let expected = cell.rfind(suffix).unwrap();
-            let visible_prefix = inline_job(&cell[..expected], FontId::proportional(16.0), crate::DARK.text_main,
-                &crate::DARK, f32::INFINITY, None).text.chars().count();
-            assert_eq!(table_visible_cursor_byte(cell, visible_prefix, 16.0, &crate::DARK), expected, "{cell}");
-            assert_eq!(table_visible_cursor_byte(cell, visible_prefix + suffix.chars().count(), 16.0, &crate::DARK), cell.len(), "{cell}");
+            let visible_prefix = inline_job(
+                &cell[..expected],
+                FontId::proportional(16.0),
+                crate::DARK.text_main,
+                &crate::DARK,
+                f32::INFINITY,
+                None,
+            )
+            .text
+            .chars()
+            .count();
+            assert_eq!(
+                table_visible_cursor_byte(cell, visible_prefix, 16.0, &crate::DARK),
+                expected,
+                "{cell}"
+            );
+            assert_eq!(
+                table_visible_cursor_byte(
+                    cell,
+                    visible_prefix + suffix.chars().count(),
+                    16.0,
+                    &crate::DARK
+                ),
+                cell.len(),
+                "{cell}"
+            );
         }
     }
 
@@ -5303,10 +6214,17 @@ mod tests {
         let text = "中文 *强调* `code` [link](target)";
         let job = table_cell_job(text, 0..text.len(), true, 16.0, &pal, None);
         assert_eq!(job.text, "中文 强调 code link");
-        assert!(job.sections.iter().filter(|s| !matches!(s.format.font_id.family, FontFamily::Monospace))
-            .all(|s| s.format.font_id.family == FontFamily::Name("brand".into())));
+        assert!(
+            job.sections
+                .iter()
+                .filter(|s| !matches!(s.format.font_id.family, FontFamily::Monospace))
+                .all(|s| s.format.font_id.family == FontFamily::Name("brand".into()))
+        );
         let text = r"甲\|乙 **粗体**";
-        assert_eq!(table_cell_job(text, 0..text.len(), false, 16.0, &pal, None).text, "甲|乙 粗体");
+        assert_eq!(
+            table_cell_job(text, 0..text.len(), false, 16.0, &pal, None).text,
+            "甲|乙 粗体"
+        );
     }
 
     #[test]
@@ -5322,15 +6240,60 @@ mod tests {
                 let layout = table_layout(ui, text, body, &pal, None);
                 assert_eq!(layout.rows.len(), 2);
                 assert_eq!(layout.rows[1][1].galley.text(), "value");
-                let height = measure_block(ui, &block, text, 160.0, &pal, body, &Images::default(), false);
-                assert_eq!(height, measure_block(ui, &block, text, 160.0, &pal, body, &Images::default(), true));
+                let height = measure_block(
+                    ui,
+                    &block,
+                    text,
+                    160.0,
+                    &pal,
+                    body,
+                    &Images::default(),
+                    false,
+                );
+                assert_eq!(
+                    height,
+                    measure_block(
+                        ui,
+                        &block,
+                        text,
+                        160.0,
+                        &pal,
+                        body,
+                        &Images::default(),
+                        true
+                    )
+                );
                 let (lines, _) = line_layout(ui, text, &pal, 160.0, body, &Images::default(), true);
                 assert!((lines.iter().sum::<f32>() - height).abs() < 0.01);
-                let cursor = editing_cursor_from_click(ui, text,
-                    egui::vec2(10.0, 5.0 + layout.row_height + 7.0), &Kind::Table, 160.0, body, &pal);
+                let cursor = editing_cursor_from_click(
+                    ui,
+                    text,
+                    egui::vec2(10.0, 5.0 + layout.row_height + 7.0),
+                    &Kind::Table,
+                    160.0,
+                    body,
+                    &pal,
+                );
                 assert_eq!(char_to_byte(text, cursor), text.find("甲乙").unwrap());
-                let (response, _) = render_block(ui, &block, text, 160.0, &pal, body, &Images::default(), false, None, Lang::ZhCn, true, 1);
-                assert!((response.rect.height() - height).abs() < 1.0, "{} vs {height}", response.rect.height());
+                let (response, _) = render_block(
+                    ui,
+                    &block,
+                    text,
+                    160.0,
+                    &pal,
+                    body,
+                    &Images::default(),
+                    false,
+                    None,
+                    Lang::ZhCn,
+                    true,
+                    1,
+                );
+                assert!(
+                    (response.rect.height() - height).abs() < 1.0,
+                    "{} vs {height}",
+                    response.rect.height()
+                );
                 let long = format!("a | b\n--- | ---\n{}", "中文 | `a|b`\n".repeat(2000));
                 let long = long.trim_end();
                 let layout = table_layout(ui, long, body, &pal, None);
@@ -5374,7 +6337,8 @@ mod tests {
 
     #[test]
     fn parser_recognises_github_callouts_and_keeps_plain_quotes() {
-        let text = "> [!NOTE]\n> first line\n> second **bold**\n\n> [!WARNING]\n> care\n\n> ordinary\n";
+        let text =
+            "> [!NOTE]\n> first line\n> second **bold**\n\n> [!WARNING]\n> care\n\n> ordinary\n";
         let blocks = parse(text);
         let callouts: Vec<CalloutKind> = blocks
             .iter()
@@ -5412,10 +6376,7 @@ mod tests {
         );
 
         let table = table_template(3, 2, true);
-        assert_eq!(
-            table,
-            "| 列 1 | 列 2 |\n| --- | --- |\n|  |  |\n|  |  |"
-        );
+        assert_eq!(table, "| 列 1 | 列 2 |\n| --- | --- |\n|  |  |\n|  |  |");
         let mut text = "intro\n\noutro\n".to_owned();
         let range = insert_block(&mut text, at, &table);
         assert_eq!(&text[range], table.as_str());
@@ -5423,6 +6384,67 @@ mod tests {
             text.contains("\n\n| 列 1 | 列 2 |\n| --- | --- |\n|  |  |\n|  |  |\n\noutro"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn inline_emphasis_typing_prefixes_preserve_source_and_terminate() {
+        // In particular, appending another '*' to '*xxx*' must leave a literal
+        // unmatched marker, not recursively parse the same input again.
+        for source in ["*xxx**", "**xxx**", "***xxx***", "*中文**", "_xxx__"] {
+            for end in (0..=source.len()).filter(|end| source.is_char_boundary(*end)) {
+                let text = &source[..end];
+                let job = editing_job(
+                    text,
+                    &FontId::proportional(15.0),
+                    Color32::WHITE,
+                    &crate::DARK,
+                    400.0,
+                );
+                assert_eq!(job.text, text);
+                let rendered = inline_job(
+                    text,
+                    FontId::proportional(15.0),
+                    Color32::WHITE,
+                    &crate::DARK,
+                    400.0,
+                    None,
+                );
+                assert!(rendered.text.len() <= text.len());
+            }
+        }
+        let rendered = inline_job(
+            "*xxx**",
+            FontId::proportional(15.0),
+            Color32::WHITE,
+            &crate::DARK,
+            400.0,
+            None,
+        );
+        assert_eq!(rendered.text, "xxx*");
+        assert!(rendered.sections[0].format.italics);
+    }
+
+    #[test]
+    fn inline_short_delimiter_combinations_preserve_editing_source() {
+        // Exhaustively exercise incomplete/repeated delimiters during typing.
+        const ALPHABET: &[u8] = b"*_~`[]\\\\a";
+        for len in 0..=5 {
+            for mut value in 0..ALPHABET.len().pow(len) {
+                let mut bytes = vec![0; len as usize];
+                for byte in &mut bytes {
+                    *byte = ALPHABET[value % ALPHABET.len()];
+                    value /= ALPHABET.len();
+                }
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let mut job = egui::text::LayoutJob::default();
+                let base = egui::TextFormat::default();
+                push_inline_editing(&mut job, text, &base, &crate::DARK);
+                assert_eq!(job.text, text);
+                let mut rendered = egui::text::LayoutJob::default();
+                push_inline_fmt(&mut rendered, text, &base, &crate::DARK, None, 0);
+                assert!(rendered.text.len() <= text.len());
+            }
+        }
     }
 
     #[test]
@@ -5457,10 +6479,7 @@ mod tests {
         assert_eq!(job.sections.len(), 3);
         let highlight = highlight_color(&crate::DARK);
         assert_eq!(job.sections[1].format.background, highlight);
-        assert_eq!(
-            &job.text[job.sections[1].byte_range.clone()],
-            "needle"
-        );
+        assert_eq!(&job.text[job.sections[1].byte_range.clone()], "needle");
     }
 
     #[test]
@@ -5659,7 +6678,12 @@ mod tests {
                 }
             }
         }
-        for text in ["hello `x`", "**`x`**", "*`x`*", "[`x`](https://example.com)"] {
+        for text in [
+            "hello `x`",
+            "**`x`**",
+            "*`x`*",
+            "[`x`](https://example.com)",
+        ] {
             let job = editing_job_for(
                 text,
                 &FontId::proportional(15.0),
@@ -5731,7 +6755,11 @@ mod tests {
                 job.text, text,
                 "the editing layout must stay a 1:1 copy of the buffer"
             );
-            let covered: usize = job.sections.iter().map(|section| section.byte_range.len()).sum();
+            let covered: usize = job
+                .sections
+                .iter()
+                .map(|section| section.byte_range.len())
+                .sum();
             assert_eq!(covered, text.len(), "every byte must be laid out once");
         }
     }
@@ -5741,7 +6769,13 @@ mod tests {
         let body = 15.0;
         let pal = crate::DARK;
         let text = "# Heading text";
-        let job = editing_job(text, &FontId::proportional(body), pal.text_main, &pal, 480.0);
+        let job = editing_job(
+            text,
+            &FontId::proportional(body),
+            pal.text_main,
+            &pal,
+            480.0,
+        );
         assert_eq!(job.text, text);
         let marker = job
             .sections
@@ -5765,17 +6799,29 @@ mod tests {
         );
 
         let text = "a **bold** b";
-        let job = editing_job(text, &FontId::proportional(body), pal.text_main, &pal, 480.0);
+        let job = editing_job(
+            text,
+            &FontId::proportional(body),
+            pal.text_main,
+            &pal,
+            480.0,
+        );
         assert_eq!(job.text, text);
         let bold = job
             .sections
             .iter()
             .find(|section| &text[section.byte_range.clone()] == "bold")
             .unwrap();
-        assert_eq!(bold.format.font_id.family, FontFamily::Name("brand".into()));
+        assert_eq!(bold.format.font_id.family, FontFamily::Name("bold".into()));
 
         let text = "a `code` b";
-        let job = editing_job(text, &FontId::proportional(body), pal.text_main, &pal, 480.0);
+        let job = editing_job(
+            text,
+            &FontId::proportional(body),
+            pal.text_main,
+            &pal,
+            480.0,
+        );
         let code = job
             .sections
             .iter()
@@ -5830,9 +6876,7 @@ mod tests {
         file.sync_draft();
         file.markdown_mode = Mode::Split;
         file.editor_state.pending_selection = Some(0..0);
-        let run = |ctx: &egui::Context,
-                   app: &mut crate::LiteTextApp,
-                   events: Vec<egui::Event>| {
+        let run = |ctx: &egui::Context, app: &mut crate::LiteTextApp, events: Vec<egui::Event>| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -5844,7 +6888,13 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        split_editor(ui, app.active_mut().unwrap(), &crate::DARK, true, Lang::ZhCn);
+                        split_editor(
+                            ui,
+                            app.active_mut().unwrap(),
+                            &crate::DARK,
+                            true,
+                            Lang::ZhCn,
+                        );
                     });
                 },
             )
@@ -5856,10 +6906,13 @@ mod tests {
         for _ in 0..2 {
             let _ = run(&ctx, &mut app, vec![]);
         }
-        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("x中文\n\nend\n"));
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some("x中文\n\nend\n")
+        );
     }
 
-#[test]
+    #[test]
     fn split_blank_lines_keep_a_readable_gutter_row() {
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
@@ -5880,12 +6933,10 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        (heights, _) = line_layout(
-                            ui, text, &crate::DARK, 420.0, body, &Images::new(), true,
-                        );
-                        (live_heights, _) = line_layout(
-                            ui, text, &crate::DARK, 420.0, body, &Images::new(), false,
-                        );
+                        (heights, _) =
+                            line_layout(ui, text, &crate::DARK, 420.0, body, &Images::new(), true);
+                        (live_heights, _) =
+                            line_layout(ui, text, &crate::DARK, 420.0, body, &Images::new(), false);
                         gutter_row =
                             crate::editor::row_height(ui, &FontId::monospace(editor_font - 1.0));
                     });
@@ -5897,15 +6948,21 @@ mod tests {
                 "body {body}: blank rows must fit their line numbers: {blanks:?} < row {gutter_row}"
             );
             assert!(
-                blanks.iter().all(|height| (*height - blanks[0]).abs() < 0.01),
+                blanks
+                    .iter()
+                    .all(|height| (*height - blanks[0]).abs() < 0.01),
                 "consecutive blank lines keep one height: {blanks:?}"
             );
             // Live blank rows must fit their caret before editing begins.
-            assert!(live_heights[1..4].iter().all(|height| *height >= body * BODY_LINE_HEIGHT - 1.0));
+            assert!(
+                live_heights[1..4]
+                    .iter()
+                    .all(|height| *height >= body * BODY_LINE_HEIGHT - 1.0)
+            );
         }
     }
 
-#[test]
+    #[test]
     fn split_source_text_scales_to_the_rendered_block_font() {
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
@@ -6278,14 +7335,10 @@ mod tests {
         predicate: impl Fn(&str, egui::Pos2) -> bool,
     ) -> Option<(egui::Pos2, egui::Vec2)> {
         output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text)
-                if predicate(text.galley.text(), text.pos) =>
-            {
-                Some((
-                    text.pos + text.galley.rect.left_top().to_vec2(),
-                    text.galley.size(),
-                ))
-            }
+            egui::Shape::Text(text) if predicate(text.galley.text(), text.pos) => Some((
+                text.pos + text.galley.rect.left_top().to_vec2(),
+                text.galley.size(),
+            )),
             _ => None,
         })
     }
@@ -6316,12 +7369,7 @@ mod tests {
         click_width(ctx, app, pos, 1000.0);
     }
 
-    fn click_width(
-        ctx: &egui::Context,
-        app: &mut crate::LiteTextApp,
-        pos: egui::Pos2,
-        width: f32,
-    ) {
+    fn click_width(ctx: &egui::Context, app: &mut crate::LiteTextApp, pos: egui::Pos2, width: f32) {
         for pressed in [true, false] {
             draw_width(
                 ctx,
@@ -6357,12 +7405,10 @@ mod tests {
             .into_iter()
             .find(|block| block.kind == Kind::Paragraph)
             .unwrap();
-        let before = find_text_where(&output, |text, _| {
-            text == "A paragraph with bold and code."
-        })
-        .unwrap()
-        .0
-        .x;
+        let before = find_text_where(&output, |text, _| text == "A paragraph with bold and code.")
+            .unwrap()
+            .0
+            .x;
         let rect = ctx
             .data(|data| {
                 data.get_temp::<egui::Rect>(egui::Id::new((
@@ -6414,8 +7460,7 @@ mod tests {
                 .into_iter()
                 .find(|block| {
                     matches!(block.kind, Kind::Heading(_) | Kind::List { .. })
-                        && matches!(block.kind, Kind::Heading(_))
-                            == editing_prefix.starts_with('#')
+                        && matches!(block.kind, Kind::Heading(_)) == editing_prefix.starts_with('#')
                 })
                 .unwrap();
             let rect = ctx
@@ -6430,10 +7475,9 @@ mod tests {
             click(&ctx, &mut app, rect.center());
             draw(&ctx, &mut app, vec![]);
             let output = draw(&ctx, &mut app, vec![]);
-            let after =
-                find_text_where(&output, |text, _| text.starts_with(editing_prefix))
-                    .unwrap()
-                    .0;
+            let after = find_text_where(&output, |text, _| text.starts_with(editing_prefix))
+                .unwrap()
+                .0;
             assert!(
                 (before.x - after.x).abs() < 1.5 && (before.y - after.y).abs() < 2.0,
                 "editing must keep {editing_prefix:?} in place: rendered {before:?}, editing {after:?}"
@@ -6454,8 +7498,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
         let mut app = markdown_app();
-        app.active_mut().unwrap().draft_text =
-            Some("```rust\nfn main() {}\n```\n".into());
+        app.active_mut().unwrap().draft_text = Some("```rust\nfn main() {}\n```\n".into());
         app.active_mut().unwrap().sync_draft();
         app.active_mut().unwrap().markdown_mode = Mode::Live;
         let mut output = None;
@@ -6484,12 +7527,10 @@ mod tests {
         click(&ctx, &mut app, rect.center());
         draw(&ctx, &mut app, vec![]);
         let output = draw(&ctx, &mut app, vec![]);
-        let after = find_text_where(&output, |text, _| {
-            text.starts_with("fn main()")
-        })
-        .unwrap()
-        .0
-        .y;
+        let after = find_text_where(&output, |text, _| text.starts_with("fn main()"))
+            .unwrap()
+            .0
+            .y;
         assert!(
             (before - after).abs() < 2.0,
             "entering code edit must not move the code: rendered {before}, editing {after}"
@@ -6509,8 +7550,20 @@ mod tests {
             assert_eq!(committed, raw, "no-op must preserve the exact source");
             let edited = format!("{}\n新🙂", body.text);
             body.commit(&mut committed, &edited);
-            let expected_body = if body.crlf { edited.replace('\n', "\r\n") } else { edited.clone() };
-            assert_eq!(committed, format!("{}{}{}", &raw[..body.range.start], expected_body, &raw[body.range.end..]));
+            let expected_body = if body.crlf {
+                edited.replace('\n', "\r\n")
+            } else {
+                edited.clone()
+            };
+            assert_eq!(
+                committed,
+                format!(
+                    "{}{}{}",
+                    &raw[..body.range.start],
+                    expected_body,
+                    &raw[body.range.end..]
+                )
+            );
             let undo = CodeBodyEdit::new(&committed);
             undo.commit(&mut committed, &body.text);
             assert_eq!(committed, raw);
@@ -6551,33 +7604,76 @@ mod tests {
             file.draft_text = Some(source.into());
             file.sync_draft();
             file.markdown_mode = Mode::Live;
-            for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
             let id = app.active_id.unwrap();
-            let block = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, 0usize)))).unwrap();
+            let block = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, 0usize))))
+                .unwrap();
             click(&ctx, &mut app, block.center());
-            for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
             let body = CodeBodyEdit::new(source);
-            let job_text = ctx.data(|d| d.get_temp::<String>(egui::Id::new(("markdown_edit_job_text", id)))).unwrap();
-            assert_eq!(job_text, body.text, "TextEdit must contain only real visible body characters");
+            let job_text = ctx
+                .data(|d| d.get_temp::<String>(egui::Id::new(("markdown_edit_job_text", id))))
+                .unwrap();
+            assert_eq!(
+                job_text, body.text,
+                "TextEdit must contain only real visible body characters"
+            );
             let edit_id = egui::Id::new(("markdown_edit", id, 0usize));
-            let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_edit_rect", id)))).unwrap();
+            let rect = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_edit_rect", id))))
+                .unwrap();
             click(&ctx, &mut app, rect.right_bottom() - egui::vec2(1.0, 0.1));
             draw(&ctx, &mut app, vec![]);
-            let cursor = egui::TextEdit::load_state(&ctx, edit_id).unwrap().cursor.char_range().unwrap().primary.index;
-            assert_eq!(cursor, body.text.chars().count(), "bottom-right click must end on the last body row, not a tiny closing-fence row");
+            let cursor = egui::TextEdit::load_state(&ctx, edit_id)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap()
+                .primary
+                .index;
+            assert_eq!(
+                cursor,
+                body.text.chars().count(),
+                "bottom-right click must end on the last body row, not a tiny closing-fence row"
+            );
             // Synthetic clicks share egui's default timestamp and can be
             // interpreted as a double-click word selection. Collapse it before typing.
             let mut state = egui::TextEdit::load_state(&ctx, edit_id).unwrap();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(cursor))));
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(cursor),
+                )));
             state.store(&ctx, edit_id);
             draw(&ctx, &mut app, vec![egui::Event::Text("追加🙂".into())]);
             let mut expected = source.to_owned();
             body.commit(&mut expected, &format!("{}追加🙂", body.text));
-            assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(expected.as_str()));
-            draw(&ctx, &mut app, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            assert_eq!(
+                app.active().unwrap().draft_text.as_deref(),
+                Some(expected.as_str())
+            );
+            draw(
+                &ctx,
+                &mut app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
             let mut entered = source.to_owned();
             body.commit(&mut entered, &format!("{}追加🙂\n", body.text));
-            assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(entered.as_str()));
+            assert_eq!(
+                app.active().unwrap().draft_text.as_deref(),
+                Some(entered.as_str())
+            );
             let job = code_body_edit_job(&body.text, "bash", 15.0, 480.0, &crate::DARK);
             assert!(job.sections.iter().all(|s| s.format.font_id.size >= 9.0 && s.format.color != Color32::TRANSPARENT));
         }
@@ -6604,8 +7700,7 @@ mod tests {
                 .unwrap();
             assert_eq!(section.format.color, egui::Color32::TRANSPARENT);
             assert!(
-                section.format.font_id.size < 0.5
-                    && section.format.line_height == Some(0.1),
+                section.format.font_id.size < 0.5 && section.format.line_height == Some(0.1),
                 "fence rows must not show markers or reserve a blank row"
             );
         }
@@ -6644,27 +7739,61 @@ mod tests {
     #[test]
     fn list_marker_and_text_keep_the_same_vertical_position_when_editing() {
         for size in [12.5, 16.0, 22.0, 28.5] {
-            for source in ["1. first item", "12. first item", "- first item", "1. first item\n   continued line"] {
+            for source in [
+                "1. first item",
+                "12. first item",
+                "- first item",
+                "1. first item\n   continued line",
+            ] {
                 let ctx = egui::Context::default();
                 crate::setup_fonts(&ctx);
                 let mut app = markdown_app();
                 let file = app.active_mut().unwrap();
-                file.draft_text = Some(source.into()); file.sync_draft();
-                file.markdown_mode = Mode::Live; file.editor_state.font_size = size;
-                for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+                file.draft_text = Some(source.into());
+                file.sync_draft();
+                file.markdown_mode = Mode::Live;
+                file.editor_state.font_size = size;
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
                 let before = draw(&ctx, &mut app, vec![]);
-                let marker = if source.starts_with("12.") { "12." } else if source.starts_with('-') { "•" } else { "1." };
-                let mark_before = find_text_where(&before, |text, _| text == marker).unwrap().0;
-                let body_before = find_text_where(&before, |text, _| text.starts_with("first item")).unwrap().0;
+                let marker = if source.starts_with("12.") {
+                    "12."
+                } else if source.starts_with('-') {
+                    "•"
+                } else {
+                    "1."
+                };
+                let mark_before = find_text_where(&before, |text, _| text == marker)
+                    .unwrap()
+                    .0;
+                let body_before =
+                    find_text_where(&before, |text, _| text.starts_with("first item"))
+                        .unwrap()
+                        .0;
                 let id = app.active_id.unwrap();
-                let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, 0usize)))).unwrap();
+                let rect = ctx
+                    .data(|d| {
+                        d.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, 0usize)))
+                    })
+                    .unwrap();
                 click(&ctx, &mut app, rect.center());
-                for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
                 let after = draw(&ctx, &mut app, vec![]);
                 let mark_after = find_text_where(&after, |text, _| text == marker).unwrap().0;
-                let body_after = find_text_where(&after, |text, _| text.contains("first item")).unwrap().0;
-                assert!((mark_before.y - mark_after.y).abs() < 0.1, "{size} {source}: marker {mark_before:?} -> {mark_after:?}");
-                assert!((body_before.y - body_after.y).abs() < 0.1, "{size} {source}: body {body_before:?} -> {body_after:?}");
+                let body_after = find_text_where(&after, |text, _| text.contains("first item"))
+                    .unwrap()
+                    .0;
+                assert!(
+                    (mark_before.y - mark_after.y).abs() < 0.1,
+                    "{size} {source}: marker {mark_before:?} -> {mark_after:?}"
+                );
+                assert!(
+                    (body_before.y - body_after.y).abs() < 0.1,
+                    "{size} {source}: body {body_before:?} -> {body_after:?}"
+                );
             }
         }
     }
@@ -6676,34 +7805,75 @@ mod tests {
         crate::setup_fonts(&ctx);
         let mut app = markdown_app();
         let file = app.active_mut().unwrap();
-        file.draft_text = Some(source.into()); file.sync_draft(); file.markdown_mode = Mode::Live;
-        let image = upload_image(&ctx, "test-heading-image", DecodedImage { rgba: vec![255; 600 * 800 * 4], size: [600, 800] });
-        app.active_mut().unwrap().markdown.images.insert("missing-image.png".into(), image);
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+        file.draft_text = Some(source.into());
+        file.sync_draft();
+        file.markdown_mode = Mode::Live;
+        let image = upload_image(
+            &ctx,
+            "test-heading-image",
+            DecodedImage {
+                rgba: vec![255; 600 * 800 * 4],
+                size: [600, 800],
+            },
+        );
+        app.active_mut()
+            .unwrap()
+            .markdown
+            .images
+            .insert("missing-image.png".into(), image);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
         let id = app.active_id.unwrap();
-        let rect = |start| ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, start)))).unwrap();
+        let rect = |start| {
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, start))))
+                .unwrap()
+        };
         let paragraph = source.find("paragraph").unwrap();
         let heading = source.find("## 打开").unwrap();
         click(&ctx, &mut app, rect(paragraph).center());
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
         click(&ctx, &mut app, rect(heading).center());
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
         let editing = app.active().unwrap().markdown.editing.as_ref().unwrap();
         assert_eq!(editing.range.start, heading);
         assert!(editing.text.starts_with("## 打开app"));
-        let state = egui::TextEdit::load_state(&ctx, egui::Id::new(("markdown_edit", id, heading))).unwrap();
+        let state = egui::TextEdit::load_state(&ctx, egui::Id::new(("markdown_edit", id, heading)))
+            .unwrap();
         assert!(state.cursor.char_range().unwrap().primary.index <= editing.text.chars().count());
         // A zero-length edit on the separator belongs only to that blank
         // block, never also to the preceding heading's end boundary.
         let separator = source.find("\n\n![image]").unwrap() + 1;
         app.active_mut().unwrap().markdown.editing = Some(Editing {
-            range: separator..separator, text: String::new(), focus: true,
-            fresh: true, code: false, cursor: Some(0),
+            range: separator..separator,
+            text: String::new(),
+            focus: true,
+            fresh: true,
+            code: false,
+            cursor: Some(0),
         });
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
         click(&ctx, &mut app, rect(heading).center());
-        for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
-        assert_eq!(app.active().unwrap().markdown.editing.as_ref().unwrap().range.start, heading);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(
+            app.active()
+                .unwrap()
+                .markdown
+                .editing
+                .as_ref()
+                .unwrap()
+                .range
+                .start,
+            heading
+        );
     }
 
     #[test]
@@ -6718,19 +7888,33 @@ mod tests {
                 file.sync_draft();
                 file.markdown_mode = Mode::Live;
                 file.editor_state.font_size = size;
-                for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
                 let id = app.active_id.unwrap();
                 let blocks = parse(source);
                 let blank = blocks.iter().find(|b| b.kind == Kind::Blank).unwrap();
-                let after = blocks.iter().find(|b| &source[b.range.clone()] == "after").unwrap();
-                let rect = |start| ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, start)))).unwrap();
+                let after = blocks
+                    .iter()
+                    .find(|b| &source[b.range.clone()] == "after")
+                    .unwrap();
+                let rect = |start| {
+                    ctx.data(|d| {
+                        d.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", id, start)))
+                    })
+                    .unwrap()
+                };
                 let before = rect(after.range.start);
                 click(&ctx, &mut app, rect(blank.range.start).center());
-                for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, vec![]);
+                }
                 assert!(app.active().unwrap().markdown.editing.is_some());
                 let edited = rect(after.range.start);
-                assert!((edited.top() - before.top()).abs() < 0.5,
-                    "size={size} source={source:?}: before={before:?} edited={edited:?}");
+                assert!(
+                    (edited.top() - before.top()).abs() < 0.5,
+                    "size={size} source={source:?}: before={before:?} edited={edited:?}"
+                );
             }
         }
     }
@@ -6847,46 +8031,84 @@ mod tests {
                 ] {
                     let source = format!("```bash\n{body}\n```\nFollowing paragraph.\n");
                     let ctx = egui::Context::default();
-                    if app_fonts { crate::setup_fonts(&ctx); }
+                    if app_fonts {
+                        crate::setup_fonts(&ctx);
+                    }
                     let mut app = markdown_app();
                     let file = app.active_mut().unwrap();
                     file.draft_text = Some(source);
                     file.sync_draft();
                     file.editor_state.font_size = font_size;
                     file.markdown_mode = Mode::Live;
-                    for _ in 0..3 { draw(&ctx, &mut app, vec![]); }
+                    for _ in 0..3 {
+                        draw(&ctx, &mut app, vec![]);
+                    }
                     let snapshot = |output: &egui::FullOutput| {
-                        let text = output.shapes.iter().find_map(|shape| match &shape.shape {
-                            egui::Shape::Text(text) if text.galley.text() == body => Some(text),
-                            _ => None,
-                        }).expect("code body must be painted as its own text shape");
-                        let baselines: Vec<_> = text.galley.rows.iter().flat_map(|row| {
-                            row.glyphs.iter().map(|glyph| (glyph.chr, text.pos + glyph.pos.to_vec2()))
-                        }).collect();
-                        let vertices: Vec<_> = text.galley.rows.iter().flat_map(|row| {
-                            row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()]
-                                .iter().map(|vertex| text.pos + vertex.pos.to_vec2())
-                        }).collect();
+                        let text = output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.text() == body => Some(text),
+                                _ => None,
+                            })
+                            .expect("code body must be painted as its own text shape");
+                        let baselines: Vec<_> = text
+                            .galley
+                            .rows
+                            .iter()
+                            .flat_map(|row| {
+                                row.glyphs
+                                    .iter()
+                                    .map(|glyph| (glyph.chr, text.pos + glyph.pos.to_vec2()))
+                            })
+                            .collect();
+                        let vertices: Vec<_> = text
+                            .galley
+                            .rows
+                            .iter()
+                            .flat_map(|row| {
+                                row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()]
+                                    .iter()
+                                    .map(|vertex| text.pos + vertex.pos.to_vec2())
+                            })
+                            .collect();
                         (text.pos, baselines, vertices)
                     };
                     let rendered = snapshot(&draw(&ctx, &mut app, vec![]));
                     let id = app.active_id.unwrap();
-                    let rect = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new((
-                        "markdown_code_box", id, 0_usize,
-                    )))).unwrap();
+                    let rect = ctx
+                        .data(|data| {
+                            data.get_temp::<egui::Rect>(egui::Id::new((
+                                "markdown_code_box",
+                                id,
+                                0_usize,
+                            )))
+                        })
+                        .unwrap();
                     click(&ctx, &mut app, rect.left_top() + egui::vec2(20.0, 10.0));
                     assert!(app.active().unwrap().markdown.editing.is_some());
                     for frame in 0..3 {
                         let edited = snapshot(&draw(&ctx, &mut app, vec![]));
-                        let context = format!("fonts={app_fonts}, size={font_size}, frame={frame}, body={body:?}, rendered origin={:?}, edited origin={:?}", rendered.0, edited.0);
+                        let context = format!(
+                            "fonts={app_fonts}, size={font_size}, frame={frame}, body={body:?}, rendered origin={:?}, edited origin={:?}",
+                            rendered.0, edited.0
+                        );
                         assert_eq!(rendered.1.len(), edited.1.len(), "{context}");
-                        for ((before_char, before), (after_char, after)) in rendered.1.iter().zip(&edited.1) {
+                        for ((before_char, before), (after_char, after)) in
+                            rendered.1.iter().zip(&edited.1)
+                        {
                             assert_eq!(before_char, after_char, "{context}");
-                            assert!(before.distance(*after) < 0.05, "glyph {before_char:?}: {before:?} -> {after:?}; {context}");
+                            assert!(
+                                before.distance(*after) < 0.05,
+                                "glyph {before_char:?}: {before:?} -> {after:?}; {context}"
+                            );
                         }
                         assert_eq!(rendered.2.len(), edited.2.len(), "{context}");
                         for (before, after) in rendered.2.iter().zip(&edited.2) {
-                            assert!(before.distance(*after) < 0.05, "painted glyph vertex {before:?} -> {after:?}; {context}");
+                            assert!(
+                                before.distance(*after) < 0.05,
+                                "painted glyph vertex {before:?} -> {after:?}; {context}"
+                            );
                         }
                     }
                 }
@@ -6910,11 +8132,7 @@ mod tests {
         let at = parse(&text)[0].range.start;
         let field = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_code_lang_rect",
-                    file_id,
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_code_lang_rect", file_id, at)))
             })
             .unwrap();
         let output = draw(&ctx, &mut app, vec![]);
@@ -6976,7 +8194,9 @@ mod tests {
             widths.push(rect.width());
         }
         assert!(
-            widths.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.5),
+            widths
+                .windows(2)
+                .all(|pair| (pair[0] - pair[1]).abs() < 0.5),
             "3-5 character labels must share one width, got {widths:?}"
         );
         assert!(
@@ -7002,20 +8222,12 @@ mod tests {
             .start;
         let field = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_code_lang_rect",
-                    file_id,
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_code_lang_rect", file_id, at)))
             })
             .expect("the code block must show a language field");
         let code_box = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_code_box",
-                    file_id,
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_code_box", file_id, at)))
             })
             .expect("the code block must paint its box");
         assert!(
@@ -7061,22 +8273,19 @@ mod tests {
 
         let id = egui::Id::new(("markdown_code_lang", file_id, at));
         let replace = |ctx: &egui::Context, end: usize| {
-            let mut state =
-                egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(end),
-            )));
+            let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(end),
+                )));
             state.store(ctx, id);
             ctx.memory_mut(|memory| memory.request_focus(id));
         };
         replace(&ctx, 4);
         draw(&ctx, &mut app, vec![]);
-        draw(
-            &ctx,
-            &mut app,
-            vec![egui::Event::Text("py".into())],
-        );
+        draw(&ctx, &mut app, vec![egui::Event::Text("py".into())]);
         for _ in 0..2 {
             draw(&ctx, &mut app, vec![]);
         }
@@ -7119,11 +8328,7 @@ mod tests {
             .start;
         let rect = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_block",
-                    file_id,
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_block", file_id, at)))
             })
             .unwrap();
         click(&ctx, &mut app, rect.center());
@@ -7136,10 +8341,12 @@ mod tests {
         );
         let id = egui::Id::new(("markdown_code_lang", file_id, at));
         let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(4),
-        )));
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(4),
+            )));
         state.store(&ctx, id);
         ctx.memory_mut(|memory| memory.request_focus(id));
         draw(&ctx, &mut app, vec![]);
@@ -7171,13 +8378,16 @@ mod tests {
             output = Some(draw_width(&ctx, &mut app, vec![], 1400.0));
         }
         let output = output.unwrap();
-        assert!(find_text_where(&output, |text, _| {
-            matches!(text, "目录" | "Outline" | "Table of contents")
-        }).is_none(), "the outline must contain only heading entries");
-        let (pos, size) = find_text_where(&output, |text, pos| {
-            text == "Section 12" && pos.x > 1100.0
-        })
-        .expect("wide live view must show the right-hand outline");
+        assert!(
+            find_text_where(&output, |text, _| {
+                matches!(text, "目录" | "Outline" | "Table of contents")
+            })
+            .is_none(),
+            "the outline must contain only heading entries"
+        );
+        let (pos, size) =
+            find_text_where(&output, |text, pos| text == "Section 12" && pos.x > 1100.0)
+                .expect("wide live view must show the right-hand outline");
         for _ in 0..2 {
             draw_width(&ctx, &mut app, vec![], 1400.0);
         }
@@ -7187,12 +8397,7 @@ mod tests {
         }
         let file_id = app.active_id.unwrap();
         let offset = ctx
-            .data(|data| {
-                data.get_temp::<f32>(egui::Id::new((
-                    "markdown_live_scroll_y",
-                    file_id,
-                )))
-            })
+            .data(|data| data.get_temp::<f32>(egui::Id::new(("markdown_live_scroll_y", file_id))))
             .unwrap();
         assert!(
             offset > 100.0,
@@ -7201,13 +8406,24 @@ mod tests {
         assert!(app.active().unwrap().markdown.toc_target.is_none());
         let output = draw_width(&ctx, &mut app, vec![], 1400.0);
         let active = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.pos.x > 1100.0
-                && text.galley.job.sections.iter().any(|section| {
-                    section.format.color == crate::DARK.accent
-                }) => Some(text.galley.text()),
+            egui::Shape::Text(text)
+                if text.pos.x > 1100.0
+                    && text
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|section| section.format.color == crate::DARK.accent) =>
+            {
+                Some(text.galley.text())
+            }
             _ => None,
         });
-        assert_eq!(active, Some("Section 12"), "jumped-to heading must become highlighted");
+        assert_eq!(
+            active,
+            Some("Section 12"),
+            "jumped-to heading must become highlighted"
+        );
     }
 
     #[test]
@@ -7216,9 +8432,15 @@ mod tests {
         crate::setup_fonts(&ctx);
         let mut app = markdown_app();
         let source = (0..24)
-            .map(|index| format!("## Section {index}\n\n{}\n\n", format!("Paragraph {index}. ").repeat(40)))
+            .map(|index| {
+                format!(
+                    "## Section {index}\n\n{}\n\n",
+                    format!("Paragraph {index}. ").repeat(40)
+                )
+            })
             .collect::<String>();
-        let headings: Vec<_> = parse(&source).into_iter()
+        let headings: Vec<_> = parse(&source)
+            .into_iter()
             .filter(|block| matches!(block.kind, Kind::Heading(_)))
             .map(|block| block.range.start)
             .collect();
@@ -7226,13 +8448,24 @@ mod tests {
         app.active_mut().unwrap().sync_draft();
         app.active_mut().unwrap().markdown_mode = Mode::Live;
         let highlighted = |output: &egui::FullOutput| {
-            output.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.pos.x > 1100.0
-                    && text.galley.job.sections.iter().any(|section| {
-                        section.format.color == crate::DARK.accent
-                    }) => Some(text.galley.text().to_owned()),
-                _ => None,
-            }).collect::<Vec<_>>()
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.pos.x > 1100.0
+                            && text
+                                .galley
+                                .job
+                                .sections
+                                .iter()
+                                .any(|section| section.format.color == crate::DARK.accent) =>
+                    {
+                        Some(text.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
         for _ in 0..3 {
             draw_width(&ctx, &mut app, vec![], 1400.0);
@@ -7240,29 +8473,41 @@ mod tests {
         let output = draw_width(&ctx, &mut app, vec![], 1400.0);
         assert_eq!(highlighted(&output), vec!["Section 0"]);
         let file_id = app.active_id.unwrap();
-        let viewport = ctx.data(|data| data.get_temp::<egui::Rect>(
-            egui::Id::new(("markdown_live_viewport", file_id)),
-        )).unwrap();
+        let viewport = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_live_viewport", file_id)))
+            })
+            .unwrap();
         for delta in [-600.0, 600.0] {
-            draw_width(&ctx, &mut app, vec![
-                egui::Event::PointerMoved(viewport.center()),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, delta),
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ], 1400.0);
+            draw_width(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(viewport.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, delta),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                1400.0,
+            );
             for _ in 0..12 {
                 draw_width(&ctx, &mut app, vec![], 1400.0);
             }
             let output = draw_width(&ctx, &mut app, vec![], 1400.0);
             let expected = ctx.data(|data| {
-                headings.iter().enumerate().rev().find_map(|(index, at)| {
-                    let rect = data.get_temp::<egui::Rect>(egui::Id::new((
-                        "markdown_block", file_id, *at,
-                    ))).unwrap();
-                    (rect.top() <= viewport.top() + viewport.height() * 0.2).then_some(index)
-                }).unwrap_or(0)
+                headings
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(index, at)| {
+                        let rect = data
+                            .get_temp::<egui::Rect>(egui::Id::new(("markdown_block", file_id, *at)))
+                            .unwrap();
+                        (rect.top() <= viewport.top() + viewport.height() * 0.2).then_some(index)
+                    })
+                    .unwrap_or(0)
             });
             if delta < 0.0 {
                 assert!(expected > 0, "wheel scrolling must reach a later section");
@@ -7278,25 +8523,106 @@ mod tests {
     fn outline_hysteresis_stabilizes_close_headings_and_clicks() {
         let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
         let mut state = OutlineState::default();
-        assert_eq!(state.update(&[(0, 0.0), (1, 110.0), (2, 140.0)], viewport, false, None, false), Some(0));
-        assert_eq!(state.update(&[(0, -20.0), (1, 95.0), (2, 125.0)], viewport, false, None, true), Some(0));
-        assert_eq!(state.update(&[(0, -30.0), (1, 85.0), (2, 115.0)], viewport, false, None, true), Some(1));
+        assert_eq!(
+            state.update(
+                &[(0, 0.0), (1, 110.0), (2, 140.0)],
+                viewport,
+                false,
+                None,
+                false
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            state.update(
+                &[(0, -20.0), (1, 95.0), (2, 125.0)],
+                viewport,
+                false,
+                None,
+                true
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            state.update(
+                &[(0, -30.0), (1, 85.0), (2, 115.0)],
+                viewport,
+                false,
+                None,
+                true
+            ),
+            Some(1)
+        );
         // Reversing a few points around the boundary keeps the current item.
-        assert_eq!(state.update(&[(0, -10.0), (1, 102.0), (2, 132.0)], viewport, false, None, true), Some(1));
-        assert_eq!(state.update(&[(0, 0.0), (1, 120.0), (2, 150.0)], viewport, false, None, true), Some(0));
+        assert_eq!(
+            state.update(
+                &[(0, -10.0), (1, 102.0), (2, 132.0)],
+                viewport,
+                false,
+                None,
+                true
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            state.update(
+                &[(0, 0.0), (1, 120.0), (2, 150.0)],
+                viewport,
+                false,
+                None,
+                true
+            ),
+            Some(0)
+        );
         state.clicked = Some(1);
-        assert_eq!(state.update(&[(0, -300.0), (1, -200.0), (2, 20.0)], viewport, true, None, false), Some(1));
-        assert_eq!(state.update(&[(0, -300.0), (1, -200.0), (2, 20.0)], viewport, true, None, true), Some(2));
-        assert_eq!(state.update(&[(0, -300.0), (1, -200.0), (2, 20.0)], viewport, true, Some(0), false), Some(0));
+        assert_eq!(
+            state.update(
+                &[(0, -300.0), (1, -200.0), (2, 20.0)],
+                viewport,
+                true,
+                None,
+                false
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            state.update(
+                &[(0, -300.0), (1, -200.0), (2, 20.0)],
+                viewport,
+                true,
+                None,
+                true
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            state.update(
+                &[(0, -300.0), (1, -200.0), (2, 20.0)],
+                viewport,
+                true,
+                Some(0),
+                false
+            ),
+            Some(0)
+        );
     }
 
     #[test]
     fn outline_highlights_nested_headings_at_bottom_and_while_editing() {
         let headings = [(0, -100.0), (100, 140.0), (200, 300.0), (300, 800.0)];
         let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
-        assert_eq!(outline_heading_for_view(&headings, viewport, false, None), Some(0));
-        assert_eq!(outline_heading_for_view(&headings, viewport, true, None), Some(200));
-        assert_eq!(outline_heading_for_view(&headings, viewport, true, Some(100)), Some(100));
+        assert_eq!(
+            outline_heading_for_view(&headings, viewport, false, None),
+            Some(0)
+        );
+        assert_eq!(
+            outline_heading_for_view(&headings, viewport, true, None),
+            Some(200)
+        );
+        assert_eq!(
+            outline_heading_for_view(&headings, viewport, true, Some(100)),
+            Some(100)
+        );
         assert_eq!(outline_heading_for_view(&[], viewport, false, None), None);
     }
 
@@ -7319,7 +8645,9 @@ mod tests {
         let file = app.active_mut().unwrap();
         file.draft_text = Some(
             (0..80)
-                .map(|index| format!("## Section {index}\n\nParagraph {index} with **bold** text.\n\n"))
+                .map(|index| {
+                    format!("## Section {index}\n\nParagraph {index} with **bold** text.\n\n")
+                })
                 .collect(),
         );
         file.markdown_mode = Mode::Split;
@@ -7348,7 +8676,10 @@ mod tests {
             );
         }
         let offset = app.active().unwrap().markdown.split_offset;
-        assert!(offset > 0.0, "wheel over the preview must scroll it: {offset}");
+        assert!(
+            offset > 0.0,
+            "wheel over the preview must scroll it: {offset}"
+        );
         // egui animates wheel scrolling over several frames; settle first so
         // the source pane is compared against a stationary preview.
         for _ in 0..20 {
@@ -7360,6 +8691,86 @@ mod tests {
             "source pane must follow the preview: left {left}, shared {}",
             app.active().unwrap().markdown.split_offset
         );
+    }
+
+    #[test]
+    fn live_inline_emphasis_accepts_another_star_at_the_caret() {
+        for source in ["*xxx*", "# *xxx*", "**xxx**"] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut app = markdown_app();
+            let file = app.active_mut().unwrap();
+            file.draft_text = Some(source.into());
+            file.sync_draft();
+            file.markdown_mode = Mode::Live;
+            file.markdown.editing = Some(Editing {
+                range: 0..source.len(),
+                text: source.into(),
+                focus: true,
+                fresh: true,
+                code: false,
+                cursor: Some(source.chars().count()),
+            });
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            draw(&ctx, &mut app, vec![egui::Event::Text("*".into())]);
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(format!("{source}*").as_str()));
+        }
+    }
+
+    #[test]
+    fn live_bold_shortcut_updates_document() {
+        let ctx = egui::Context::default(); crate::setup_fonts(&ctx);
+        let mut app = markdown_app();
+        let source = "中文 sample";
+        let file=app.active_mut().unwrap();
+        file.draft_text=Some(source.into());file.sync_draft();file.markdown_mode=Mode::Live;
+        file.markdown.editing=Some(Editing {range:0..source.len(),text:source.into(),focus:true,fresh:true,code:false,cursor:Some(0)});
+        for _ in 0..3 { draw(&ctx,&mut app,vec![]); }
+        let id=egui::Id::new(("markdown_edit",app.active_id.unwrap(),0usize));
+        let mut state=egui::TextEdit::load_state(&ctx,id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0),egui::text::CCursor::new(2))));state.store(&ctx,id);
+        draw(&ctx,&mut app,vec![egui::Event::Key {key:egui::Key::B,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::COMMAND}]);
+        assert_eq!(app.active().unwrap().draft_text.as_deref(),Some("**中文** sample"));
+    }
+
+    #[test]
+    fn live_heading_parses_inline_styles_and_measures_rendered_text() {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let mut app = markdown_app();
+        let source = "# Title **bold** and *italic* and `code`\n";
+        app.active_mut().unwrap().draft_text = Some(source.into());
+        app.active_mut().unwrap().markdown_mode = Mode::Live;
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(draw(&ctx, &mut app, vec![]));
+        }
+        let galley = output
+            .unwrap()
+            .shapes
+            .into_iter()
+            .find_map(|shape| match shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text() == "Title bold and italic and code" =>
+                {
+                    Some(text.galley)
+                }
+                _ => None,
+            })
+            .expect("heading must remove inline Markdown markers");
+        let bold = galley.job.sections.iter().find(|section| {
+            &galley.job.text[section.byte_range.clone()] == "bold"
+        }).unwrap();
+        assert_eq!(bold.format.font_id.family, FontFamily::Name("bold".into()));
+        assert_eq!(bold.format.font_id.size, heading_font(1, 15.0).size);
+        assert!(galley.job.sections.iter().any(|section| {
+            &galley.job.text[section.byte_range.clone()] == "italic" && section.format.italics
+        }));
     }
 
     #[test]
@@ -7395,8 +8806,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
         let mut app = markdown_app();
-        app.active_mut().unwrap().draft_text =
-            Some("> [!WARNING]\n> 小心 **这个**\n".into());
+        app.active_mut().unwrap().draft_text = Some("> [!WARNING]\n> 小心 **这个**\n".into());
         app.active_mut().unwrap().sync_draft();
         app.active_mut().unwrap().markdown_mode = Mode::Live;
         let mut output = None;
@@ -7428,10 +8838,22 @@ mod tests {
         assert_eq!(done.cursor, 6);
 
         assert!(fence_shortcut("~~~rust ", 8).is_some());
-        assert!(fence_shortcut("``` ", 4).is_some(), "an empty info string is valid");
-        assert!(fence_shortcut("```py", 5).is_none(), "the space confirms completion");
-        assert!(fence_shortcut("text ```py ", 11).is_none(), "only a standalone fence completes");
-        assert!(fence_shortcut("    ```py ", 10).is_none(), "deep indentation is prose");
+        assert!(
+            fence_shortcut("``` ", 4).is_some(),
+            "an empty info string is valid"
+        );
+        assert!(
+            fence_shortcut("```py", 5).is_none(),
+            "the space confirms completion"
+        );
+        assert!(
+            fence_shortcut("text ```py ", 11).is_none(),
+            "only a standalone fence completes"
+        );
+        assert!(
+            fence_shortcut("    ```py ", 10).is_none(),
+            "deep indentation is prose"
+        );
         assert!(
             fence_shortcut("```py\nalready ", 14).is_none(),
             "an existing fenced block must not nest another opener"
@@ -7489,11 +8911,7 @@ mod tests {
         for _ in 0..2 {
             draw(&ctx, &mut app, vec![]);
         }
-        draw(
-            &ctx,
-            &mut app,
-            vec![egui::Event::Text("```py".into())],
-        );
+        draw(&ctx, &mut app, vec![egui::Event::Text("```py".into())]);
         let mut output = None;
         for _ in 0..2 {
             output = Some(draw(&ctx, &mut app, vec![]));
@@ -7506,11 +8924,7 @@ mod tests {
             find_text_where(output.as_ref().unwrap(), |text, _| text == "omega").is_some(),
             "an unfinished fence must not hide the following blocks"
         );
-        draw(
-            &ctx,
-            &mut app,
-            vec![egui::Event::Text(" ".into())],
-        );
+        draw(&ctx, &mut app, vec![egui::Event::Text(" ".into())]);
         for _ in 0..2 {
             draw(&ctx, &mut app, vec![]);
         }
@@ -7525,11 +8939,7 @@ mod tests {
             .expect("the completed block stays in edit mode");
         assert_eq!(editing.range, 6..16, "editing owns just the code block");
 
-        draw(
-            &ctx,
-            &mut app,
-            vec![egui::Event::Text("print(1)".into())],
-        );
+        draw(&ctx, &mut app, vec![egui::Event::Text("print(1)".into())]);
         for _ in 0..2 {
             draw(&ctx, &mut app, vec![]);
         }
@@ -7587,13 +8997,17 @@ mod tests {
             !visible_backticks(output.as_ref().unwrap(), "hello").is_empty(),
             "two unclosed backticks must stay visible while editing"
         );
-        draw(&ctx, &mut app, vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
         let output = draw(&ctx, &mut app, vec![]);
         assert!(
             !visible_backticks(&output, "hello").is_empty(),
@@ -7634,13 +9048,17 @@ mod tests {
         for _ in 0..2 {
             draw(&ctx, &mut app, vec![]);
         }
-        draw(&ctx, &mut app, vec![egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
         for _ in 0..2 {
             draw(&ctx, &mut app, vec![]);
         }
@@ -7711,10 +9129,7 @@ mod tests {
         }
         let header = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_menu_blank_header",
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_blank_header", at)))
             })
             .expect("the context menu must expose insert blank line");
         for pressed in [true, false] {
@@ -7737,10 +9152,7 @@ mod tests {
         }
         let before = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_menu_blank_before",
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_blank_before", at)))
             })
             .expect("the submenu must expose the before command");
         for pressed in [true, false] {
@@ -7765,11 +9177,7 @@ mod tests {
         assert_eq!(text, "\nalpha\n\nomega\n", "{text:?}");
         let editing = app.active().unwrap().markdown.editing.as_ref().unwrap();
         assert_eq!(editing.range, 0..0, "the new blank line is being edited");
-        draw(
-            &ctx,
-            &mut app,
-            vec![egui::Event::Text("new".into())],
-        );
+        draw(&ctx, &mut app, vec![egui::Event::Text("new".into())]);
         for _ in 0..2 {
             draw(&ctx, &mut app, vec![]);
         }
@@ -7826,10 +9234,7 @@ mod tests {
         }
         let header = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_menu_blank_header",
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_blank_header", at)))
             })
             .unwrap();
         for pressed in [true, false] {
@@ -7852,10 +9257,7 @@ mod tests {
         }
         let after = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_menu_blank_after",
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_blank_after", at)))
             })
             .expect("the submenu must expose the after command");
         for pressed in [true, false] {
@@ -7880,11 +9282,7 @@ mod tests {
         assert_eq!(text, "alpha\n\n\nomega\n", "{text:?}");
         let editing = app.active().unwrap().markdown.editing.as_ref().unwrap();
         assert_eq!(editing.range, 6..6);
-        draw(
-            &ctx,
-            &mut app,
-            vec![egui::Event::Text("gap".into())],
-        );
+        draw(&ctx, &mut app, vec![egui::Event::Text("gap".into())]);
         for _ in 0..2 {
             draw(&ctx, &mut app, vec![]);
         }
@@ -7925,10 +9323,7 @@ mod tests {
         draw(&ctx, &mut app, vec![]);
         let edit_rect = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_edit_rect",
-                    file_id,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_edit_rect", file_id)))
             })
             .expect("editing must be active");
         for pressed in [true, false] {
@@ -7951,10 +9346,7 @@ mod tests {
         }
         let header = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_menu_blank_header",
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_blank_header", at)))
             })
             .unwrap();
         for pressed in [true, false] {
@@ -7977,10 +9369,7 @@ mod tests {
         }
         let after = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_menu_blank_after",
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_blank_after", at)))
             })
             .unwrap();
         for pressed in [true, false] {
@@ -8005,11 +9394,7 @@ mod tests {
         assert_eq!(text, "alpha beta\n\n\nomega\n", "{text:?}");
         let editing = app.active().unwrap().markdown.editing.as_ref().unwrap();
         assert_eq!(editing.range, 11..11);
-        draw(
-            &ctx,
-            &mut app,
-            vec![egui::Event::Text("gap".into())],
-        );
+        draw(&ctx, &mut app, vec![egui::Event::Text("gap".into())]);
         for _ in 0..2 {
             draw(&ctx, &mut app, vec![]);
         }
@@ -8025,8 +9410,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
         let mut app = markdown_app();
-        app.active_mut().unwrap().draft_text =
-            Some("```rust\nfn main() {}\n```\nomega\n".into());
+        app.active_mut().unwrap().draft_text = Some("```rust\nfn main() {}\n```\nomega\n".into());
         app.active_mut().unwrap().sync_draft();
         app.active_mut().unwrap().markdown_mode = Mode::Live;
         for _ in 0..3 {
@@ -8052,10 +9436,7 @@ mod tests {
         }
         let edit_rect = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_edit_rect",
-                    file_id,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_edit_rect", file_id)))
             })
             .expect("the code block must be editable");
         for pressed in [true, false] {
@@ -8078,9 +9459,7 @@ mod tests {
         }
         let header = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(
-                    "markdown_menu_blank_header_last",
-                ))
+                data.get_temp::<egui::Rect>(egui::Id::new("markdown_menu_blank_header_last"))
             })
             .expect("the editor context menu must expose insert blank line");
         for pressed in [true, false] {
@@ -8103,9 +9482,7 @@ mod tests {
         }
         let after = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(
-                    "markdown_menu_blank_after_last",
-                ))
+                data.get_temp::<egui::Rect>(egui::Id::new("markdown_menu_blank_after_last"))
             })
             .expect("the submenu must expose the after command");
         for pressed in [true, false] {
@@ -8181,9 +9558,7 @@ mod tests {
             draw(&ctx, &mut app, vec![]);
         }
         let menu = ctx
-            .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_table", at)))
-            })
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_table", at))))
             .expect("the context menu must expose the table command");
         for pressed in [true, false] {
             draw(
@@ -8208,9 +9583,7 @@ mod tests {
             "choosing the table command opens the size picker"
         );
         let insert = ctx
-            .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_table_insert", at)))
-            })
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("markdown_table_insert", at))))
             .expect("the size picker must expose an insert button");
         for pressed in [true, false] {
             draw(
@@ -8285,9 +9658,7 @@ mod tests {
         };
         open_menu(&ctx, &mut app);
         let copy = ctx
-            .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_copy", at)))
-            })
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_copy", at))))
             .expect("the context menu must expose copy");
         let mut output = None;
         for pressed in [true, false] {
@@ -8313,9 +9684,7 @@ mod tests {
         );
         open_menu(&ctx, &mut app);
         let cut = ctx
-            .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_cut", at)))
-            })
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_cut", at))))
             .expect("the context menu must expose cut");
         for pressed in [true, false] {
             draw(
@@ -8387,9 +9756,7 @@ mod tests {
             draw(&ctx, &mut app, vec![]);
         }
         let paste = ctx
-            .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_paste", at)))
-            })
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_paste", at))))
             .expect("the context menu must expose paste");
         let mut output = None;
         for pressed in [true, false] {
@@ -8408,9 +9775,13 @@ mod tests {
             ));
         }
         assert!(
-            output.unwrap().viewport_output.values().any(|viewport| viewport
-                .commands
-                .contains(&egui::ViewportCommand::RequestPaste)),
+            output
+                .unwrap()
+                .viewport_output
+                .values()
+                .any(|viewport| viewport
+                    .commands
+                    .contains(&egui::ViewportCommand::RequestPaste)),
             "paste must ask the platform for clipboard contents"
         );
         assert_eq!(
@@ -8488,10 +9859,7 @@ mod tests {
         draw(&ctx, &mut app, vec![]);
         let edit_rect = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_edit_rect",
-                    file_id,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_edit_rect", file_id)))
             })
             .expect("editing must be active");
         for pressed in [true, false] {
@@ -8513,9 +9881,7 @@ mod tests {
             draw(&ctx, &mut app, vec![]);
         }
         let menu = ctx
-            .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_table", at)))
-            })
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_table", at))))
             .expect("the editor must expose the insert menu");
         for pressed in [true, false] {
             draw(
@@ -8536,9 +9902,7 @@ mod tests {
             draw(&ctx, &mut app, vec![]);
         }
         let insert = ctx
-            .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_table_insert", at)))
-            })
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("markdown_table_insert", at))))
             .expect("the size picker must be open");
         for pressed in [true, false] {
             draw(
@@ -8747,10 +10111,7 @@ mod tests {
         }
         let callout = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_menu_callout_header",
-                    at,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_callout_header", at)))
             })
             .expect("the context menu must expose the callout submenu");
         for pressed in [true, false] {
@@ -8773,11 +10134,7 @@ mod tests {
         }
         let warning = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_menu_callout",
-                    at,
-                    "WARNING",
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_menu_callout", at, "WARNING")))
             })
             .expect("the submenu must list the warning callout");
         for pressed in [true, false] {
@@ -8809,17 +10166,33 @@ mod tests {
         // Compare actual laid-out glyphs (including the CJK fallback), not just
         // TextShape origins: hidden syntax can move the visible run within it.
         fn glyphs(output: &egui::FullOutput, source: &str) -> Vec<(char, egui::Pos2, f32)> {
-            let text = output.shapes.iter().find_map(|shape| {
-                if let egui::Shape::Text(text) = &shape.shape {
-                    (text.galley.text() == source).then_some(text)
-                } else {
-                    None
-                }
-            }).unwrap_or_else(|| panic!("missing heading {source:?}"));
-            text.galley.rows.iter().flat_map(|row| {
-                row.glyphs.iter().filter(|glyph| !glyph.chr.is_whitespace() && glyph.chr != '#')
-                    .map(|glyph| (glyph.chr, text.pos + glyph.pos.to_vec2(), glyph.advance_width))
-            }).collect()
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        (text.galley.text() == source).then_some(text)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| panic!("missing heading {source:?}"));
+            text.galley
+                .rows
+                .iter()
+                .flat_map(|row| {
+                    row.glyphs
+                        .iter()
+                        .filter(|glyph| !glyph.chr.is_whitespace() && glyph.chr != '#')
+                        .map(|glyph| {
+                            (
+                                glyph.chr,
+                                text.pos + glyph.pos.to_vec2(),
+                                glyph.advance_width,
+                            )
+                        })
+                })
+                .collect()
         }
 
         for level in 1..=4 {
@@ -8842,18 +10215,28 @@ mod tests {
                     file.sync_draft();
                     file.markdown_mode = Mode::Live;
                 }
-                for _ in 0..2 { draw(&ctx, &mut app, vec![]); }
+                for _ in 0..2 {
+                    draw(&ctx, &mut app, vec![]);
+                }
                 let output = draw(&ctx, &mut app, vec![]);
                 let before = glyphs(&output, title);
                 let block = parse(&source).remove(0);
                 let file_id = app.active_id.unwrap();
-                let rect = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_block", file_id, block.range.start,
-                )))).unwrap();
+                let rect = ctx
+                    .data(|data| {
+                        data.get_temp::<egui::Rect>(egui::Id::new((
+                            "markdown_block",
+                            file_id,
+                            block.range.start,
+                        )))
+                    })
+                    .unwrap();
                 let left = before.first().unwrap().1.x;
                 let right = before.last().unwrap().1.x + before.last().unwrap().2;
-                assert!(((left + right) * 0.5 - rect.center().x).abs() < 1.0,
-                    "H{level} glyphs must be centered: {left}..{right}, block {rect:?}");
+                assert!(
+                    ((left + right) * 0.5 - rect.center().x).abs() < 1.0,
+                    "H{level} glyphs must be centered: {left}..{right}, block {rect:?}"
+                );
                 // Exercise the actual Live transition as well as glyph layout.
                 click(&ctx, &mut app, rect.center());
                 draw(&ctx, &mut app, vec![]);
@@ -8862,15 +10245,24 @@ mod tests {
                 assert_eq!(before.len(), after.len());
                 for (preview, edit) in before.iter().zip(&after) {
                     assert_eq!(preview.0, edit.0);
-                    assert!((preview.2 - edit.2).abs() < 0.01,
-                        "H{level} {:?} advance jumped: {preview:?} -> {edit:?}", preview.0);
+                    assert!(
+                        (preview.2 - edit.2).abs() < 0.01,
+                        "H{level} {:?} advance jumped: {preview:?} -> {edit:?}",
+                        preview.0
+                    );
                     // Font fallback and pixel snapping differ between OSes.
                     // Allow a subpixel displacement, but still catch the old
                     // half-pixel centering regression at every display scale.
                     let delta_pixels = preview.1.distance(edit.1) * scale;
-                    assert!(delta_pixels < 0.25,
+                    assert!(
+                        delta_pixels < 0.25,
                         "H{level} {:?} position jumped by {delta_pixels:.6}px (scale={scale}, size={font_size}): ({:.6}, {:.6}) -> ({:.6}, {:.6})",
-                        preview.0, preview.1.x, preview.1.y, edit.1.x, edit.1.y);
+                        preview.0,
+                        preview.1.x,
+                        preview.1.y,
+                        edit.1.x,
+                        edit.1.y
+                    );
                 }
             }
         }
@@ -8974,10 +10366,7 @@ mod tests {
         );
         let edit_text = ctx
             .data(|data| {
-                data.get_temp::<String>(egui::Id::new((
-                    "markdown_edit_job_text",
-                    file_id,
-                )))
+                data.get_temp::<String>(egui::Id::new(("markdown_edit_job_text", file_id)))
             })
             .expect("the editing layouter must run");
         assert!(
@@ -9038,10 +10427,7 @@ mod tests {
         draw(&ctx, &mut app, vec![]);
         let edit_rect = ctx
             .data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((
-                    "markdown_edit_rect",
-                    file_id,
-                )))
+                data.get_temp::<egui::Rect>(egui::Id::new(("markdown_edit_rect", file_id)))
             })
             .expect("the editing widget must be laid out");
         assert!(
@@ -9309,13 +10695,24 @@ mod tests {
         // culled. Validate the table's non-wrapping galley independently.
         assert!(lines >= 1, "preview long lines were not measured: {lines}");
         let source = app.active().unwrap().draft_text.as_ref().unwrap();
-        let table = parse(source).into_iter().find(|b| b.kind == Kind::Table).unwrap();
+        let table = parse(source)
+            .into_iter()
+            .find(|b| b.kind == Kind::Table)
+            .unwrap();
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let layout = table_layout(ui, &source[table.range.clone()], cjk, &crate::DARK, None);
+                let layout =
+                    table_layout(ui, &source[table.range.clone()], cjk, &crate::DARK, None);
                 assert_eq!(layout.rows[1][0].galley.rows.len(), 1);
-                let expected = inline_job(long, FontId::proportional(cjk), crate::DARK.text_main,
-                    &crate::DARK, f32::INFINITY, None).text;
+                let expected = inline_job(
+                    long,
+                    FontId::proportional(cjk),
+                    crate::DARK.text_main,
+                    &crate::DARK,
+                    f32::INFINITY,
+                    None,
+                )
+                .text;
                 assert_eq!(layout.rows[1][0].galley.text(), expected);
             });
         });
@@ -9367,9 +10764,7 @@ mod tests {
         }
         let file_id = app.active_id.unwrap();
         let offset = ctx
-            .data(|data| {
-                data.get_temp::<f32>(egui::Id::new(("markdown_live_scroll_y", file_id)))
-            })
+            .data(|data| data.get_temp::<f32>(egui::Id::new(("markdown_live_scroll_y", file_id))))
             .expect("live preview must publish its scroll offset");
         assert!(
             offset > 0.0,
@@ -9466,10 +10861,7 @@ mod tests {
             let file_id = app.active_id.unwrap();
             let viewport = ctx
                 .data(|data| {
-                    data.get_temp::<egui::Rect>(egui::Id::new((
-                        "markdown_live_viewport",
-                        file_id,
-                    )))
+                    data.get_temp::<egui::Rect>(egui::Id::new(("markdown_live_viewport", file_id)))
                 })
                 .expect("live viewport");
             let offset = ctx
@@ -9493,7 +10885,10 @@ mod tests {
                 }
             }
             let needle_y = needle_y.expect("the matched code line must be rendered");
-            assert!(offset > 0.0, "needle {needle_index}: preview must scroll, offset {offset}");
+            assert!(
+                offset > 0.0,
+                "needle {needle_index}: preview must scroll, offset {offset}"
+            );
             assert!(
                 viewport.top() - 1.0 <= needle_y && needle_y <= viewport.bottom() + 1.0,
                 "needle {needle_index}: find must land on the matched line inside a tall \
@@ -9581,8 +10976,7 @@ mod tests {
         let mut app = markdown_app();
         let file = app.active_mut().unwrap();
         file.draft_text = Some(
-            "# Code\n\n```rust\nlet before = 1;\nlet needle = 2;\nlet after = 3;\n```\n"
-                .to_owned(),
+            "# Code\n\n```rust\nlet before = 1;\nlet needle = 2;\nlet after = 3;\n```\n".to_owned(),
         );
         file.sync_draft();
         file.markdown_mode = Mode::Live;
@@ -9682,7 +11076,10 @@ mod tests {
                     for row in &shape.galley.rows {
                         let len: usize = row.glyphs.iter().map(|glyph| glyph.chr.len_utf8()).sum();
                         let row_end = base + len + usize::from(row.ends_with_newline);
-                        if hot.iter().any(|hit| hit.start >= base && hit.start < row_end) {
+                        if hot
+                            .iter()
+                            .any(|hit| hit.start >= base && hit.start < row_end)
+                        {
                             let y = shape.pos.y + row.rect.center().y;
                             assert!(
                                 viewport.top() <= y && y <= viewport.bottom(),
@@ -9701,7 +11098,9 @@ mod tests {
         let (first, first_offset, first_tinted) = observe(&mut app, &ctx, true);
         let first = first.expect("first match");
         assert!(
-            first_tinted.iter().any(|row| row.contains("The needle first")),
+            first_tinted
+                .iter()
+                .any(|row| row.contains("The needle first")),
             "first press must tint the first match, got {first_tinted:?}"
         );
 
@@ -9722,9 +11121,4 @@ mod tests {
             "second press must tint the second match, got {second_tinted:?}"
         );
     }
-
-
-
-
-
 }

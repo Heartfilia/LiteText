@@ -1,7 +1,11 @@
 //! Installation-independent user preferences; never stores document content.
 use crate::{LiteTextApp, recovery};
 use serde::{Deserialize, Serialize};
-use std::{io, path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -20,6 +24,8 @@ struct Preferences {
     tab_close_mode: crate::TabCloseMode,
     #[serde(default)]
     vertical_tabs: bool,
+    #[serde(default)]
+    multiline_tabs: bool,
     undo_limit: usize,
     #[serde(default)]
     minimap_persistent: bool,
@@ -38,31 +44,41 @@ struct Preferences {
     inspector_width: f32,
 }
 
-fn restore_default() -> bool { crate::restore_session_default() }
+fn restore_default() -> bool {
+    crate::restore_session_default()
+}
 
 impl Default for Preferences {
-    fn default() -> Self { Self::capture(&LiteTextApp::default()) }
+    fn default() -> Self {
+        Self::capture(&LiteTextApp::default())
+    }
 }
 
 impl Preferences {
     fn capture(app: &LiteTextApp) -> Self {
         Self {
-            lang: app.lang, workspace_theme: app.workspace_theme.clone(),
+            lang: app.lang,
+            workspace_theme: app.workspace_theme.clone(),
             workspace_font_size: app.workspace_font_size,
             markdown_mode: Some(app.markdown_mode),
             scratch_dir: app.scratch_dir.clone(),
             tab_mode: app.tab_mode,
             tab_close_mode: app.tab_close_mode,
             vertical_tabs: app.vertical_tabs,
+            multiline_tabs: app.multiline_tabs,
             undo_limit: app.undo_limit.clamp(20, 500),
             minimap_persistent: app.minimap_persistent,
             restore_session_on_startup: app.restore_session_on_startup,
             auto_save_seconds: app.auto_save_seconds,
             workspace_font: app.workspace_font.clone(),
-            terminal: app.terminal.clone(), updates: app.updates.clone(),
-            shortcut_keys: app.shortcut_keys.clone(), hex_case_upper: app.hex_upper,
-            dim_zeros: app.dim_zeros, show_ascii: app.show_ascii,
-            show_invisible: app.show_invisible, inspector_width: app.inspector_width,
+            terminal: app.terminal.clone(),
+            updates: app.updates.clone(),
+            shortcut_keys: app.shortcut_keys.clone(),
+            hex_case_upper: app.hex_upper,
+            dim_zeros: app.dim_zeros,
+            show_ascii: app.show_ascii,
+            show_invisible: app.show_invisible,
+            inspector_width: app.inspector_width,
         }
     }
 
@@ -77,6 +93,7 @@ impl Preferences {
         app.tab_mode = self.tab_mode;
         app.tab_close_mode = self.tab_close_mode;
         app.vertical_tabs = self.vertical_tabs;
+        app.multiline_tabs = self.multiline_tabs;
         app.undo_limit = self.undo_limit.clamp(20, 500);
         app.minimap_persistent = self.minimap_persistent;
         app.restore_session_on_startup = self.restore_session_on_startup;
@@ -108,7 +125,9 @@ pub(crate) struct State {
 fn load(path: &Path, app: &mut LiteTextApp) -> io::Result<bool> {
     match std::fs::read(path) {
         Ok(bytes) => {
-            serde_json::from_slice::<Preferences>(&bytes).map_err(io::Error::other)?.apply(app);
+            serde_json::from_slice::<Preferences>(&bytes)
+                .map_err(io::Error::other)?
+                .apply(app);
             Ok(false)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
@@ -119,29 +138,41 @@ fn load(path: &Path, app: &mut LiteTextApp) -> io::Result<bool> {
 impl LiteTextApp {
     fn preferences_path(&self) -> Option<PathBuf> {
         #[cfg(test)]
-        { self.preferences.path_override.clone() }
+        {
+            self.preferences.path_override.clone()
+        }
         #[cfg(not(test))]
-        { eframe::storage_dir("LiteText").map(|p| p.join("preferences.json")) }
+        {
+            eframe::storage_dir("LiteText").map(|p| p.join("preferences.json"))
+        }
     }
 
     pub(crate) fn load_preferences(&mut self) -> io::Result<()> {
-        let result = self.preferences_path().map(|path| load(&path, self)).transpose();
+        let result = self
+            .preferences_path()
+            .map(|path| load(&path, self))
+            .transpose();
         // Even a failed load establishes a baseline. Do not replace unreadable
         // or corrupt data just because the first GUI frame is being rendered.
-        self.preferences.observed = Some(serde_json::to_vec(&Preferences::capture(self)).map_err(io::Error::other)?);
+        self.preferences.observed =
+            Some(serde_json::to_vec(&Preferences::capture(self)).map_err(io::Error::other)?);
         self.preferences.initialize_only = result?.unwrap_or(false);
         self.preferences.pending_since = self.preferences.initialize_only.then(Instant::now);
         Ok(())
     }
 
     pub(crate) fn preferences_repaint_after(&self) -> Option<Duration> {
-        self.preferences.pending_since.map(|since| Duration::from_millis(500).saturating_sub(since.elapsed()))
+        self.preferences
+            .pending_since
+            .map(|since| Duration::from_millis(500).saturating_sub(since.elapsed()))
     }
 
     /// Debounce typing, but flush when closing settings, exiting or installing.
     /// An unchanged live window must not overwrite another window's preferences.
     pub(crate) fn save_preferences(&mut self, force: bool) -> io::Result<()> {
-        let Some(path) = self.preferences_path() else { return Ok(()); };
+        let Some(path) = self.preferences_path() else {
+            return Ok(());
+        };
         let bytes = serde_json::to_vec(&Preferences::capture(self)).map_err(io::Error::other)?;
         if self.preferences.observed.as_ref() != Some(&bytes) {
             self.preferences.observed = Some(bytes.clone());
@@ -153,8 +184,15 @@ impl LiteTextApp {
         {
             // Back off all failures, including lock/read/backup failures.
             self.preferences.pending_since = Some(Instant::now());
-            std::fs::create_dir_all(path.parent().ok_or_else(|| io::Error::other("Missing preferences directory"))?)?;
-            let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            std::fs::create_dir_all(
+                path.parent()
+                    .ok_or_else(|| io::Error::other("Missing preferences directory"))?,
+            )?;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
                 .open(path.with_extension("lock"))?;
             fs2::FileExt::lock_exclusive(&lock)?;
             let previous = match std::fs::read(&path) {
@@ -171,9 +209,16 @@ impl LiteTextApp {
             // Preserve invalid previous settings before replacing them on an
             // explicit edit; an unreadable file is never overwritten.
             if let Some(previous) = previous
-                && serde_json::from_slice::<Preferences>(&previous).is_err() {
-                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-                std::fs::write(path.with_extension(format!("invalid-{stamp}.json")), previous)?;
+                && serde_json::from_slice::<Preferences>(&previous).is_err()
+            {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                std::fs::write(
+                    path.with_extension(format!("invalid-{stamp}.json")),
+                    previous,
+                )?;
             }
             recovery::atomic_write(&path, &bytes)?;
             self.preferences.pending_since = None;
@@ -206,10 +251,14 @@ mod tests {
         first.terminal.custom_path = "/Applications/Otty.app".into();
         first.workspace_font_size = 18.0;
         first.workspace_theme.preset = crate::workspace_theme::Preset::Nord;
-        first.diagnostics_settings = crate::diagnostics::Settings { unlocked: true, enabled: true };
+        first.diagnostics_settings = crate::diagnostics::Settings {
+            unlocked: true,
+            enabled: true,
+        };
         first.updates = serde_json::from_value(serde_json::json!({
             "proxy_enabled": true, "proxy_url": "http://127.0.0.1:7890"
-        })).unwrap();
+        }))
+        .unwrap();
         first.tab_mode = crate::whitespace::TabMode::Spaces4;
         first.tab_close_mode = crate::TabCloseMode::MiddleClick;
         first.markdown_mode = crate::markdown::Mode::Split;
@@ -238,15 +287,23 @@ mod tests {
         assert_eq!(reinstalled.terminal, first.terminal);
         assert_eq!(reinstalled.workspace_font_size, 18.0);
         assert_eq!(reinstalled.tab_close_mode, crate::TabCloseMode::MiddleClick);
-        assert_eq!(reinstalled.workspace_theme.preset, crate::workspace_theme::Preset::Nord);
+        assert_eq!(
+            reinstalled.workspace_theme.preset,
+            crate::workspace_theme::Preset::Nord
+        );
         assert_eq!(reinstalled.markdown_mode, crate::markdown::Mode::Split);
         assert!(!reinstalled.hex_upper);
         assert!(reinstalled.dim_zeros);
         assert!(!reinstalled.show_ascii);
         assert!(reinstalled.show_invisible);
         assert_eq!(reinstalled.inspector_width, 320.0);
-        assert!(!reinstalled.diagnostics_settings.unlocked && !reinstalled.diagnostics_settings.enabled);
-        assert_eq!(serde_json::to_value(Preferences::capture(&reinstalled)).unwrap(), serde_json::to_value(Preferences::capture(&first)).unwrap());
+        assert!(
+            !reinstalled.diagnostics_settings.unlocked && !reinstalled.diagnostics_settings.enabled
+        );
+        assert_eq!(
+            serde_json::to_value(Preferences::capture(&reinstalled)).unwrap(),
+            serde_json::to_value(Preferences::capture(&first)).unwrap()
+        );
         assert!(reinstalled.files.is_empty());
     }
 
@@ -261,7 +318,8 @@ mod tests {
         for enabled in [true, false] {
             app.vertical_tabs = enabled;
             app.save_preferences(true).unwrap();
-            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["vertical_tabs"], enabled);
 
             let mut restored = LiteTextApp::default();
@@ -275,13 +333,15 @@ mod tests {
     #[test]
     fn preview_persistence_defaults_to_auto_hide_and_round_trips() {
         let legacy: Preferences = serde_json::from_str("{}").unwrap();
-        let mut app = LiteTextApp::default(); legacy.apply(&mut app);
+        let mut app = LiteTextApp::default();
+        legacy.apply(&mut app);
         assert!(!app.minimap_persistent);
         for enabled in [true, false] {
             app.minimap_persistent = enabled;
             let bytes = serde_json::to_vec(&Preferences::capture(&app)).unwrap();
             let prefs: Preferences = serde_json::from_slice(&bytes).unwrap();
-            let mut restored = LiteTextApp::default(); prefs.apply(&mut restored);
+            let mut restored = LiteTextApp::default();
+            prefs.apply(&mut restored);
             assert_eq!(restored.minimap_persistent, enabled);
         }
     }
@@ -289,13 +349,15 @@ mod tests {
     #[test]
     fn auto_save_interval_defaults_off_and_round_trips() {
         let legacy: Preferences = serde_json::from_str("{}").unwrap();
-        let mut app = LiteTextApp::default(); legacy.apply(&mut app);
+        let mut app = LiteTextApp::default();
+        legacy.apply(&mut app);
         assert_eq!(app.auto_save_seconds, 0);
         for seconds in [1, 3, 10, 0] {
             app.auto_save_seconds = seconds;
             let bytes = serde_json::to_vec(&Preferences::capture(&app)).unwrap();
             let prefs: Preferences = serde_json::from_slice(&bytes).unwrap();
-            let mut restored = LiteTextApp::default(); prefs.apply(&mut restored);
+            let mut restored = LiteTextApp::default();
+            prefs.apply(&mut restored);
             assert_eq!(restored.auto_save_seconds, seconds);
             assert!(restored.auto_save_state.is_empty());
         }
@@ -304,13 +366,15 @@ mod tests {
     #[test]
     fn startup_restore_defaults_on_for_legacy_settings_and_round_trips() {
         let legacy: Preferences = serde_json::from_str("{}").unwrap();
-        let mut app = LiteTextApp::default(); legacy.apply(&mut app);
+        let mut app = LiteTextApp::default();
+        legacy.apply(&mut app);
         assert!(app.restore_session_on_startup);
         for enabled in [false, true] {
             app.restore_session_on_startup = enabled;
             let bytes = serde_json::to_vec(&Preferences::capture(&app)).unwrap();
             let prefs: Preferences = serde_json::from_slice(&bytes).unwrap();
-            let mut restored = LiteTextApp::default(); prefs.apply(&mut restored);
+            let mut restored = LiteTextApp::default();
+            prefs.apply(&mut restored);
             assert_eq!(restored.restore_session_on_startup, enabled);
         }
     }
@@ -353,17 +417,30 @@ mod tests {
         assert!(legacy_app.undo_limit_input.is_none());
         assert!(legacy_app.undo_limit_error.is_none());
         let legacy: Preferences = serde_json::from_str(r#"{"lang":"en"}"#).unwrap();
-        let mut app = LiteTextApp { undo_limit: 123, ..Default::default() };
+        let mut app = LiteTextApp {
+            undo_limit: 123,
+            ..Default::default()
+        };
         legacy.apply(&mut app);
         assert_eq!(app.undo_limit, 50);
 
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("preferences.json");
         app.preferences.path_override = Some(path.clone());
-        for (value, expected) in [(0, 20), (1, 20), (19, 20), (20, 20), (75, 75), (500, 500), (501, 500), (usize::MAX, 500)] {
+        for (value, expected) in [
+            (0, 20),
+            (1, 20),
+            (19, 20),
+            (20, 20),
+            (75, 75),
+            (500, 500),
+            (501, 500),
+            (usize::MAX, 500),
+        ] {
             app.undo_limit = value;
             app.save_preferences(true).unwrap();
-            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["undo_limit"], expected);
             assert!(saved.get("undo_limit_input").is_none());
             assert!(saved.get("undo_limit_error").is_none());
@@ -372,7 +449,8 @@ mod tests {
             restored.load_preferences().unwrap();
             assert_eq!(restored.undo_limit, expected);
 
-            let prefs: Preferences = serde_json::from_value(serde_json::json!({"undo_limit": value})).unwrap();
+            let prefs: Preferences =
+                serde_json::from_value(serde_json::json!({"undo_limit": value})).unwrap();
             restored.undo_limit_input = Some("unconfirmed".into());
             restored.undo_limit_error = Some("invalid".into());
             prefs.apply(&mut restored);
@@ -392,52 +470,113 @@ mod tests {
         use eframe::egui;
         for lang in [crate::Lang::ZhCn, crate::Lang::En] {
             let ctx = egui::Context::default();
-            let mut app = LiteTextApp { lang, show_settings: true, ..Default::default() };
+            let mut app = LiteTextApp {
+                lang,
+                show_settings: true,
+                ..Default::default()
+            };
             let mut frame = 0;
             let mut draw = |app: &mut LiteTextApp, events| {
                 frame += 1;
-                let _ = ctx.run(egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 800.0))),
-                    time: Some(frame as f64 * 0.05), events, ..Default::default()
-                }, |ctx| app.settings_window(ctx, &crate::DARK));
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(900.0, 800.0),
+                        )),
+                        time: Some(frame as f64 * 0.05),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.settings_window(ctx, &crate::DARK),
+                );
             };
-            for _ in 0..3 { draw(&mut app, vec![]); }
-            assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_input_rect"))).is_some());
-            assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_confirm_rect"))).is_none());
-            app.undo_limit_input = Some("123".into()); draw(&mut app, vec![]);
-            let cancel = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_cancel_rect"))).unwrap().center();
+            for _ in 0..3 {
+                draw(&mut app, vec![]);
+            }
+            assert!(
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_input_rect")))
+                    .is_some()
+            );
+            assert!(
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_confirm_rect")))
+                    .is_none()
+            );
+            app.undo_limit_input = Some("123".into());
+            draw(&mut app, vec![]);
+            let cancel = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_cancel_rect")))
+                .unwrap()
+                .center();
             for pressed in [true, false] {
-                draw(&mut app, vec![egui::Event::PointerMoved(cancel), egui::Event::PointerButton {
-                    pos: cancel, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-                }]);
+                draw(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(cancel),
+                        egui::Event::PointerButton {
+                            pos: cancel,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
             }
             draw(&mut app, vec![]);
             assert_eq!(app.undo_limit_input.as_deref(), Some("50"));
             assert_eq!(app.undo_limit, 50);
-            assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_cancel_rect"))).is_none());
+            assert!(
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_cancel_rect")))
+                    .is_none()
+            );
             for (input, expected, error) in [
-                ("0", 50, true), ("501", 50, true), ("-1", 50, true),
-                ("1.5", 50, true), ("", 50, true), ("abc", 50, true),
+                ("0", 50, true),
+                ("501", 50, true),
+                ("-1", 50, true),
+                ("1.5", 50, true),
+                ("", 50, true),
+                ("abc", 50, true),
                 ("999999999999999999999999999999999999", 50, true),
-                ("1", 50, true), ("19", 50, true), ("20", 20, false), ("500", 500, false), (" 75 ", 75, false),
+                ("1", 50, true),
+                ("19", 50, true),
+                ("20", 20, false),
+                ("500", 500, false),
+                (" 75 ", 75, false),
             ] {
                 let previous = app.undo_limit;
                 app.undo_limit_input = Some(input.into());
                 draw(&mut app, vec![]);
                 assert_eq!(app.undo_limit, previous, "typing must not apply the limit");
-                let pos = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_confirm_rect"))).unwrap().center();
+                let pos = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("undo_limit_confirm_rect")))
+                    .unwrap()
+                    .center();
                 for pressed in [true, false] {
-                    draw(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
-                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-                    }]);
+                    draw(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                    );
                 }
                 assert_eq!(app.undo_limit, expected, "input: {input}");
                 assert_eq!(app.undo_limit_error.is_some(), error, "input: {input}");
                 if error {
                     assert_eq!(app.undo_limit_input.as_deref(), Some(input));
-                    assert_eq!(app.undo_limit_error.as_deref(), Some(if lang == crate::Lang::ZhCn {
-                        "请输入 20 到 500 之间的整数"
-                    } else { "Enter an integer from 20 to 500" }));
+                    assert_eq!(
+                        app.undo_limit_error.as_deref(),
+                        Some(if lang == crate::Lang::ZhCn {
+                            "请输入 20 到 500 之间的整数"
+                        } else {
+                            "Enter an integer from 20 to 500"
+                        })
+                    );
                 }
             }
         }
@@ -469,13 +608,17 @@ mod tests {
         app.load_preferences().unwrap();
         assert_eq!(app.lang, crate::Lang::En);
         assert!(!app.diagnostics_settings.unlocked && !app.diagnostics_settings.enabled);
-        app.diagnostics_settings = crate::diagnostics::Settings { unlocked: true, enabled: true };
+        app.diagnostics_settings = crate::diagnostics::Settings {
+            unlocked: true,
+            enabled: true,
+        };
         app.save_preferences(true).unwrap();
         // Unlocking/recording must not count as a preference edit.
         assert_eq!(std::fs::read(&path).unwrap(), legacy);
         app.workspace_font_size = 18.0;
         app.save_preferences(true).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(saved.get("diagnostics").is_none());
         // Reloading ordinary preferences during the run doesn't hide the entry.
         app.load_preferences().unwrap();
@@ -498,7 +641,10 @@ mod tests {
         assert_eq!(app.markdown_mode, crate::markdown::Mode::Split);
         app.save_preferences(true).unwrap();
         let restored: Preferences = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(serde_json::to_value(restored.updates).unwrap()["proxy_url"], "http://127.0.0.1:7890");
+        assert_eq!(
+            serde_json::to_value(restored.updates).unwrap()["proxy_url"],
+            "http://127.0.0.1:7890"
+        );
         let blocker = temp.path().join("blocked");
         std::fs::write(&blocker, "not a directory").unwrap();
         app.preferences.path_override = Some(blocker.join("preferences.json"));
@@ -520,14 +666,24 @@ mod tests {
         assert!(!path.exists());
         app.save_preferences(true).unwrap();
         let original = std::fs::read(&path).unwrap();
-        assert_eq!(serde_json::from_slice::<Preferences>(&original).unwrap().lang, crate::Lang::En);
+        assert_eq!(
+            serde_json::from_slice::<Preferences>(&original)
+                .unwrap()
+                .lang,
+            crate::Lang::En
+        );
         app.workspace_font_size = 22.0; // status bar / shortcut, outside settings
         app.save_preferences(false).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(app.preferences_repaint_after().is_some());
         app.preferences.pending_since = Some(Instant::now() - Duration::from_secs(1));
         app.save_preferences(false).unwrap();
-        assert_eq!(serde_json::from_slice::<Preferences>(&std::fs::read(&path).unwrap()).unwrap().workspace_font_size, 22.0);
+        assert_eq!(
+            serde_json::from_slice::<Preferences>(&std::fs::read(&path).unwrap())
+                .unwrap()
+                .workspace_font_size,
+            22.0
+        );
         assert!(app.preferences_repaint_after().is_none());
     }
 
@@ -544,10 +700,18 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), invalid);
         app.lang = crate::Lang::En;
         app.save_preferences(true).unwrap();
-        let backup = std::fs::read_dir(temp.path()).unwrap().filter_map(Result::ok)
-            .find(|e| e.file_name().to_string_lossy().contains("invalid-")).unwrap();
+        let backup = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().contains("invalid-"))
+            .unwrap();
         assert_eq!(std::fs::read(backup.path()).unwrap(), invalid);
-        assert_eq!(serde_json::from_slice::<Preferences>(&std::fs::read(&path).unwrap()).unwrap().lang, crate::Lang::En);
+        assert_eq!(
+            serde_json::from_slice::<Preferences>(&std::fs::read(&path).unwrap())
+                .unwrap()
+                .lang,
+            crate::Lang::En
+        );
 
         let unreadable = temp.path().join("directory.json");
         std::fs::create_dir(&unreadable).unwrap();

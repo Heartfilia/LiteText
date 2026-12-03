@@ -17,6 +17,22 @@ git tag v0.1.1
 git push origin v0.1.1
 ```
 
+## 原生启动与功能冒烟
+
+主分支 CI 和 Release 构建都会启动真实二进制，执行 SQL 格式化、Markdown HTML 导出、语言分组、命令面板、多光标移动与源码/动态标签布局检查，再创建原生窗口并绘制至少四帧后退出。Linux 使用 Xvfb；Windows/macOS 使用 runner 的图形会话。Release 使用 release 二进制，主分支 CI 使用 debug 二进制。
+
+入口为 `--litetext-ci-smoke <report.json>`，在初始化用户会话、更新器与恢复逻辑之前分流；只使用临时文档，不读取真实偏好或草稿。运行器 `scripts/smoke_binary.py` 有 90 秒超时，核对版本、提交、OS、架构、帧数及完整检查列表；缺报告或旧报告不视为成功。
+
+每个平台以 `smoke-<平台>-<架构>` artifact 保留 `report.json`、stdout/stderr（失败时同样尝试上传）。这些诊断 artifact 不混入 Release 安装包。冒烟失败会阻止后续发布，但它不是鼠标/键盘自动化，也不证明输入法、系统菜单或真实应用内更新已在目标机器验收；功能的深入回归仍由单元/UI 模拟测试覆盖。
+
+本机运行（使用一个不存在的输出目录）：
+
+```sh
+python3 scripts/smoke_binary.py --binary target/debug/litetext --output /tmp/litetext-smoke-new --version dev --commit local --os macos --arch aarch64
+```
+
+运行会短暂打开一个测试窗口后自动关闭，不启动普通工作区。
+
 ## 用户更新流程
 
 1. 首次安装 Release：macOS 将 DMG 中的 LiteText.app 拖至可写的应用目录；Windows 将 EXE 放在可写的固定目录；Linux 解压 ZIP。

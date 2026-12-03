@@ -7,7 +7,8 @@ use std::ops::Range;
 pub(crate) const THRESHOLD: usize = 256 * 1024;
 
 pub(crate) fn needs_windowing(text: &str) -> bool {
-    text.len() >= THRESHOLD || text.len() > LAYOUT_BYTES && text.split('\n').any(|line| line.len() > LAYOUT_BYTES)
+    text.len() >= THRESHOLD
+        || text.len() > LAYOUT_BYTES && text.split('\n').any(|line| line.len() > LAYOUT_BYTES)
 }
 
 #[derive(Clone, Default)]
@@ -71,11 +72,19 @@ struct ProjectedLine {
     global_byte: usize,
 }
 
-fn project_cursor(cursor: egui::text::CCursorRange, lines: &[ProjectedLine], to_global: bool) -> egui::text::CCursorRange {
+fn project_cursor(
+    cursor: egui::text::CCursorRange,
+    lines: &[ProjectedLine],
+    to_global: bool,
+) -> egui::text::CCursorRange {
     let map = |mut c: egui::text::CCursor| {
         let at = lines.partition_point(|l| if to_global { l.local_char } else { l.global_char } <= c.index).saturating_sub(1);
         if let Some(line) = lines.get(at) {
-            let (from, to) = if to_global { (line.local_char, line.global_char) } else { (line.global_char, line.local_char) };
+            let (from, to) = if to_global {
+                (line.local_char, line.global_char)
+            } else {
+                (line.global_char, line.local_char)
+            };
             c.index = to + c.index.saturating_sub(from);
         }
         c
@@ -132,7 +141,9 @@ pub(crate) fn difference(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
 
 impl State {
     #[cfg(test)]
-    pub(crate) fn wrapping_pending(&self) -> bool { self.wrap_incomplete }
+    pub(crate) fn wrapping_pending(&self) -> bool {
+        self.wrap_incomplete
+    }
     /// Install a worker-built document/index without rescanning the live text.
     /// Keep the existing delta history, with precisely one new undo point.
     pub(crate) fn commit_prepared(&mut self, text: &mut String, mut prepared: PreparedReplacement) {
@@ -158,8 +169,12 @@ impl State {
     /// Import native undo points once when switching renderers; retain bounded
     /// deltas afterwards, not the native editor's full document snapshots.
     pub(crate) fn import_history(
-        &mut self, ctx: &egui::Context, id: u64, text: &str,
-        cursor: Option<egui::text::CCursorRange>, saved: Option<&str>,
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        text: &str,
+        cursor: Option<egui::text::CCursorRange>,
+        saved: Option<&str>,
     ) -> Option<u64> {
         let id = egui::Id::new("draft_editor").with(id);
         let mut native = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -168,7 +183,9 @@ impl State {
         let mut current = (cursor.unwrap_or_default(), text.to_owned());
         let mut points = vec![current.clone()];
         while let Some(previous) = undoer.undo(&current).cloned() {
-            if previous.1 != current.1 { points.push(previous.clone()); }
+            if previous.1 != current.1 {
+                points.push(previous.clone());
+            }
             current = previous;
         }
         points.reverse();
@@ -177,8 +194,16 @@ impl State {
         let mut saved_revision = (saved == Some(working.as_str())).then_some(0);
         for (after, next) in points.into_iter().skip(1) {
             let (old, new) = difference(&working, &next);
-            self.record(&mut working, old, next[new].to_owned(), Some(before), Some(after));
-            if saved == Some(working.as_str()) { saved_revision = Some(self.revision); }
+            self.record(
+                &mut working,
+                old,
+                next[new].to_owned(),
+                Some(before),
+                Some(after),
+            );
+            if saved == Some(working.as_str()) {
+                saved_revision = Some(self.revision);
+            }
             before = after;
         }
         self.index(text);
@@ -219,7 +244,9 @@ impl State {
             edit.cursor_after = Some(cursor);
         }
     }
-    pub(crate) fn tool_cursor(&self) -> Option<egui::text::CCursorRange> { self.cursor }
+    pub(crate) fn tool_cursor(&self) -> Option<egui::text::CCursorRange> {
+        self.cursor
+    }
     fn index(&mut self, text: &str) {
         if self.indexed_len == Some(text.len()) {
             return;
@@ -256,7 +283,10 @@ impl State {
     pub(crate) fn byte_for_char(&self, text: &str, character: usize) -> usize {
         let line = self.line_for_char(character);
         let byte = self.ranges.get(line).map_or(0, |range| range.start);
-        byte + crate::text_tools::byte_at(&text[byte..], character.saturating_sub(self.char_starts.get(line).copied().unwrap_or(0)))
+        byte + crate::text_tools::byte_at(
+            &text[byte..],
+            character.saturating_sub(self.char_starts.get(line).copied().unwrap_or(0)),
+        )
     }
 
     fn global_selection_input(&mut self, text: &mut String, ctx: &egui::Context) -> bool {
@@ -264,47 +294,93 @@ impl State {
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
         let mut retained = Vec::new();
         for event in events {
-            if matches!(&event, egui::Event::Ime(egui::ImeEvent::Disabled)) { self.ime_selection = None; }
-            if matches!(&event, egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if modifiers.matches_exact(egui::Modifiers::COMMAND)) {
-                self.cursor = Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(self.characters)));
+            if matches!(&event, egui::Event::Ime(egui::ImeEvent::Disabled)) {
+                self.ime_selection = None;
+            }
+            if matches!(&event, egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if modifiers.matches_exact(egui::Modifiers::COMMAND))
+            {
+                self.cursor = Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(self.characters),
+                ));
                 continue;
             }
-            if matches!(&event, egui::Event::Ime(egui::ImeEvent::Commit(_))) && self.ime_selection.is_some() {
+            if matches!(&event, egui::Event::Ime(egui::ImeEvent::Commit(_)))
+                && self.ime_selection.is_some()
+            {
                 self.cursor = self.ime_selection.take();
             }
             let cursor = self.cursor.unwrap_or_default();
             if self.layout_limited
-                && let egui::Event::Key { key: egui::Key::Home | egui::Key::End, pressed: true, modifiers, .. } = &event {
+                && let egui::Event::Key {
+                    key: egui::Key::Home | egui::Key::End,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = &event
+            {
                 let line = self.line_for_char(cursor.primary.index);
-                let primary = egui::text::CCursor::new(self.char_starts[line] + if matches!(&event, egui::Event::Key { key: egui::Key::End, .. }) { text[self.ranges[line].clone()].chars().count() } else { 0 });
-                self.cursor = Some(egui::text::CCursorRange::two(if modifiers.shift { cursor.secondary } else { primary }, primary));
+                let primary = egui::text::CCursor::new(
+                    self.char_starts[line]
+                        + if matches!(
+                            &event,
+                            egui::Event::Key {
+                                key: egui::Key::End,
+                                ..
+                            }
+                        ) {
+                            text[self.ranges[line].clone()].chars().count()
+                        } else {
+                            0
+                        },
+                );
+                self.cursor = Some(egui::text::CCursorRange::two(
+                    if modifiers.shift {
+                        cursor.secondary
+                    } else {
+                        primary
+                    },
+                    primary,
+                ));
                 self.invalidate_window();
                 continue;
             }
             // A bounded local selection remains native. Wider selections are
             // document state, never a request to lay out all selected text.
-            if cursor.primary.index.abs_diff(cursor.secondary.index) < 4096
-                && !self.layout_limited {
+            if cursor.primary.index.abs_diff(cursor.secondary.index) < 4096 && !self.layout_limited
+            {
                 retained.push(event);
                 continue;
             }
             let mut first_character = cursor.primary.index.min(cursor.secondary.index);
             let mut last_character = cursor.primary.index.max(cursor.secondary.index);
             let empty = first_character == last_character;
-            if empty && self.layout_limited && matches!(&event, egui::Event::Copy | egui::Event::Cut) {
+            if empty
+                && self.layout_limited
+                && matches!(&event, egui::Event::Copy | egui::Event::Cut)
+            {
                 let line = self.line_for_char(first_character);
                 let start = self.ranges[line].start;
-                let end = self.ranges.get(line + 1).map_or(text.len(), |range| range.start);
+                let end = self
+                    .ranges
+                    .get(line + 1)
+                    .map_or(text.len(), |range| range.start);
                 ctx.copy_text(text[start..end].to_owned());
                 if matches!(event, egui::Event::Cut) {
-                    let after = egui::text::CCursorRange::one(egui::text::CCursor::new(self.char_starts[line]));
+                    let after = egui::text::CCursorRange::one(egui::text::CCursor::new(
+                        self.char_starts[line],
+                    ));
                     self.record(text, start..end, String::new(), Some(cursor), Some(after));
                     self.cursor = Some(after);
                     changed = true;
                 }
                 continue;
             }
-            if empty && let egui::Event::Key { key, pressed: true, .. } = &event {
+            if empty
+                && let egui::Event::Key {
+                    key, pressed: true, ..
+                } = &event
+            {
                 match key {
                     egui::Key::Backspace => first_character = first_character.saturating_sub(1),
                     egui::Key::Delete => last_character = (last_character + 1).min(self.characters),
@@ -314,46 +390,108 @@ impl State {
             let start = self.byte_for_char(text, first_character);
             let end = self.byte_for_char(text, last_character);
             let inserted = match &event {
-                egui::Event::Copy => { ctx.copy_text(text[start..end].to_owned()); continue; }
-                egui::Event::Cut => { ctx.copy_text(text[start..end].to_owned()); Some(String::new()) }
+                egui::Event::Copy => {
+                    ctx.copy_text(text[start..end].to_owned());
+                    continue;
+                }
+                egui::Event::Cut => {
+                    ctx.copy_text(text[start..end].to_owned());
+                    Some(String::new())
+                }
                 egui::Event::Text(value) | egui::Event::Paste(value) => Some(value.clone()),
                 egui::Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_)) => {
                     self.ime_selection = Some(cursor);
                     continue;
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(value)) => Some(value.clone()),
-                egui::Event::Ime(egui::ImeEvent::Disabled) => { self.ime_selection = None; continue; }
-                egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. } => Some(String::new()),
-                egui::Event::Key { key, pressed: true, modifiers, .. }
-                    if matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::Home | egui::Key::End | egui::Key::PageUp | egui::Key::PageDown | egui::Key::Escape) => {
+                egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                    self.ime_selection = None;
+                    continue;
+                }
+                egui::Event::Key {
+                    key: egui::Key::Backspace | egui::Key::Delete,
+                    pressed: true,
+                    ..
+                } => Some(String::new()),
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if matches!(
+                    key,
+                    egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                        | egui::Key::Home
+                        | egui::Key::End
+                        | egui::Key::PageUp
+                        | egui::Key::PageDown
+                        | egui::Key::Escape
+                ) =>
+                {
                     let mut primary = cursor.primary.index;
                     let line = self.line_for_char(primary);
                     let line_start = self.char_starts[line];
                     let line_end = line_start + text[self.ranges[line].clone()].chars().count();
                     primary = match key {
-                        egui::Key::ArrowLeft => if modifiers.shift || empty { primary.saturating_sub(1) } else { cursor.primary.index.min(cursor.secondary.index) },
-                        egui::Key::ArrowRight => if modifiers.shift || empty { (primary + 1).min(self.characters) } else { cursor.primary.index.max(cursor.secondary.index) },
+                        egui::Key::ArrowLeft => {
+                            if modifiers.shift || empty {
+                                primary.saturating_sub(1)
+                            } else {
+                                cursor.primary.index.min(cursor.secondary.index)
+                            }
+                        }
+                        egui::Key::ArrowRight => {
+                            if modifiers.shift || empty {
+                                (primary + 1).min(self.characters)
+                            } else {
+                                cursor.primary.index.max(cursor.secondary.index)
+                            }
+                        }
                         egui::Key::Home => line_start,
                         egui::Key::End => line_end,
                         egui::Key::Escape => primary,
                         _ => {
-                            let step = if matches!(key, egui::Key::PageUp | egui::Key::PageDown) { 20 } else { 1 };
-                            let target = if matches!(key, egui::Key::ArrowUp | egui::Key::PageUp) { line.saturating_sub(step) } else { (line + step).min(self.ranges.len() - 1) };
-                            self.char_starts[target] + (primary - line_start).min(text[self.ranges[target].clone()].chars().count())
+                            let step = if matches!(key, egui::Key::PageUp | egui::Key::PageDown) {
+                                20
+                            } else {
+                                1
+                            };
+                            let target = if matches!(key, egui::Key::ArrowUp | egui::Key::PageUp) {
+                                line.saturating_sub(step)
+                            } else {
+                                (line + step).min(self.ranges.len() - 1)
+                            };
+                            self.char_starts[target]
+                                + (primary - line_start)
+                                    .min(text[self.ranges[target].clone()].chars().count())
                         }
                     };
-                    self.cursor = Some(egui::text::CCursorRange::two(if modifiers.shift && *key != egui::Key::Escape { cursor.secondary } else { egui::text::CCursor::new(primary) }, egui::text::CCursor::new(primary)));
+                    self.cursor = Some(egui::text::CCursorRange::two(
+                        if modifiers.shift && *key != egui::Key::Escape {
+                            cursor.secondary
+                        } else {
+                            egui::text::CCursor::new(primary)
+                        },
+                        egui::text::CCursor::new(primary),
+                    ));
                     self.invalidate_window();
                     continue;
                 }
                 _ => None,
             };
             if let Some(inserted) = inserted {
-                let after = egui::text::CCursorRange::one(egui::text::CCursor::new(first_character + inserted.chars().count()));
+                let after = egui::text::CCursorRange::one(egui::text::CCursor::new(
+                    first_character + inserted.chars().count(),
+                ));
                 self.record(text, start..end, inserted, Some(cursor), Some(after));
                 self.cursor = Some(after);
                 changed = true;
-            } else { retained.push(event); }
+            } else {
+                retained.push(event);
+            }
         }
         ctx.input_mut(|i| i.events = retained);
         changed
@@ -393,10 +531,18 @@ impl State {
         let local_end = (range.end + 1).min(text.len());
         // Counts only inspect bytes; the context need not be a UTF-8 boundary.
         let previous = local_start.checked_sub(1).map(|at| text.as_bytes()[at]);
-        let old_counts = crate::line_endings::Counts::from_bytes(text.as_bytes()[local_start..local_end].iter().copied(), previous);
+        let old_counts = crate::line_endings::Counts::from_bytes(
+            text.as_bytes()[local_start..local_end].iter().copied(),
+            previous,
+        );
         let new_counts = crate::line_endings::Counts::from_bytes(
-            text.as_bytes()[local_start..range.start].iter().copied()
-                .chain(replacement.bytes()).chain(text.as_bytes()[range.end..local_end].iter().copied()), previous);
+            text.as_bytes()[local_start..range.start]
+                .iter()
+                .copied()
+                .chain(replacement.bytes())
+                .chain(text.as_bytes()[range.end..local_end].iter().copied()),
+            previous,
+        );
         self.newlines.lf = self.newlines.lf + new_counts.lf - old_counts.lf;
         self.newlines.crlf = self.newlines.crlf + new_counts.crlf - old_counts.crlf;
         text.replace_range(range, replacement);
@@ -484,7 +630,15 @@ impl State {
             .iter()
             .map(|e| e.removed.len() + e.inserted.len())
             .sum();
-        while self.undo.len() > 1 && (size > HISTORY_BYTES || self.undo.len() > if self.undo_limit == 0 { crate::undo_settings::DEFAULT } else { self.undo_limit }) {
+        while self.undo.len() > 1
+            && (size > HISTORY_BYTES
+                || self.undo.len()
+                    > if self.undo_limit == 0 {
+                        crate::undo_settings::DEFAULT
+                    } else {
+                        self.undo_limit
+                    })
+        {
             let removed = self.undo.remove(0);
             size -= removed.removed.len() + removed.inserted.len();
         }
@@ -528,7 +682,11 @@ impl State {
                 encoding.map_or((0, 0), |e| e.legacy_metrics(text));
         }
     }
-    pub(crate) fn install_encoding_metrics(&mut self, encoding: crate::recovery::Encoding, metrics: (usize, usize)) {
+    pub(crate) fn install_encoding_metrics(
+        &mut self,
+        encoding: crate::recovery::Encoding,
+        metrics: (usize, usize),
+    ) {
         self.metrics_encoding = encoding.is_legacy().then_some(encoding);
         (self.legacy_bytes, self.legacy_invalid) = metrics;
     }
@@ -603,7 +761,10 @@ impl State {
         self.fold_generation = None;
         self.wrap_incomplete = deferred;
         self.wrap_key = (!deferred).then_some(key);
-        if deferred { ui.ctx().request_repaint_after(std::time::Duration::from_millis(16)); }
+        if deferred {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     fn fold_index(&mut self, folds: &crate::json_plugin::Folds) {
@@ -632,8 +793,11 @@ pub(crate) struct PreparedReplacement {
 }
 
 pub(crate) fn prepare_replacement(
-    source: &str, range: Range<usize>, inserted: String,
-    cursor: egui::text::CCursorRange, encoding: crate::recovery::Encoding,
+    source: &str,
+    range: Range<usize>,
+    inserted: String,
+    cursor: egui::text::CCursorRange,
+    encoding: crate::recovery::Encoding,
 ) -> PreparedReplacement {
     let _timing = crate::timing::phase("batch.output_and_index");
     let mut text = String::with_capacity(source.len() - range.len() + inserted.len());
@@ -643,10 +807,19 @@ pub(crate) fn prepare_replacement(
     let mut state = State::default();
     state.prepare_loaded(&text);
     state.set_encoding(&text, encoding);
-    PreparedReplacement { text, state, edit: Edit {
-        start: range.start, removed: source[range].to_owned(), inserted,
-        before: 0, after: 0, cursor_before: None, cursor_after: Some(cursor),
-    } }
+    PreparedReplacement {
+        text,
+        state,
+        edit: Edit {
+            start: range.start,
+            removed: source[range].to_owned(),
+            inserted,
+            before: 0,
+            after: 0,
+            cursor_before: None,
+            cursor_after: Some(cursor),
+        },
+    }
 }
 
 fn shift_cursor(cursor: egui::text::CCursorRange, delta: isize) -> egui::text::CCursorRange {
@@ -676,7 +849,11 @@ pub(crate) fn show(
         state.large.redo.drain(..excess);
     }
     let id = egui::Id::new("large_editor").with(file_id);
-    if ui.is_enabled() { state.line_ending.remap_enter(ui.ctx(), id, &mut state.composing, text, state.large.cursor); }
+    if ui.is_enabled() {
+        state
+            .line_ending
+            .remap_enter(ui.ctx(), id, &mut state.composing, text, state.large.cursor);
+    }
     let fold_selection = state
         .folds
         .prepare_input(ui, state.pending_selection.is_some(), id);
@@ -699,11 +876,16 @@ pub(crate) fn show(
         .painter()
         .layout_no_wrap("0000000000".to_owned(), font.clone(), pal.text_main);
     let digit_w = probe.rows[0].glyphs[1].pos.x - probe.rows[0].glyphs[0].pos.x;
-    let number_probe = ui.painter().layout_no_wrap("0000000000".to_owned(), gutter_font.clone(), pal.text_faint);
-    let number_digit_w = number_probe.rows[0].glyphs[1].pos.x - number_probe.rows[0].glyphs[0].pos.x;
+    let number_probe =
+        ui.painter()
+            .layout_no_wrap("0000000000".to_owned(), gutter_font.clone(), pal.text_faint);
+    let number_digit_w =
+        number_probe.rows[0].glyphs[1].pos.x - number_probe.rows[0].glyphs[0].pos.x;
     state.large.index(text);
     let long_lines = state.large.max_columns > LONG_LINE_COLUMNS;
-    if long_lines { tools.wrap = false; }
+    if long_lines {
+        tools.wrap = false;
+    }
     if long_lines || state.large.wrap_incomplete {
         let zh = t.encoding_binary == "二进制";
         ui.add(egui::Label::new(egui::RichText::new(if long_lines {
@@ -717,9 +899,18 @@ pub(crate) fn show(
         .update(&state.large.fingerprints, state.large.revision);
     let count = state.large.ranges.len();
     let number_w = editor::gutter_number_width(count, number_digit_w);
-    let wrap_reserve = if state.minimap_enabled && state.minimap_persistent { crate::minimap::WIDTH } else { 0.0 };
-    let wrap_width =
-        (bounds.width() - number_w - fold_w - 38.0 - if tools.whitespace { 12.0 } else { 0.0 } - wrap_reserve).max(24.0);
+    let wrap_reserve = if state.minimap_enabled && state.minimap_persistent {
+        crate::minimap::WIDTH
+    } else {
+        0.0
+    };
+    let wrap_width = (bounds.width()
+        - number_w
+        - fold_w
+        - 38.0
+        - if tools.whitespace { 12.0 } else { 0.0 }
+        - wrap_reserve)
+        .max(24.0);
     state
         .large
         .visual_index(ui, text, &font, pal, wrap_width, tools.wrap);
@@ -732,8 +923,7 @@ pub(crate) fn show(
         bounds.min,
         egui::pos2(bounds.left() + gutter_w, bounds.bottom()),
     );
-    ui.painter()
-        .rect_filled(gutter, 0.0, gutter_bg);
+    ui.painter().rect_filled(gutter, 0.0, gutter_bg);
     let mut changed = false;
     // Document-level undo remains valid even after the visible text window moves.
     if ui.is_enabled() && ui.memory(|m| m.has_focus(id)) {
@@ -762,22 +952,37 @@ pub(crate) fn show(
     // Whole-document navigation must not be delegated to the viewport fragment.
     if ui.is_enabled() && ui.memory(|m| m.has_focus(id)) {
         let mut moves = Vec::new();
-        ui.input_mut(|i| i.events.retain(|event| {
-            if let egui::Event::Key { key, pressed: true, modifiers, .. } = event {
-                let end = match key {
-                    egui::Key::Home if modifiers.ctrl && !modifiers.alt => Some(false),
-                    egui::Key::End if modifiers.ctrl && !modifiers.alt => Some(true),
-                    egui::Key::ArrowUp if modifiers.command && !modifiers.alt => Some(false),
-                    egui::Key::ArrowDown if modifiers.command && !modifiers.alt => Some(true),
-                    _ => None,
-                };
-                if let Some(end) = end { moves.push((end, modifiers.shift)); return false; }
-            }
-            true
-        }));
+        ui.input_mut(|i| {
+            i.events.retain(|event| {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    let end = match key {
+                        egui::Key::Home if modifiers.ctrl && !modifiers.alt => Some(false),
+                        egui::Key::End if modifiers.ctrl && !modifiers.alt => Some(true),
+                        egui::Key::ArrowUp if modifiers.command && !modifiers.alt => Some(false),
+                        egui::Key::ArrowDown if modifiers.command && !modifiers.alt => Some(true),
+                        _ => None,
+                    };
+                    if let Some(end) = end {
+                        moves.push((end, modifiers.shift));
+                        return false;
+                    }
+                }
+                true
+            })
+        });
         for (end, extend) in moves {
             let primary = egui::text::CCursor::new(if end { state.large.characters } else { 0 });
-            let secondary = if extend { state.large.cursor.unwrap_or_default().secondary } else { primary };
+            let secondary = if extend {
+                state.large.cursor.unwrap_or_default().secondary
+            } else {
+                primary
+            };
             let cursor = egui::text::CCursorRange::two(secondary, primary);
             state.large.cursor = Some(cursor);
             state.pending_selection = Some(secondary.index..primary.index);
@@ -790,7 +995,9 @@ pub(crate) fn show(
     let folds = state.folds.clone();
     if ui.is_enabled() && ui.memory(|m| m.has_focus(id)) {
         changed |= state.large.global_selection_input(text, ui.ctx());
-        state.large.visual_index(ui, text, &font, pal, wrap_width, tools.wrap);
+        state
+            .large
+            .visual_index(ui, text, &font, pal, wrap_width, tools.wrap);
         state.large.fold_index(&folds);
     }
     let reveal = state.pending_selection.is_some() && !fold_selection;
@@ -803,7 +1010,8 @@ pub(crate) fn show(
         if !fold_selection {
             let line = state.large.line_for_char(range.end);
             let scroll_id = ui.make_persistent_id(egui::Id::new(("draft_scroll", file_id)));
-            let mut scroll = egui::scroll_area::State::load(ui.ctx(), scroll_id).unwrap_or_default();
+            let mut scroll =
+                egui::scroll_area::State::load(ui.ctx(), scroll_id).unwrap_or_default();
             scroll.offset.y =
                 state.large.visual_starts.get(line).copied().unwrap_or(line) as f32 * row_height;
             scroll.store(ui.ctx(), scroll_id);
@@ -1644,51 +1852,141 @@ pub(crate) fn show(
                 ui.ctx().request_repaint();
             }
         });
-    let mut scroll_output = editor::finish_fold_scroll(ui.ctx(), scroll_output, depth_offset.or((fold_pointer || fold_selection).then_some(viewport_offset)));
+    let mut scroll_output = editor::finish_fold_scroll(
+        ui.ctx(),
+        scroll_output,
+        depth_offset.or((fold_pointer || fold_selection).then_some(viewport_offset)),
+    );
     if state.minimap_enabled {
         let cache_key = egui::Id::new(("large_minimap_revision", file_id));
-        let revision = (state.large.revision, state.large.fold_generation, state.large.visual_width,
-            state.large.window_lines.start, pal.text_main, pal.bg_window,
-            state.tools.workspace.as_ref().map(|render| render.colors.keyword));
-        if changed || ui.ctx().data(|d| d.get_temp::<(u64,Option<u64>,Option<u32>,usize,egui::Color32,egui::Color32,Option<egui::Color32>)>(cache_key)) != Some(revision) {
-            state.minimap.invalidate(); ui.ctx().data_mut(|d| d.insert_temp(cache_key, revision));
+        let revision = (
+            state.large.revision,
+            state.large.fold_generation,
+            state.large.visual_width,
+            state.large.window_lines.start,
+            pal.text_main,
+            pal.bg_window,
+            state
+                .tools
+                .workspace
+                .as_ref()
+                .map(|render| render.colors.keyword),
+        );
+        if changed
+            || ui.ctx().data(|d| {
+                d.get_temp::<(
+                    u64,
+                    Option<u64>,
+                    Option<u32>,
+                    usize,
+                    egui::Color32,
+                    egui::Color32,
+                    Option<egui::Color32>,
+                )>(cache_key)
+            }) != Some(revision)
+        {
+            state.minimap.invalidate();
+            ui.ctx().data_mut(|d| d.insert_temp(cache_key, revision));
         }
         let viewport = scroll_output.inner_rect;
         let mut rect = egui::Rect::from_min_max(
-            egui::pos2((viewport.right() - crate::minimap::WIDTH).max(gutter.right() + 8.0), viewport.top()), viewport.max);
-        if let Some(find) = ui.ctx().data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("find_overlay_rect", file_id))))
+            egui::pos2(
+                (viewport.right() - crate::minimap::WIDTH).max(gutter.right() + 8.0),
+                viewport.top(),
+            ),
+            viewport.max,
+        );
+        if let Some(find) = ui
+            .ctx()
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("find_overlay_rect", file_id))))
             .filter(|_| tools.find_open)
-            && rect.intersects(find) { rect.min.y = rect.min.y.max(find.bottom() + 4.0); }
-        let visual_total = state.large.visual_starts.last().copied().unwrap_or(0).max(1);
+            && rect.intersects(find)
+        {
+            rect.min.y = rect.min.y.max(find.bottom() + 4.0);
+        }
+        let visual_total = state
+            .large
+            .visual_starts
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .max(1);
         state.minimap.narrow_trigger = tools.wrap;
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("text_minimap", file_id)).with("persistent"), state.minimap_persistent));
-        if let Some(y) = state.minimap.show(ui, egui::Id::new(("text_minimap", file_id)), rect,
-            visual_total, scroll_output.state.offset.y, scroll_output.content_size.y, viewport.height(), pal,
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(("text_minimap", file_id)).with("persistent"),
+                state.minimap_persistent,
+            )
+        });
+        if let Some(y) = state.minimap.show(
+            ui,
+            egui::Id::new(("text_minimap", file_id)),
+            rect,
+            visual_total,
+            scroll_output.state.offset.y,
+            scroll_output.content_size.y,
+            viewport.height(),
+            pal,
             |visual| {
                 if let Some((first, galley)) = &minimap_galley
                     && let Some(index) = visual.checked_sub(*first)
                     && index < 160
-                    && let Some(row) = galley.rows.iter().filter(|row| row.rect.height() >= 1.0).nth(index)
-                { return crate::minimap::MiniLine::from_glyphs(row, &galley.job, pal.text_main); }
-                let line = state.large.visible_lines.partition_point(|&line| state.large.visual_starts[line] <= visual)
+                    && let Some(row) = galley
+                        .rows
+                        .iter()
+                        .filter(|row| row.rect.height() >= 1.0)
+                        .nth(index)
+                {
+                    return crate::minimap::MiniLine::from_glyphs(row, &galley.job, pal.text_main);
+                }
+                let line = state
+                    .large
+                    .visible_lines
+                    .partition_point(|&line| state.large.visual_starts[line] <= visual)
                     .saturating_sub(1);
-                let Some(&logical) = state.large.visible_lines.get(line) else { return crate::minimap::MiniLine::default(); };
+                let Some(&logical) = state.large.visible_lines.get(line) else {
+                    return crate::minimap::MiniLine::default();
+                };
                 let range = &state.large.ranges[logical];
-                crate::minimap::MiniLine::from_chars(text[range.clone()].char_indices().map(|(offset, ch)| {
-                    if tools.marks.iter().any(|mark| mark.color == crate::text_tools::CONCEAL
-                        && mark.range.contains(&(range.start + offset))) { '▪' } else { ch }
-                }))
-            }) {
+                crate::minimap::MiniLine::from_chars(text[range.clone()].char_indices().map(
+                    |(offset, ch)| {
+                        if tools.marks.iter().any(|mark| {
+                            mark.color == crate::text_tools::CONCEAL
+                                && mark.range.contains(&(range.start + offset))
+                        }) {
+                            '▪'
+                        } else {
+                            ch
+                        }
+                    },
+                ))
+            },
+        ) {
             let x = scroll_output.state.offset.x;
             scroll_output.state = egui::scroll_area::State::default();
-            scroll_output.state.offset = egui::vec2(x, y); scroll_output.state.store(ui.ctx(), scroll_output.id);
+            scroll_output.state.offset = egui::vec2(x, y);
+            scroll_output.state.store(ui.ctx(), scroll_output.id);
             ui.ctx().request_repaint();
         }
     }
     #[cfg(test)]
-    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("editor_scroll_geometry", file_id)), (scroll_output.id, scroll_output.state.offset, scroll_output.inner_rect)));
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("editor_scroll_geometry", file_id)),
+            (
+                scroll_output.id,
+                scroll_output.state.offset,
+                scroll_output.inner_rect,
+            ),
+        )
+    });
     #[cfg(test)]
-    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("editor_content_geometry", file_id)), (gutter, scroll_output.content_size)));
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("editor_content_geometry", file_id)),
+            (gutter, scroll_output.content_size),
+        )
+    });
     #[cfg(not(test))]
     let _ = scroll_output;
     if let Some(selection) = line_action {
@@ -1743,19 +2041,35 @@ mod tests {
     #[test]
     fn sliced_wrapping_eventually_has_exact_rows_and_never_caches_placeholders() {
         let ctx = egui::Context::default();
-        let text: String = (0..2000).map(|line| format!("{line} {}\n", "value ".repeat(line % 24 + 1))).collect();
+        let text: String = (0..2000)
+            .map(|line| format!("{line} {}\n", "value ".repeat(line % 24 + 1)))
+            .collect();
         let mut state = State::default();
         state.prepare_loaded(&text);
         for _ in 0..400 {
             let _ = ctx.run(Default::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| state.visual_index(ui, &text, &FontId::monospace(13.5), &crate::DARK, 250.0, true));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    state.visual_index(
+                        ui,
+                        &text,
+                        &FontId::monospace(13.5),
+                        &crate::DARK,
+                        250.0,
+                        true,
+                    )
+                });
             });
-            if !state.wrap_incomplete { break; }
+            if !state.wrap_incomplete {
+                break;
+            }
             assert!(state.wrap_key.is_none());
         }
         assert!(!state.wrap_incomplete);
         assert!(state.visual_rows.iter().all(|rows| *rows > 0));
-        assert_eq!(state.visual_starts.last().copied(), Some(state.visual_rows.iter().sum()));
+        assert_eq!(
+            state.visual_starts.last().copied(),
+            Some(state.visual_rows.iter().sum())
+        );
         assert!(state.visual_rows.iter().any(|rows| *rows > 1));
     }
 
@@ -1763,15 +2077,23 @@ mod tests {
     fn incremental_newline_counts_match_full_scan_through_crlf_boundary_edits_and_undo() {
         for source in ["\r\n\n中🙂\r\nend", "\n\r\nx\n", "", "abc\r"] {
             for start in 0..=source.len() {
-                if !source.is_char_boundary(start) { continue; }
+                if !source.is_char_boundary(start) {
+                    continue;
+                }
                 for end in start..=source.len() {
-                    if !source.is_char_boundary(end) { continue; }
+                    if !source.is_char_boundary(end) {
+                        continue;
+                    }
                     for inserted in ["", "\r", "\n", "\r\n", "中🙂\n"] {
                         let mut text = source.to_owned();
                         let mut state = State::default();
                         state.index(&text);
                         state.record(&mut text, start..end, inserted.into(), None, None);
-                        assert_eq!(state.newlines, crate::line_endings::Counts::of(&text), "{source:?} {start}..{end} {inserted:?}");
+                        assert_eq!(
+                            state.newlines,
+                            crate::line_endings::Counts::of(&text),
+                            "{source:?} {start}..{end} {inserted:?}"
+                        );
                         state.undo(&mut text, false);
                         assert_eq!(text, source);
                         assert_eq!(state.newlines, crate::line_endings::Counts::of(source));
@@ -2032,7 +2354,10 @@ mod tests {
     fn incremental_index_matches_full_scan_for_unicode_crlf_and_line_merges() {
         let original = "中文🙂\r\n\nabc\tdef\r\n末尾\r".repeat(12);
         let mut text = original.clone();
-        let mut state = State { undo_limit: 500, ..Default::default() };
+        let mut state = State {
+            undo_limit: 500,
+            ..Default::default()
+        };
         state.index(&text);
         let mut seed = 42u64;
         for i in 0..300 {
@@ -2069,17 +2394,28 @@ mod tests {
     #[test]
     fn configurable_large_history_limits_records() {
         let mut text = "abc".to_owned();
-        let mut state = State { undo_limit: 3, ..Default::default() }; state.index(&text);
-        for _ in 0..10 { state.record(&mut text, 0..0, "x".into(), None, None); }
+        let mut state = State {
+            undo_limit: 3,
+            ..Default::default()
+        };
+        state.index(&text);
+        for _ in 0..10 {
+            state.record(&mut text, 0..0, "x".into(), None, None);
+        }
         assert_eq!(state.undo.len(), 3);
-        for _ in 0..3 { assert!(state.undo(&mut text, false)); }
+        for _ in 0..3 {
+            assert!(state.undo(&mut text, false));
+        }
         assert!(!state.undo(&mut text, false));
     }
 
     #[test]
     fn delta_history_does_not_retain_full_documents_and_branch_revisions_are_unique() {
         let mut text = "line 中文🙂\r\n".repeat(100_000);
-        let mut state = State { undo_limit: 100, ..Default::default() };
+        let mut state = State {
+            undo_limit: 100,
+            ..Default::default()
+        };
         state.index(&text);
         for i in 0..100 {
             state.record(&mut text, i..i, "x".to_owned(), None, None);

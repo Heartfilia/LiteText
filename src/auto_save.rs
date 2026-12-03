@@ -10,7 +10,8 @@ impl crate::LiteTextApp {
             self.auto_save_state.clear();
             return;
         }
-        if self.reload_task.is_some() || self.pending_save.is_some() || self.pending_close.is_some() {
+        if self.reload_task.is_some() || self.pending_save.is_some() || self.pending_close.is_some()
+        {
             return;
         }
         let delay = Duration::from_secs(u64::from(self.auto_save_seconds));
@@ -90,7 +91,9 @@ mod tests {
         let ctx = egui::Context::default();
         let (_dir, mut app, id, path) = fixture(0);
         text_tools::replace_range(app.active_mut().unwrap(), &ctx, 0..0, "edit ".into());
-        for _ in 0..5 { app.auto_save_tick(&ctx); }
+        for _ in 0..5 {
+            app.auto_save_tick(&ctx);
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
         assert!(app.active().unwrap().has_unsaved_changes());
         assert!(app.auto_save_state.is_empty());
@@ -103,9 +106,19 @@ mod tests {
         let (_dir, mut app, id, path) = fixture(3);
         text_tools::replace_range(app.active_mut().unwrap(), &ctx, 0..0, "edit ".into());
         app.auto_save_tick(&ctx);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original", "first tick only records idleness");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "original",
+            "first tick only records idleness"
+        );
         let signature = app.auto_save_state[&id].0;
-        app.auto_save_state.insert(id, (signature, std::time::Instant::now() - std::time::Duration::from_secs(4)));
+        app.auto_save_state.insert(
+            id,
+            (
+                signature,
+                std::time::Instant::now() - std::time::Duration::from_secs(4),
+            ),
+        );
         app.auto_save_tick(&ctx);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "edit original");
         assert!(!app.active().unwrap().has_unsaved_changes());
@@ -114,9 +127,18 @@ mod tests {
         app.new_document();
         let draft = app.active_id.unwrap();
         text_tools::replace_range(app.active_mut().unwrap(), &ctx, 0..0, "draft".into());
-        app.auto_save_state.insert(draft, (0, std::time::Instant::now() - std::time::Duration::from_secs(9)));
+        app.auto_save_state.insert(
+            draft,
+            (
+                0,
+                std::time::Instant::now() - std::time::Duration::from_secs(9),
+            ),
+        );
         app.auto_save_tick(&ctx);
-        assert!(app.save_failure.is_none(), "untitled drafts must not open a Save-As dialog");
+        assert!(
+            app.save_failure.is_none(),
+            "untitled drafts must not open a Save-As dialog"
+        );
         assert!(app.active().unwrap().has_unsaved_changes());
     }
 }
