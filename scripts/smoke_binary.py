@@ -37,9 +37,17 @@ def main():
     # Every invocation uses a fresh report path; reject stale evidence.
     if report.exists():
         raise SystemExit("Report already exists; use a new output directory")
-    with (output / "stdout.log").open("wb") as stdout, (output / "stderr.log").open("wb") as stderr:
-        subprocess.run([str(pathlib.Path(args.binary).resolve()), "--litetext-ci-smoke", str(report)],
-                       stdout=stdout, stderr=stderr, timeout=90, check=True)
+    try:
+        with (output / "stdout.log").open("wb") as stdout, (output / "stderr.log").open("wb") as stderr:
+            subprocess.run([str(pathlib.Path(args.binary).resolve()), "--litetext-ci-smoke", str(report)],
+                           stdout=stdout, stderr=stderr, timeout=90, check=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        for name in ("stderr.log", "stdout.log", "report.json"):
+            path = output / name
+            if path.is_file():
+                print(f"--- {name} ---", flush=True)
+                print(path.read_text(encoding="utf-8", errors="replace")[-24000:], flush=True)
+        raise
     validate(json.loads(report.read_text(encoding="utf-8")), args.version, args.commit, args.os, args.arch)
     print(f"Native smoke passed: {args.os}/{args.arch} {args.version} {args.commit}")
 
