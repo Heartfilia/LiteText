@@ -1179,12 +1179,12 @@ fn shortcut_row(
     }
     if conflict.is_some() {
         ui.painter().rect_stroke(
-            binding_rect.expand(5.0), 8.0,
-            egui::Stroke::new(5.0, pal.danger.gamma_multiply(0.18)), egui::StrokeKind::Outside,
+            binding_rect.expand(5.0_f32), 8.0_f32,
+            egui::Stroke::new(5.0_f32, pal.danger.gamma_multiply(0.18)), egui::StrokeKind::Outside,
         );
         ui.painter().rect_stroke(
-            binding_rect.expand(4.0), 7.0,
-            egui::Stroke::new(2.0, pal.danger), egui::StrokeKind::Outside,
+            binding_rect.expand(4.0_f32), 7.0_f32,
+            egui::Stroke::new(2.0_f32, pal.danger), egui::StrokeKind::Outside,
         );
     }
     for (index, (key, width)) in keys.iter().zip(widths).enumerate() {
