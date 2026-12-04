@@ -1955,6 +1955,19 @@ pub(crate) fn paint_whitespace(
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "manual long-line coordinate benchmark"]
+    fn benchmark_long_line_byte_offsets() {
+        for (name, unit) in [("JSON", "{\"key\":123,\"value\":\"abcdef\"}"), ("Log", "2026-12-04 INFO request_id=123 status=200 "), ("SQL", "SELECT id, name FROM events WHERE id = 123; ")] {
+            let text=unit.repeat(1024*1024/unit.len()+1);
+            let positions=[text.len()/4,text.len()/2,text.len()-1];
+            let start=std::time::Instant::now();
+            let mut checksum=0usize;
+            for _ in 0..400 {for &pos in &positions {checksum^=std::hint::black_box(byte_at(std::hint::black_box(&text),std::hint::black_box(pos)));}}
+            eprintln!("long-line {name}: bytes={} lookups=1200 elapsed_ms={:.3} checksum={checksum}",text.len(),start.elapsed().as_secs_f64()*1000.0);
+        }
+    }
+
+    #[test]
     fn jump_line_expands_folds_and_handles_trailing_empty_line() {
         for large in [false, true] {
             let ctx = egui::Context::default();

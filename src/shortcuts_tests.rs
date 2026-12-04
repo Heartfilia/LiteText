@@ -363,6 +363,7 @@ fn keycaps_use_keyboard_symbols_but_keep_enter_and_delete_names() {
                         action,
                         Some(action.binding_for(mac)),
                         false,
+                        None,
                         Lang::ZhCn,
                         &crate::DARK,
                     );
@@ -875,6 +876,7 @@ fn custom_bindings_record_conflicts_cancel_and_survive_serialization() {
     assert_eq!(app.shortcut_recording, Some(Action::Save));
     run(&mut app, vec![key(Action::Open)]);
     assert!(app.shortcut_error.is_some());
+    assert_eq!(app.shortcut_conflict, Some((Action::Save,Action::Open)));
     assert_eq!(app.shortcut_recording, Some(Action::Save));
     let binding = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
     run(
@@ -888,6 +890,7 @@ fn custom_bindings_record_conflicts_cancel_and_survive_serialization() {
         }],
     );
     assert!(app.shortcut_recording.is_none());
+    assert!(app.shortcut_conflict.is_none());
     assert_eq!(app.shortcut_keys.binding(Action::Save), Some(binding));
     let restored: LiteTextApp =
         serde_json::from_str(&serde_json::to_string(&app).unwrap()).unwrap();

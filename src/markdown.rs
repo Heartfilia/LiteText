@@ -2751,12 +2751,14 @@ fn apply_format_shortcut(
     pending: &mut Option<(Range<usize>, String)>, block: &Range<usize>, changed: &mut bool,
 ) {
     if ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Ime(_)))) { return; }
-    let markers = ui.input_mut(|input| {
-        for (key, left, right) in [(egui::Key::B, "**", "**"), (egui::Key::I, "*", "*"),
-            (egui::Key::Backtick, "`", "`"), (egui::Key::K, "[", "](https://)")] {
-            if input.consume_key(egui::Modifiers::COMMAND, key) { return Some((left,right)); }
-        }
-        None
+    use crate::shortcuts::{Action, context_binding, take_binding};
+    let markers = [
+        (Action::MarkdownBold, "**", "**"),
+        (Action::MarkdownItalic, "*", "*"),
+        (Action::MarkdownCode, "`", "`"),
+        (Action::MarkdownLink, "[", "](https://)"),
+    ].into_iter().find_map(|(action, left, right)| {
+        take_binding(ui.ctx(), context_binding(ui.ctx(), action)).then_some((left, right))
     });
     let Some((left,right)) = markers else { return; };
     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -5842,6 +5844,50 @@ mod tests {
         let range=egui::TextEdit::load_state(&ctx,id).unwrap().cursor.char_range().unwrap();
         assert_eq!(range.primary.index.min(range.secondary.index),2);
         assert_eq!(range.primary.index.max(range.secondary.index),4);
+    }
+
+    #[test]
+    fn configured_markdown_shortcuts_honor_remap_unbind_exact_modifiers_and_ime() {
+        use crate::shortcuts::{Action, Keymap};
+        for (action, expected) in [
+            (Action::MarkdownBold, "**text**"),
+            (Action::MarkdownItalic, "*text*"),
+            (Action::MarkdownCode, "`text`"),
+            (Action::MarkdownLink, "[text](https://)"),
+        ] {
+            for (custom, key, modifiers, ime, should_change) in [
+                (true, egui::Key::F8, egui::Modifiers::ALT, false, true),
+                (true, action.binding().logical_key, egui::Modifiers::COMMAND, false, false),
+                (false, action.binding().logical_key, egui::Modifiers::COMMAND, false, false),
+                (true, egui::Key::F8, egui::Modifiers::ALT | egui::Modifiers::SHIFT, false, false),
+                (true, egui::Key::F8, egui::Modifiers::ALT, true, false),
+            ] {
+                let ctx = egui::Context::default();
+                let binding = if custom { serde_json::to_value(egui::KeyboardShortcut::new(egui::Modifiers::ALT, egui::Key::F8)).unwrap() }
+                    else { serde_json::Value::Null };
+                let mut overrides = serde_json::Map::new();
+                overrides.insert(serde_json::to_value(action).unwrap().as_str().unwrap().to_owned(), binding);
+                let keymap: Keymap = serde_json::from_value(serde_json::json!({"overrides": overrides})).unwrap();
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("app_shortcut_keymap"), keymap));
+                let id = egui::Id::new("custom_format_shortcut");
+                let mut state = egui::text_edit::TextEditState::default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0), egui::text::CCursor::new(4))));
+                state.store(&ctx, id);
+                let mut text = "text".to_owned();
+                let mut pending = None;
+                let mut changed = false;
+                let mut events = vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+                if ime { events.push(egui::Event::Ime(egui::ImeEvent::Enabled)); }
+                let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        apply_format_shortcut(ui, id, &mut text, &mut pending, &(0..4), &mut changed);
+                    });
+                });
+                assert_eq!(changed, should_change, "{action:?}, {key:?}, {modifiers:?}, ime={ime}");
+                assert_eq!(text, if should_change { expected } else { "text" });
+            }
+        }
     }
 
     #[test]

@@ -283,6 +283,22 @@ impl State {
     pub(crate) fn byte_for_char(&self, text: &str, character: usize) -> usize {
         let line = self.line_for_char(character);
         let byte = self.ranges.get(line).map_or(0, |range| range.start);
+        let next_byte = self.ranges.get(line + 1).map_or(text.len(), |range| range.start);
+        let first_char = self.char_starts.get(line).copied().unwrap_or(0);
+        let next_char = self.char_starts.get(line + 1).copied().unwrap_or(self.characters);
+        // Equal UTF-8 byte and scalar counts prove this indexed line is ASCII.
+        // No repeated is_ascii scan and no O(line length) nth() near its end.
+        if next_byte - byte == next_char - first_char {
+            return byte + character.saturating_sub(first_char).min(next_byte - byte);
+        }
+        let local = character.saturating_sub(first_char);
+        if local > (next_char - first_char) / 2 {
+            let remaining = next_char.saturating_sub(character);
+            return if remaining == 0 { next_byte } else {
+                text[byte..next_byte].char_indices().rev().nth(remaining - 1)
+                    .map_or(byte, |(at, _)| byte + at)
+            };
+        }
         byte + crate::text_tools::byte_at(
             &text[byte..],
             character.saturating_sub(self.char_starts.get(line).copied().unwrap_or(0)),
@@ -2036,6 +2052,27 @@ pub(crate) fn show(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn indexed_coordinates_match_unicode_reference_before_and_after_edit(){
+        for original in ["abc\r\ndef\n", "中文abc🙂\r\néx\n", "", "ascii", "\t中文 end"] {
+            let mut state=super::State::default();let mut text=original.to_owned();state.index(&text);
+            for i in 0..=text.chars().count(){assert_eq!(state.byte_for_char(&text,i),crate::text_tools::byte_at(&text,i),"{original:?} {i}");}
+            state.replace(&mut text,0..0,"前🙂");
+            for i in 0..=text.chars().count(){assert_eq!(state.byte_for_char(&text,i),crate::text_tools::byte_at(&text,i));}
+        }
+    }
+
+    #[test]
+    #[ignore = "manual long-line coordinate benchmark"]
+    fn benchmark_indexed_long_line_offsets(){
+        for(name,unit)in [("JSON","{\"key\":123,\"value\":\"abcdef\"}"),("Log","2026-12-04 INFO request_id=123 status=200 "),("SQL","SELECT id, name FROM events WHERE id = 123; ")] {
+            let text=unit.repeat(1024*1024/unit.len()+1);let mut state=super::State::default();state.index(&text);
+            let positions=[text.len()/4,text.len()/2,text.len()-1];let start=std::time::Instant::now();let mut checksum=0usize;
+            for _ in 0..400 {for &pos in &positions{checksum^=std::hint::black_box(state.byte_for_char(std::hint::black_box(&text),std::hint::black_box(pos)));}}
+            eprintln!("indexed-long-line {name}: bytes={} lookups=1200 elapsed_ms={:.3} checksum={checksum}",text.len(),start.elapsed().as_secs_f64()*1000.0);
+        }
+    }
+
     use super::*;
 
     #[test]

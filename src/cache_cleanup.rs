@@ -39,8 +39,12 @@ fn references(app:&Path)->Result<HashSet<PathBuf>,String>{
         let data=match fs::read(&path){Ok(d)=>d,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>continue,Err(e)=>return Err(e.to_string())};
         if data.len()>64*1024*1024{return Err("Session too large to verify; retained".into());}
         let v:serde_json::Value=serde_json::from_slice(&data).map_err(|_|format!("损坏的会话，已保留全部项目 / Malformed session: {}",path.display()))?;
-        if v.get("version").and_then(|v|v.as_u64())!=Some(2){return Err("旧版或未知会话格式，无法完整核查 / Unsupported session schema".into());}
-        crate::recovery::load(&path).map_err(|e|e.to_string())?;
+        let version=v.get("version").and_then(|v|v.as_u64());
+        let session=crate::recovery::load(&path).map_err(|e|format!("无法核查会话 / Cannot verify session {}: {e}",path.display()))?;
+        // Retirement writes empty v1 sessions too. Validate with the canonical
+        // reader before accepting emptiness; never infer it from missing fields.
+        if version==Some(1) && session.as_ref().is_some_and(|s|!s.has_files()){continue;}
+        if version!=Some(2){return Err(format!("旧版会话仍有恢复内容，无法完整核查 / Unsupported populated session: {} (version {:?})",path.display(),version));}
         // v1-style named scratch references cannot be safely resolved across
         // historical custom roots, even when carried in a v2 compatibility file.
         for field in ["scratch_meta","scratch_pinned"]{
@@ -66,7 +70,12 @@ fn guard(root:&Path,app:&Path)->Result<Guard,String>{
     no_links(root)?;no_links(app)?;
     let me=crate::new_window::window_key();
     no_links(&app.join("windows.lock"))?;
-    let registry=crate::new_window::registry_lock(app).map_err(|e|e.to_string())?;
+    // Cleanup is optional: unlike startup it must never wait indefinitely for
+    // window membership. Report contention so the page can re-enable actions.
+    fs::create_dir_all(app).map_err(|e|e.to_string())?;
+    let registry=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(app.join("windows.lock")).map_err(|e|e.to_string())?;
+    registry.try_lock_exclusive().map_err(|_|"窗口登记正在使用，请稍后重试 / Window registry busy; retry later")?;
     let windows=app.join("windows");no_links(&windows)?;
     if windows.is_dir(){for entry in fs::read_dir(&windows).map_err(|e|e.to_string())?{
         let entry=entry.map_err(|e|e.to_string())?;no_links(&entry.path())?;no_links(&entry.path().join("window.lock"))?;
@@ -154,6 +163,110 @@ fn quarantine_at(root:&Path,app:&Path,selected:&[PathBuf],protected:&[PathBuf])-
     }
     Ok(batch.display().to_string())
 }
+#[derive(Clone,Debug)]
+pub(crate) struct RestoreItem {pub batch:String,pub relative:PathBuf,pub bytes:u64}
+#[derive(serde::Deserialize)]
+struct Manifest {version:u32,root:PathBuf,items:Vec<ManifestItem>}
+#[derive(serde::Deserialize)]
+struct ManifestItem {relative:PathBuf,bytes:u64}
+fn read_manifest(root:&Path,batch:&str)->Result<(PathBuf,Manifest),String>{
+    if !batch.starts_with("batch-") || Path::new(batch).components().count()!=1 {return Err("Invalid batch name".into());}
+    let directory=root.join(".litetext-quarantine").join(batch);no_links(&directory)?;
+    let path=directory.join("manifest.json");no_links(&path)?;
+    if fs::metadata(&path).map_err(|e|e.to_string())?.len()>4*1024*1024{return Err("Manifest too large".into());}
+    let manifest:Manifest=serde_json::from_slice(&fs::read(path).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    if manifest.version!=1 || crate::linkage::resolved(&manifest.root)!=crate::linkage::resolved(root){return Err("Manifest root or version mismatch".into());}
+    for item in &manifest.items {
+        if item.relative.as_os_str().is_empty() || item.relative.components().any(|c|!matches!(c,std::path::Component::Normal(_))){return Err("Invalid manifest relative path".into());}
+        let parts:Vec<_>=item.relative.components().collect();
+        let name=item.relative.file_name().and_then(|n|n.to_str()).ok_or("Invalid manifest name")?;
+        let target=name.strip_prefix('.').and_then(|s|s.strip_suffix(".litetext-lock"));
+        let known=if parts.len()==1 {target.is_some_and(|s|crate::scratch::untitled_number(s).is_some())}
+            else {parts.first().is_some_and(|p|p.as_os_str()=="edits") && (parts.len()==2 || parts.len()==3 && parts[1].as_os_str().to_str().is_some_and(namespace)) && edit_name(target.unwrap_or(name))};
+        if !known{return Err("Unknown manifest file kind; retained".into());}
+    }
+    Ok((directory,manifest))
+}
+pub(crate) fn restore_items(root:&Path)->Result<Vec<RestoreItem>,String>{
+    let quarantine=root.join(".litetext-quarantine");no_links(&quarantine)?;
+    if !quarantine.exists(){return Ok(Vec::new());}
+    let mut out=Vec::new();
+    for entry in fs::read_dir(quarantine).map_err(|e|e.to_string())?.take(1000){
+        let entry=entry.map_err(|e|e.to_string())?;
+        let batch=entry.file_name().to_string_lossy().to_string();
+        if !batch.starts_with("batch-"){continue;}
+        let (directory,manifest)=read_manifest(root,&batch)?;
+        for item in manifest.items {
+            let source=directory.join(&item.relative);no_links(&source)?;
+            if source.is_file(){out.push(RestoreItem{batch:batch.clone(),relative:item.relative,bytes:item.bytes});}
+        }
+    }
+    out.sort_by(|a,b|b.batch.cmp(&a.batch).then(a.relative.cmp(&b.relative)));Ok(out)
+}
+pub(crate) fn delete_selected(root:&Path,items:&[(String,PathBuf)])->Result<String,String>{
+    delete_at(root,&app_root()?,items)
+}
+fn delete_at(root:&Path,app:&Path,items:&[(String,PathBuf)])->Result<String,String>{
+    let _guard=guard(root,app)?;
+    if items.is_empty(){return Err("No files selected".into());}
+    let mut paths=std::collections::HashSet::new();
+    for(batch,rel)in items{
+        let(directory,manifest)=read_manifest(root,batch)?;
+        let item=manifest.items.iter().find(|item|&item.relative==rel).ok_or("Item missing from manifest")?;
+        let path=directory.join(rel);no_links(&path)?;
+        let meta=fs::symlink_metadata(&path).map_err(|e|e.to_string())?;
+        if !meta.is_file()||meta.len()!=item.bytes{return Err("Quarantine item changed; deletion refused".into());}
+        let absolute=fs::canonicalize(&path).map_err(|e|e.to_string())?;
+        let boundary=fs::canonicalize(&directory).map_err(|e|e.to_string())?;
+        if !absolute.starts_with(&boundary){return Err("Invalid deletion boundary".into());}
+        paths.insert(absolute);
+    }
+    let mut count=0;
+    for path in paths{fs::remove_file(&path).map_err(|e|format!("Deleted {count}; stopped: {e}"))?;count+=1;}
+    Ok(format!("已永久删除 {count} 项隔离副本 / Permanently deleted {count} quarantined files"))
+}
+pub(crate) fn restore_selected(root:&Path,items:&[(String,PathBuf)],protected:&[PathBuf])->Result<String,String>{
+    restore_at(root,&app_root()?,items,protected)
+}
+fn restore_at(root:&Path,app:&Path,items:&[(String,PathBuf)],protected:&[PathBuf])->Result<String,String>{
+    use std::io::Write;
+    let _guard=guard(root,app)?;
+    if items.is_empty(){return Err("No files selected".into());}
+    let protected:HashSet<_>=protected.iter().map(|p|crate::linkage::resolved(p)).collect();
+    let mut plan=Vec::new();let mut destinations=HashSet::new();let mut locks=Vec::new();
+    for (batch,rel) in items {
+        let (directory,manifest)=read_manifest(root,batch)?;
+        let item=manifest.items.iter().find(|i|&i.relative==rel).ok_or("Item missing from manifest")?;
+        let source=directory.join(rel);let target=root.join(rel);no_links(&source)?;no_links(&target)?;
+        if !destinations.insert(target.clone()) || protected.contains(&crate::linkage::resolved(&target)) || target.try_exists().map_err(|e|e.to_string())? {return Err(format!("目标已存在或正在使用，未覆盖 / Destination exists or in use: {}",rel.display()));}
+        let meta=fs::metadata(&source).map_err(|e|e.to_string())?;
+        if !meta.is_file()||meta.len()!=item.bytes{return Err("Quarantine item changed; retained".into());}
+        // All normal owners use the claim gate. Probe any already-existing
+        // sidecar without creating extra lock files for a restored lock itself.
+        if target.file_name().and_then(|s|s.to_str()).is_some_and(|name|name.ends_with(".litetext-lock")) {
+            let name=target.file_name().and_then(|s|s.to_str()).unwrap();
+            let original=target.with_file_name(name.strip_prefix('.').and_then(|s|s.strip_suffix(".litetext-lock")).ok_or("Invalid lock name")?);
+            no_links(&original)?;
+            if original.try_exists().map_err(|e|e.to_string())? || protected.contains(&crate::linkage::resolved(&original)) {return Err("Corresponding document exists or is in use; lock restore refused".into());}
+        }
+        let lp=sidecar(&target);
+        if lp.exists(){no_links(&lp)?;let file=fs::OpenOptions::new().read(true).write(true).open(lp).map_err(|e|e.to_string())?;file.try_lock_exclusive().map_err(|_|"Destination lock in use")?;locks.push(file);}
+        plan.push((source,target,item.bytes));
+    }
+    let mut restored=0;
+    for (source,target,size) in plan {
+        let parent=target.parent().ok_or("Missing parent")?;no_links(parent)?;fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+        let mut temp=tempfile::NamedTempFile::new_in(parent).map_err(|e|e.to_string())?;
+        let mut input=fs::File::open(&source).map_err(|e|e.to_string())?;
+        let copied=std::io::copy(&mut input,&mut temp).map_err(|e|e.to_string())?;
+        if copied!=size{return Err("Quarantine source changed; copy aborted".into());}
+        temp.flush().map_err(|e|e.to_string())?;temp.as_file().sync_all().map_err(|e|e.to_string())?;
+        temp.persist_noclobber(&target).map_err(|e|format!("恢复停止，已完成 {restored} 项；隔离副本保留 / Restore stopped: {e}"))?;
+        restored+=1;
+    }
+    Ok(format!("已恢复 {restored} 项，隔离副本保留 / Restored {restored}; quarantine copies retained"))
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -162,6 +275,40 @@ mod tests{
         let root=tempfile::tempdir_in(&base).unwrap();let app=tempfile::tempdir_in(&base).unwrap();
         fs::create_dir_all(root.path().join("edits")).unwrap();
         let path=root.path().join("edits/sample-0123456789abcdef.md");fs::write(&path,"unsaved").unwrap();fs::write(sidecar(&path),[]).unwrap();(root,app,path)
+    }
+    #[test]fn retired_empty_v1_session_does_not_block_but_populated_legacy_does(){
+        let(root,app,_)=fixture();let path=app.path().join("recovery/session.json");fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path,serde_json::json!({"version":1,"files":[],"scratch_active":null,"scratch_meta":[],"scratch_pinned":[]}).to_string()).unwrap();
+        assert_eq!(scan(root.path(),app.path(),&[]).unwrap().len(),1);
+        fs::write(&path,serde_json::json!({"version":1,"files":[],"scratch_active":"未命名 1.txt","scratch_meta":[],"scratch_pinned":[]}).to_string()).unwrap();
+        let error=scan(root.path(),app.path(),&[]).unwrap_err();assert!(error.contains("session.json"));
+        fs::write(&path,serde_json::json!({"version":99,"files":[]}).to_string()).unwrap();assert!(scan(root.path(),app.path(),&[]).is_err());
+    }
+    #[test]fn permanent_delete_only_removes_quarantine_copy(){
+        let(root,app,path)=fixture();let rel=path.strip_prefix(root.path()).unwrap().to_path_buf();
+        let batch=quarantine_at(root.path(),app.path(),std::slice::from_ref(&rel),&[]).unwrap();
+        fs::write(&path,"new original").unwrap();
+        let name=Path::new(&batch).file_name().unwrap().to_str().unwrap().to_owned();
+        delete_at(root.path(),app.path(),&[(name,rel.clone())]).unwrap();
+        assert!(!Path::new(&batch).join(rel).exists());assert_eq!(fs::read_to_string(path).unwrap(),"new original");
+        assert!(Path::new(&batch).join("manifest.json").exists());
+    }
+    #[test]fn restore_round_trip_preserves_quarantine_and_refuses_overwrite(){
+
+
+        let(root,app,path)=fixture();let rel=path.strip_prefix(root.path()).unwrap().to_path_buf();
+        let batch=quarantine_at(root.path(),app.path(),std::slice::from_ref(&rel),&[]).unwrap();
+        let name=Path::new(&batch).file_name().unwrap().to_str().unwrap().to_owned();
+        let selected=vec![(name,rel.clone())];
+        restore_at(root.path(),app.path(),&selected,&[]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(),"unsaved");assert!(Path::new(&batch).join(&rel).exists());
+        fs::write(&path,"new document").unwrap();assert!(restore_at(root.path(),app.path(),&selected,&[]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(),"new document");
+    }
+    #[test]fn restore_rejects_manifest_traversal(){
+        let(root,_app,_)=fixture();let batch=root.path().join(".litetext-quarantine/batch-test");fs::create_dir_all(&batch).unwrap();
+        fs::write(batch.join("manifest.json"),serde_json::json!({"version":1,"root":root.path(),"items":[{"relative":"../escape","bytes":1}]}).to_string()).unwrap();
+        assert!(restore_items(root.path()).is_err());
     }
     #[test]fn retains_referenced_content_and_plain_drafts(){
         let(root,app,path)=fixture();fs::write(root.path().join("未命名 1.txt"),"draft").unwrap();

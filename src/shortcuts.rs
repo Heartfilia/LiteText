@@ -36,6 +36,10 @@ pub(crate) enum Action {
     Ascii,
     Invisible,
     Palette,
+    MarkdownBold,
+    MarkdownItalic,
+    MarkdownCode,
+    MarkdownLink,
 }
 
 pub(crate) const ACTIONS: &[Action] = &[
@@ -69,6 +73,10 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::Ascii,
     Action::Invisible,
     Action::Palette,
+    Action::MarkdownBold,
+    Action::MarkdownItalic,
+    Action::MarkdownCode,
+    Action::MarkdownLink,
 ];
 
 impl Action {
@@ -114,6 +122,10 @@ impl Action {
             Ascii => (tool, Key::A),
             Invisible => (tool, Key::I),
             Palette => (shift, Key::P),
+            MarkdownBold => (command, Key::B),
+            MarkdownItalic => (command, Key::I),
+            MarkdownCode => (command, Key::Backtick),
+            MarkdownLink => (command, Key::K),
         };
         KeyboardShortcut::new(modifiers, key)
     }
@@ -127,6 +139,7 @@ impl Action {
             Find | FocusReplace | NextMatch | PreviousMatch | Replace | ReplaceAll | Count => 2,
             HexCase | DimZeros | Ascii | Invisible => 3,
             Palette => 0,
+            MarkdownBold | MarkdownItalic | MarkdownCode | MarkdownLink => 4,
         }
     }
 
@@ -211,6 +224,10 @@ impl Action {
                     "Cut"
                 }
             }
+            MarkdownBold => if zh { "加粗（**文字**）" } else { "Bold (**text**)" },
+            MarkdownItalic => if zh { "斜体（*文字*）" } else { "Italic (*text*)" },
+            MarkdownCode => if zh { "行内代码（`代码`）" } else { "Inline code (`code`)" },
+            MarkdownLink => if zh { "插入链接" } else { "Insert link" },
             Copy => t.copy,
             Paste => {
                 if zh {
@@ -305,9 +322,23 @@ impl Keymap {
         Ok(())
     }
 
+    fn conflict(&self, action: Action) -> Option<Action> {
+        let binding = self.binding(action)?;
+        ACTIONS.iter().copied().find(|other| {
+            *other != action && self.binding(*other).is_some_and(|b| equivalent(b, binding))
+        })
+    }
+
     fn clear(&mut self, action: Action) {
         self.overrides.insert(action, None);
     }
+}
+
+/// The live editor owns Markdown input consumption. The app publishes its
+/// configuration each frame, so an explicitly cleared binding stays disabled.
+pub(crate) fn context_binding(ctx: &egui::Context, action: Action) -> Option<KeyboardShortcut> {
+    ctx.data(|d| d.get_temp::<Keymap>(egui::Id::new("app_shortcut_keymap")))
+        .map_or_else(|| Some(action.binding()), |keymap| keymap.binding(action))
 }
 
 // Logical '+' / Shift+'=' and '?' / Shift+'/' vary with keyboard layout.
@@ -428,6 +459,7 @@ impl LiteTextApp {
                 if key == Key::Escape {
                     self.shortcut_recording = None;
                     self.shortcut_error = None;
+                    self.shortcut_conflict = None;
                     break;
                 }
                 if matches!(key, Key::Delete | Key::Backspace)
@@ -436,6 +468,7 @@ impl LiteTextApp {
                     self.shortcut_keys.clear(action);
                     self.shortcut_recording = None;
                     self.shortcut_error = None;
+                    self.shortcut_conflict = None;
                     break;
                 }
                 let mut modifiers = modifiers;
@@ -450,8 +483,10 @@ impl LiteTextApp {
                     Ok(()) => {
                         self.shortcut_recording = None;
                         self.shortcut_error = None;
+                        self.shortcut_conflict = None;
                     }
                     Err(other) => {
+                        self.shortcut_conflict = Some((action, other));
                         self.shortcut_error = Some(format!(
                             "{}: {}",
                             if self.lang == Lang::ZhCn {
@@ -485,8 +520,10 @@ impl LiteTextApp {
                     Ok(()) => {
                         self.shortcut_recording = None;
                         self.shortcut_error = None;
+                        self.shortcut_conflict = None;
                     }
                     Err(other) => {
+                        self.shortcut_conflict = Some((action, other));
                         self.shortcut_error = Some(format!(
                             "{}: {}",
                             if self.lang == Lang::ZhCn {
@@ -546,7 +583,10 @@ impl LiteTextApp {
 
     /// Returns a deferred save flag so input in this frame is included in the save.
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("app_keymap_managed"), true));
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("app_keymap_managed"), true);
+            d.insert_temp(egui::Id::new("app_shortcut_keymap"), self.shortcut_keys.clone());
+        });
         if self.shortcuts_blocked() {
             return false;
         }
@@ -576,7 +616,7 @@ impl LiteTextApp {
         let mut save = false;
         for &action in ACTIONS {
             // These remain owned by the focused TextEdit, including settings inputs.
-            if action.native_edit() {
+            if action.native_edit() || action.group() == 4 {
                 continue;
             }
             let text = self
@@ -774,14 +814,17 @@ impl LiteTextApp {
                         });
                     }
                 }
-            } else if !native
+            } else if ACTIONS.iter().copied().any(|action| {
+                action.group() == 4
+                    && event_matches(&event, self.shortcut_keys.binding(action), modifiers)
+            }) || (!native
                 .iter()
                 .any(|action| event_matches(&event, action.binding(), modifiers))
                 && !event_matches(
                     &event,
                     KeyboardShortcut::new(Modifiers::COMMAND, Key::Y),
                     modifiers,
-                )
+                ))
             {
                 output.push(event);
             }
@@ -806,6 +849,7 @@ impl LiteTextApp {
             self.shortcuts_page = false;
             self.shortcut_recording = None;
             self.shortcut_error = None;
+            self.shortcut_conflict = None;
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -879,6 +923,7 @@ impl LiteTextApp {
                 self.shortcut_keys = Keymap::default();
                 self.shortcut_recording = None;
                 self.shortcut_error = None;
+                self.shortcut_conflict = None;
             }
             if let Some(action) = self.shortcut_recording {
                 ui.label(
@@ -898,6 +943,11 @@ impl LiteTextApp {
         if let Some(error) = &self.shortcut_error {
             ui.label(egui::RichText::new(error).color(pal.danger));
         }
+        ui.label(egui::RichText::new(if zh {
+            "快捷键全局去重：即使作用于不同视图，也不能重复分配。Markdown 快捷键仅实时视图中正在编辑的正文／标题生效，代码块及输入法组合输入期间不生效。"
+        } else {
+            "Bindings must be unique globally, even across different views. Markdown shortcuts apply only to edited prose/headings in Live view, not code blocks or IME composition."
+        }).small().color(pal.text_faint));
         let groups = if zh {
             ["文件与标签页", "基础编辑", "查找替换", "Markdown 实时编辑"]
         } else {
@@ -927,47 +977,41 @@ impl LiteTextApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 4.0;
-                                    ui.label(
-                                        egui::RichText::new(groups[group])
-                                            .size(14.0)
-                                            .strong()
-                                            .color(pal.accent),
-                                    );
-                                    ui.add_space(6.0);
-                                    if group == 3 {
-                                        let prefix = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
-                                        for (label, key) in [
-                                            (if zh { "加粗（**文字**）" } else { "Bold (**text**)" }, "B"),
-                                            (if zh { "斜体（*文字*）" } else { "Italic (*text*)" }, "I"),
-                                            (if zh { "行内代码（`代码`）" } else { "Inline code (`code`)" }, "`"),
-                                            (if zh { "插入链接" } else { "Insert link" }, "K"),
-                                        ] {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new(label).size(12.0).color(pal.text_main));
-                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    ui.label(egui::RichText::new(format!("{prefix}{key}")).monospace().color(pal.accent));
-                                                });
-                                            });
+                                    let actual_group = if group == 3 { 4 } else { group };
+                                    let group_conflict = ACTIONS.iter().copied().any(|action| {
+                                        action.group() == actual_group
+                                            && (self.shortcut_conflict.is_some_and(|(a, b)| a == action || b == action)
+                                                || self.shortcut_keys.conflict(action).is_some())
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(groups[group])
+                                                .size(14.0)
+                                                .strong()
+                                                .color(pal.accent),
+                                        );
+                                        if group_conflict {
+                                            ui.label(egui::RichText::new(if zh { "● 冲突" } else { "● Conflict" }).color(pal.danger))
+                                                .on_hover_text(if zh { "此分组含快捷键冲突，检查红圈标记的按键" } else { "This group has shortcut conflicts; check the red-outlined bindings" });
                                         }
-                                        ui.add_space(6.0);
-                                        ui.label(egui::RichText::new(if zh {
-                                            "固定快捷键：仅实时渲染中正在编辑的正文／标题生效。加粗、斜体和行内代码可再次按键移除紧邻的对应标记；链接可插入模板或移除选中文字的链接。无选区时光标留在标记之间。代码块及输入法组合输入期间不生效。"
-                                        } else {
-                                            "Fixed shortcuts for focused prose/headings in Live view. Bold, italic and inline code toggle adjacent matching markers; links insert a template or unlink the selected label. An empty caret stays between markers. Disabled in code blocks and during IME composition."
-                                        }).small().color(pal.text_faint));
-                                    }
-                                    for &action in ACTIONS.iter().filter(|a| group < 3 && a.group() == group) {
+                                    });
+                                    ui.add_space(6.0);
+                                    for &action in ACTIONS.iter().filter(|a| a.group() == if group == 3 { 4 } else { group }) {
                                         let binding = self.shortcut_keys.binding(action);
                                         if shortcut_row(
                                             ui,
                                             action,
                                             binding,
                                             self.shortcut_recording == Some(action),
+                                            self.shortcut_conflict.and_then(|(a, b)| {
+                                                if a == action { Some(b) } else if b == action { Some(a) } else { None }
+                                            }).or_else(|| self.shortcut_keys.conflict(action)),
                                             self.lang,
                                             pal,
                                         ) {
                                             self.shortcut_recording = Some(action);
                                             self.shortcut_error = None;
+                                            self.shortcut_conflict = None;
                                         }
                                     }
                                 });
@@ -1022,6 +1066,7 @@ fn shortcut_row(
     action: Action,
     shortcut: Option<KeyboardShortcut>,
     selected: bool,
+    conflict: Option<Action>,
     lang: Lang,
     pal: &Palette,
 ) -> bool {
@@ -1085,6 +1130,20 @@ fn shortcut_row(
         } else {
             "Click to change binding"
         });
+    let button = if let Some(other) = conflict {
+        button.on_hover_text(format!(
+            "{}: {} · {}",
+            if lang == Lang::ZhCn { "快捷键冲突" } else { "Shortcut conflicts with" },
+            other.label(lang),
+            if lang == Lang::ZhCn {
+                if other.group() == 4 { "Markdown 实时编辑；按全局去重规则拒绝" } else { "全局去重规则；不同视图也不可重复" }
+            } else if other.group() == 4 {
+                "Markdown Live editing; rejected by global uniqueness rule"
+            } else {
+                "Global uniqueness rule, including different views"
+            },
+        ))
+    } else { button };
     button.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -1116,6 +1175,16 @@ fn shortcut_row(
                 },
             ),
             egui::StrokeKind::Inside,
+        );
+    }
+    if conflict.is_some() {
+        ui.painter().rect_stroke(
+            binding_rect.expand(5.0), 8.0,
+            egui::Stroke::new(5.0, pal.danger.gamma_multiply(0.18)), egui::StrokeKind::Outside,
+        );
+        ui.painter().rect_stroke(
+            binding_rect.expand(4.0), 7.0,
+            egui::Stroke::new(2.0, pal.danger), egui::StrokeKind::Outside,
         );
     }
     for (index, (key, width)) in keys.iter().zip(widths).enumerate() {
@@ -1169,3 +1238,69 @@ fn shortcut_row(
 #[cfg(test)]
 #[path = "shortcuts_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod markdown_keymap_tests {
+    use super::*;
+
+    #[test]
+    fn markdown_actions_append_without_changing_existing_indices_or_defaults() {
+        assert_eq!(Action::Palette as usize, 29);
+        assert_eq!(Action::MarkdownBold as usize, 30);
+        for (&action, key) in ACTIONS[30..].iter().zip([Key::B, Key::I, Key::Backtick, Key::K]) {
+            assert_eq!(action.group(), 4);
+            assert_eq!(ACTIONS[action as usize], action);
+            for mac in [false, true] {
+                assert_eq!(action.binding_for(mac), KeyboardShortcut::new(Modifiers::COMMAND, key));
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_bindings_persist_clear_and_reject_global_conflicts() {
+        let mut keymap = Keymap::default();
+        let custom = KeyboardShortcut::new(Modifiers::ALT, Key::F8);
+        keymap.set(Action::MarkdownBold, custom).unwrap();
+        assert_eq!(keymap.set(Action::Save, custom), Err(Action::MarkdownBold));
+        assert_eq!(keymap.set(Action::MarkdownItalic, Action::Save.binding()), Err(Action::Save));
+        keymap.clear(Action::MarkdownCode);
+        let restored: Keymap = serde_json::from_str(&serde_json::to_string(&keymap).unwrap()).unwrap();
+        assert_eq!(restored.binding(Action::MarkdownBold), Some(custom));
+        assert_eq!(restored.binding(Action::MarkdownCode), None);
+        assert_eq!(restored.binding(Action::MarkdownLink), Some(Action::MarkdownLink.binding()));
+        assert!(restored.conflict(Action::MarkdownBold).is_none());
+    }
+
+    #[test]
+    fn global_dispatch_publishes_but_does_not_consume_markdown_chords() {
+        let ctx = egui::Context::default();
+        let mut app = LiteTextApp::default();
+        // A freed native default must also survive remap_edit_keys.
+        let custom = Action::Undo.binding();
+        app.shortcut_keys.clear(Action::Undo);
+        app.shortcut_keys.set(Action::MarkdownBold, custom).unwrap();
+        app.shortcut_keys.clear(Action::MarkdownCode);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::Key { key: custom.logical_key, physical_key: None, pressed: true,
+                repeat: false, modifiers: custom.modifiers }],
+            ..Default::default()
+        }, |ctx| {
+            app.handle_shortcuts(ctx);
+            assert_eq!(context_binding(ctx, Action::MarkdownBold), Some(custom));
+            assert_eq!(context_binding(ctx, Action::MarkdownCode), None);
+            assert!(take_binding(ctx, custom));
+        });
+        app.show_settings = true;
+        app.shortcut_keys.clear(Action::MarkdownBold);
+        app.handle_shortcuts(&ctx);
+        assert_eq!(context_binding(&ctx, Action::MarkdownBold), None);
+    }
+
+    #[test]
+    fn persisted_duplicate_bindings_are_detected_on_both_rows() {
+        let mut keymap = Keymap::default();
+        keymap.overrides.insert(Action::MarkdownBold, Some(Action::Save.binding()));
+        assert_eq!(keymap.conflict(Action::MarkdownBold), Some(Action::Save));
+        assert_eq!(keymap.conflict(Action::Save), Some(Action::MarkdownBold));
+    }
+}

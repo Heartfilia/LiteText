@@ -31,10 +31,18 @@ pub(crate) struct State {
     selected: std::collections::HashSet<PathBuf>,
     confirm: bool,
     message: Option<String>,
+    restore_items: Vec<crate::cache_cleanup::RestoreItem>,
+    restore_selected: std::collections::HashSet<(String,PathBuf)>,
+    restore_confirm: bool,
+    quarantine_tab: bool,
+    delete_confirm: bool,
 }
 enum CleanupResult {
     Inspected(Result<Vec<crate::cache_cleanup::Candidate>,String>),
     Applied(Result<String,String>),
+    ListedRestore(Result<Vec<crate::cache_cleanup::RestoreItem>,String>),
+    Restored(Result<String,String>),
+    Deleted(Result<String,String>),
 }
 
 fn inventory(root: &Path) -> Inventory {
@@ -130,7 +138,24 @@ impl crate::LiteTextApp {
             let _=send.send(result);repaint.request_repaint();
         });
     }
+    fn start_restore_task(&mut self,ctx:&egui::Context,apply:bool){
+        if self.cache_center.cleanup_pending.is_some() || self.opening_files() || self.restoring(){return;}
+        let Some(root)=self.scratch_root()else{return;};let protected=self.cache_protected_paths();
+        let selected=self.cache_center.restore_selected.iter().cloned().collect::<Vec<_>>();
+        let(send,receive)=mpsc::channel();let repaint=ctx.clone();self.cache_center.cleanup_pending=Some(receive);self.cache_center.restore_confirm=false;
+        std::thread::spawn(move||{let result=if apply{CleanupResult::Restored(crate::cache_cleanup::restore_selected(&root,&selected,&protected))}else{CleanupResult::ListedRestore(crate::cache_cleanup::restore_items(&root))};let _=send.send(result);repaint.request_repaint();});
+    }
+    fn start_quarantine_delete(&mut self,ctx:&egui::Context){
+        if self.cache_center.cleanup_pending.is_some(){return;}
+        let Some(root)=self.scratch_root()else{return;};
+        let items=self.cache_center.restore_selected.iter().cloned().collect::<Vec<_>>();
+        let(send,receive)=mpsc::channel();let repaint=ctx.clone();self.cache_center.cleanup_pending=Some(receive);self.cache_center.delete_confirm=false;
+        std::thread::spawn(move||{let _=send.send(CleanupResult::Deleted(crate::cache_cleanup::delete_selected(&root,&items)));repaint.request_repaint();});
+    }
     pub(crate) fn cache_center_ui(&mut self,ui:&mut egui::Ui,pal:&crate::Palette) {
+        if self.cache_center.cleanup_pending.is_some() || self.cache_center.pending.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
         let zh=self.lang==crate::Lang::ZhCn;
         ui.horizontal(|ui| {
             if action(ui,pal,if zh {"‹ 设置"}else{"‹ Settings"},true,false).clicked(){self.cache_center_page=false;}
@@ -142,6 +167,7 @@ impl crate::LiteTextApp {
         let current=self.scratch_root();
         if current!=self.cache_center.root {
             self.cache_center.candidates.clear();self.cache_center.selected.clear();self.cache_center.confirm=false;
+            self.cache_center.restore_items.clear();self.cache_center.restore_selected.clear();self.cache_center.restore_confirm=false;
             self.cache_center.cleanup_pending=None;self.cache_center.message=None;
             self.start_cache_inventory(ui.ctx());
         } else if self.cache_center.result.is_none() && self.cache_center.pending.is_none(){self.start_cache_inventory(ui.ctx());}
@@ -186,8 +212,22 @@ impl crate::LiteTextApp {
                 }
                 Ok(CleanupResult::Applied(result))=>{
                     self.cache_center.cleanup_pending=None;self.cache_center.candidates.clear();self.cache_center.selected.clear();
+                    self.cache_center.confirm=false;self.cache_center.restore_confirm=false;
+                    self.cache_center.restore_items.clear();self.cache_center.restore_selected.clear();
                     self.cache_center.message=Some(match result {Ok(path)=>format!("{} {path}",if zh {"已移入隔离区（未永久删除，原路径见 manifest.json）："}else{"Quarantined (not deleted; original paths in manifest.json):"}),Err(error)=>format!("{error}\n{}",if zh {"如有部分移动，隔离区清单仍保留恢复路径。"}else{"If a move was partial, the quarantine manifest retains recovery paths."})});
                     self.start_cache_inventory(ui.ctx());
+                }
+                Ok(CleanupResult::ListedRestore(result))=>{
+                    self.cache_center.cleanup_pending=None;self.cache_center.restore_selected.clear();
+                    match result{Ok(items)=>{self.cache_center.restore_items=items;self.cache_center.message=Some(if zh{"隔离区列表已更新；恢复不会覆盖现有文件。"}else{"Quarantine listed; restore never overwrites files."}.into());},Err(error)=>{self.cache_center.restore_items.clear();self.cache_center.message=Some(error);}}
+                }
+                Ok(CleanupResult::Deleted(result))=>{
+                    self.cache_center.cleanup_pending=None;self.cache_center.restore_selected.clear();
+                    self.cache_center.message=Some(match result{Ok(message)=>message,Err(error)=>error});
+                    self.cache_center.restore_items.clear();self.start_restore_task(ui.ctx(),false);
+                }
+                Ok(CleanupResult::Restored(result))=>{
+                    self.cache_center.cleanup_pending=None;self.cache_center.restore_selected.clear();self.cache_center.message=Some(match result{Ok(message)=>message,Err(error)=>error});self.start_cache_inventory(ui.ctx());
                 }
                 Err(mpsc::TryRecvError::Disconnected)=>{self.cache_center.cleanup_pending=None;self.cache_center.message=Some("Cleanup worker stopped / 核查任务中断".into());}
                 Err(mpsc::TryRecvError::Empty)=>{}
@@ -197,7 +237,12 @@ impl crate::LiteTextApp {
         egui::Frame::new().fill(pal.bg_window).corner_radius(8.0).inner_margin(egui::Margin::same(10)).show(ui,|ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(if zh {"安全整理"}else{"Safe cleanup"}).strong().color(pal.accent));
-                if action(ui,pal,if zh {"核查待整理项"}else{"Check unused items"},self.cache_center.cleanup_pending.is_none(),true).clicked(){self.start_cleanup_check(ui.ctx(),false);}
+                if action(ui,pal,if zh {"核查待整理项"}else{"Check unused items"},self.cache_center.cleanup_pending.is_none(),!self.cache_center.quarantine_tab).clicked(){
+                    self.cache_center.quarantine_tab=false;self.cache_center.restore_confirm=false;self.cache_center.delete_confirm=false;self.start_cleanup_check(ui.ctx(),false);
+                }
+                if action(ui,pal,if zh {"隔离区恢复"}else{"Restore quarantine"},self.cache_center.cleanup_pending.is_none(),self.cache_center.quarantine_tab).clicked(){
+                    self.cache_center.quarantine_tab=true;self.cache_center.confirm=false;self.start_restore_task(ui.ctx(),false);
+                }
                 if action(ui,pal,if zh {"隔离区 ↗"}else{"Quarantine ↗"},true,false).clicked()
                     && let Some(root)=self.scratch_root() {
                     let path=root.join(".litetext-quarantine");
@@ -207,8 +252,13 @@ impl crate::LiteTextApp {
             });
             ui.label(egui::RichText::new(if zh {"检查全部已登记会话；有其他活跃窗口、损坏记录或状态不明确时停止。正文只移入可恢复隔离区，不永久删除。"}else{"Checks registered sessions; stops for other live windows or uncertain records. Content is quarantined, never permanently deleted."}).small().color(pal.text_faint));
             if self.cache_center.cleanup_pending.is_some(){ui.spinner();}
-            if let Some(message)=&self.cache_center.message{ui.add(egui::Label::new(egui::RichText::new(message).small()).wrap());}
-            if !self.cache_center.candidates.is_empty(){
+            if let Some(message)=&self.cache_center.message{
+                let rect=ui.available_rect_before_wrap();
+                ui.allocate_ui_with_layout(egui::vec2(rect.width(),42.0),egui::Layout::top_down(egui::Align::LEFT),|ui|{
+                    egui::ScrollArea::vertical().id_salt("cleanup_status_message").auto_shrink([false,true]).max_height(42.0).show(ui,|ui|{ui.add(egui::Label::new(egui::RichText::new(message).small()).wrap());});
+                });
+            }
+            if !self.cache_center.quarantine_tab && !self.cache_center.candidates.is_empty(){
                 let height=(ui.available_height()*0.25).clamp(60.0,120.0);
                 egui::ScrollArea::vertical().id_salt("cleanup_candidates").auto_shrink([false,true]).max_height(height).show(ui,|ui| {
                     for item in &self.cache_center.candidates {
@@ -220,7 +270,36 @@ impl crate::LiteTextApp {
                 });
                 if action(ui,pal,if zh {"移入隔离区…"}else{"Quarantine selected…"},!self.cache_center.selected.is_empty() && self.cache_center.cleanup_pending.is_none(),true).clicked(){self.cache_center.confirm=true;}
             }
-            if self.cache_center.confirm {
+            if self.cache_center.quarantine_tab && !self.cache_center.restore_items.is_empty(){
+                ui.label(egui::RichText::new(if zh{"隔离批次与原路径"}else{"Quarantine batches and original paths"}).strong());
+                egui::ScrollArea::vertical().id_salt("quarantine_restore_items").auto_shrink([false,true]).max_height(120.0).show(ui,|ui|{
+                    for item in &self.cache_center.restore_items{
+                        let key=(item.batch.clone(),item.relative.clone());let mut selected=self.cache_center.restore_selected.contains(&key);
+                        let label=format!("{} / {} · {}",item.batch,item.relative.display(),crate::format_size(item.bytes));
+                        if ui.checkbox(&mut selected,label).changed(){if selected{self.cache_center.restore_selected.insert(key);}else{self.cache_center.restore_selected.remove(&key);}}
+                    }
+                });
+                if action(ui,pal,if zh{"恢复选中项…"}else{"Restore selected…"},!self.cache_center.restore_selected.is_empty()&&self.cache_center.cleanup_pending.is_none(),true).clicked(){self.cache_center.restore_confirm=true;self.cache_center.delete_confirm=false;}
+            }
+            if self.cache_center.quarantine_tab && !self.cache_center.restore_selected.is_empty()
+                && action(ui,pal,if zh{"永久删除选中项…"}else{"Delete selected permanently…"},self.cache_center.cleanup_pending.is_none(),false).clicked(){
+                self.cache_center.delete_confirm=true;self.cache_center.restore_confirm=false;
+            }
+            if self.cache_center.quarantine_tab && self.cache_center.delete_confirm {
+                ui.colored_label(pal.danger,format!("{} {}",self.cache_center.restore_selected.len(),if zh{"项隔离副本将永久删除，无法恢复。原路径的文件不会修改。"}else{"quarantined files will be permanently deleted and cannot be recovered. Original-path files remain untouched."}));
+                ui.horizontal(|ui|{
+                    if action(ui,pal,if zh{"确认永久删除"}else{"Confirm permanent deletion"},self.cache_center.cleanup_pending.is_none(),true).clicked(){self.start_quarantine_delete(ui.ctx());}
+                    if action(ui,pal,if zh{"取消删除"}else{"Cancel deletion"},true,false).clicked(){self.cache_center.delete_confirm=false;}
+                });
+            }
+            if self.cache_center.quarantine_tab && self.cache_center.restore_confirm{
+                ui.label(if zh{"确认恢复到原路径？已有文件或锁被占用时拒绝；隔离副本继续保留。"}else{"Restore original paths? Existing or busy destinations are refused. Quarantine copies remain."});
+                ui.horizontal(|ui|{
+                    if action(ui,pal,if zh{"确认恢复"}else{"Confirm restore"},true,true).clicked(){self.start_restore_task(ui.ctx(),true);}
+                    if action(ui,pal,if zh{"取消恢复"}else{"Cancel restore"},true,false).clicked(){self.cache_center.restore_confirm=false;}
+                });
+            }
+            if !self.cache_center.quarantine_tab && self.cache_center.confirm {
                 ui.colored_label(pal.accent,format!("{} {}",self.cache_center.selected.len(),if zh {"项将移动至隔离区。执行前重新核查；原路径写入清单供手动恢复，不永久删除，不释放磁盘空间。"}else{"items will move to quarantine after recheck. Original paths are recorded for manual recovery; no permanent deletion or disk space saving."}));
                 ui.horizontal(|ui| {
                     if action(ui,pal,if zh {"确认移动"}else{"Confirm move"},true,true).clicked(){self.start_cleanup_check(ui.ctx(),true);}
@@ -292,6 +371,22 @@ mod tests {
         let rect=ctx.data(|d|d.get_temp::<egui::Rect>(egui::Id::new("cache_file_list_rect"))).unwrap();
         assert!(rect.width()>700.0,"{rect:?}");
         assert!(right-rect.right()<24.0,"scrollbar must be at page right: {rect:?} / {right}");
+    }
+
+    #[test]
+    fn completed_move_clears_busy_state_and_filter_remains_clickable(){
+        use eframe::egui;
+        let ctx=egui::Context::default();crate::setup_fonts(&ctx);let root=tempfile::tempdir().unwrap();
+        let mut app=crate::LiteTextApp{scratch_dir:Some(root.path().to_path_buf()),..Default::default()};
+        app.cache_center.root=Some(root.path().to_path_buf());app.cache_center.result=Some(super::inventory(root.path()));
+        let(tx,rx)=std::sync::mpsc::channel();app.cache_center.cleanup_pending=Some(rx);
+        tx.send(super::CleanupResult::Applied(Ok("a/very/long/quarantine/path".repeat(30)))).unwrap();
+        let draw=|app:&mut crate::LiteTextApp,events|ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(780.0,900.0))),events,..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|app.cache_center_ui(ui,&crate::DARK));});
+        for _ in 0..4{draw(&mut app,vec![]);}
+        assert!(app.cache_center.cleanup_pending.is_none());
+        let pos=ctx.data(|d|d.get_temp::<egui::Rect>(egui::Id::new(("cache_action_rect","锁文件")))).unwrap().center();
+        for pressed in [true,false]{draw(&mut app,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+        assert_eq!(app.cache_center.filter,Some(super::Category::Lock));
     }
 
     #[test]

@@ -668,6 +668,8 @@ struct LiteTextApp {
     shortcut_recording: Option<shortcuts::Action>,
     #[serde(skip)]
     shortcut_error: Option<String>,
+    #[serde(skip)]
+    shortcut_conflict: Option<(shortcuts::Action, shortcuts::Action)>,
     // HEX 视图偏好（hex_upper 改名以丢弃旧版本可能存错的小写默认值）
     #[serde(rename = "hex_case_upper")]
     hex_upper: bool,
@@ -838,6 +840,7 @@ impl Default for LiteTextApp {
             shortcut_keys: Default::default(),
             shortcut_recording: None,
             shortcut_error: None,
+            shortcut_conflict: None,
             hex_upper: true,
             dim_zeros: false,
             show_ascii: true,
