@@ -13,7 +13,7 @@ struct Runtime {
     finished: bool,
 }
 
-fn registry_lock(root: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn registry_lock(root: &std::path::Path) -> std::io::Result<std::fs::File> {
     use fs2::FileExt;
     std::fs::create_dir_all(root)?;
     let file = std::fs::OpenOptions::new()
@@ -26,7 +26,7 @@ fn registry_lock(root: &std::path::Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn live_windows(root: &std::path::Path) -> std::io::Result<Vec<String>> {
+pub(crate) fn live_windows(root: &std::path::Path) -> std::io::Result<Vec<String>> {
     use fs2::FileExt;
     let mut live = Vec::new();
     let windows = root.join("windows");
@@ -94,7 +94,8 @@ fn retire_inactive_snapshots(root: &std::path::Path, keep: &[String]) -> std::io
 /// unrecognized (drafts, archives, damaged snapshots, symlinks) keeps the
 /// whole directory.
 fn prune_window_directories(root: &std::path::Path, keep: &[String]) -> std::io::Result<()> {
-    const ALLOWED: [&str; 4] = [
+    const ALLOWED: [&str; 5] = [
+        ".DS_Store",
         "app.ron",
         "initial-settings.json",
         "window.lock",
@@ -129,6 +130,7 @@ fn prune_window_directories(root: &std::path::Path, keep: &[String]) -> std::io:
             if name == "recovery" && metadata.is_dir() {
                 for snapshot in std::fs::read_dir(child.path())? {
                     let snapshot = snapshot?;
+                    if snapshot.file_name()==".DS_Store" && std::fs::symlink_metadata(snapshot.path())?.file_type().is_file() {continue;}
                     if snapshot.file_name() != "session.json" {
                         removable = false;
                         break;

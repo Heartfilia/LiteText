@@ -1457,12 +1457,18 @@ pub(crate) fn split_editor(
     let available = ui.available_rect_before_wrap();
     // Never force the split layout wider than the window: a fixed 320 px
     // minimum used to push the preview past the right edge on narrow windows.
-    let total_width = available.width().max(1.0);
+    let blocks = parse(&preview);
+    let headings: Vec<_> = blocks.iter().filter_map(|block| match block.kind {
+        Kind::Heading(level) => Some((block.range.start,level,heading_text(&preview[block.range.clone()]))),
+        _ => None,
+    }).collect();
+    let toc_visible = available.width() >= 1100.0 && !headings.is_empty();
+    let toc_width = if toc_visible { 184.0 } else { 0.0 };
+    let total_width = (available.width()-toc_width).max(1.0);
     let left_width = (total_width * 0.5).floor();
     let right_width = (total_width - left_width - 8.0).max(120.0);
     let right_content = (right_width - LEFT_PADDING - RIGHT_PADDING - SCROLLBAR_GUTTER).max(80.0);
     let base = image_base(file);
-    let blocks = parse(&preview);
     ensure_images(ui.ctx(), &mut file.markdown.images, &base, &blocks);
     let images = &file.markdown.images;
     // The preview side never wraps code, tables or HTML, so those blocks are
@@ -1506,6 +1512,10 @@ pub(crate) fn split_editor(
     // pane. While the find box (top-right) is hovered the pointer counts as
     // "in the preview", so the forced shared offset would otherwise cancel the
     // reveal; skip it for this frame and let the panes follow the new offset.
+    if let Some(target) = file.markdown.toc_target.take().filter(|at| preview.is_char_boundary(*at) && *at <= preview.len()) {
+        let at = preview[..target].chars().count();
+        file.editor_state.pending_selection = Some(at..at);
+    }
     let pending_jump = file.editor_state.pending_selection.is_some();
     if pending_jump {
         file.markdown.reveal_frames = 2;
@@ -1514,6 +1524,11 @@ pub(crate) fn split_editor(
     file.markdown.reveal_frames = file.markdown.reveal_frames.saturating_sub(1);
     let mut offset = file.markdown.split_offset;
     let mut left_is_source = false;
+    let mut heading_positions = Vec::new();
+    let mut preview_viewport = egui::Rect::NOTHING;
+    let mut preview_at_bottom = false;
+    let mut clicked_heading = None;
+    let mut outline = file.markdown.outline.clone();
 
     ui.horizontal_top(|ui| {
         // The panes and the divider are sized explicitly; egui's default item
@@ -1590,7 +1605,7 @@ pub(crate) fn split_editor(
                             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                             for block in &blocks {
                                 let raw = &preview[block.range.clone()];
-                                let _ = render_block(
+                                let (response, _) = render_block(
                                     ui,
                                     block,
                                     raw,
@@ -1604,6 +1619,9 @@ pub(crate) fn split_editor(
                                     false,
                                     file_id,
                                 );
+                                if matches!(block.kind, Kind::Heading(_)) {
+                                    heading_positions.push((block.range.start,response.rect.top()));
+                                }
                             }
                             // Report the natural width of non-wrapping blocks
                             // so the pane gets a horizontal scroll range, and
@@ -1624,11 +1642,21 @@ pub(crate) fn split_editor(
                         ),
                     )
                 });
+                preview_viewport = output.inner_rect;
+                preview_at_bottom = output.state.offset.y + output.inner_rect.height() >= output.content_size.y - 2.0;
                 if in_right {
                     offset = output.state.offset.y;
                 }
             },
         );
+        if toc_visible {
+            ui.allocate_ui_with_layout(egui::vec2(toc_width,available.height()),egui::Layout::top_down(egui::Align::LEFT),|ui| {
+                ui.set_width(toc_width);
+                let manual_scroll = ui.input(|i| i.raw_scroll_delta.y != 0.0 || i.key_pressed(egui::Key::PageDown) || i.key_pressed(egui::Key::PageUp));
+                let active = outline.update(&heading_positions,preview_viewport,preview_at_bottom,None,manual_scroll);
+                clicked_heading = heading_outline(ui,&headings,active,pal,body);
+            });
+        }
         ctx.data_mut(|data| {
             data.insert_temp(
                 egui::Id::new(("markdown_split_left", file_id)),
@@ -1640,6 +1668,12 @@ pub(crate) fn split_editor(
             );
         });
     });
+    if let Some(at) = clicked_heading {
+        file.markdown.toc_target = Some(at);
+        outline.clicked = Some(at);
+        ctx.request_repaint();
+    }
+    file.markdown.outline = outline;
     file.markdown.split_offset = offset;
     file.draft_text = Some(text);
     changed
@@ -2798,6 +2832,7 @@ fn heading_outline(
                         if response.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("markdown_outline_heading", *at)), response.rect));
                         if response.clicked() {
                             clicked = Some(*at);
                         }
@@ -8360,6 +8395,25 @@ mod tests {
         );
         let text = app.active().unwrap().draft_text.clone().unwrap();
         assert_eq!(text.lines().next(), Some("```js"), "{text:?}");
+    }
+
+    #[test]
+    fn split_outline_click_reveals_source_and_preview_without_editing() {
+        let ctx=egui::Context::default();crate::setup_fonts(&ctx);
+        let mut app=markdown_app();
+        let source=(0..30).map(|i|format!("## Section {i}\n\nParagraph {i}.\n\n")).collect::<String>();
+        let target=source.find("## Section 12\n").unwrap();
+        let file=app.active_mut().unwrap();file.draft_text=Some(source.clone());file.sync_draft();file.markdown_mode=Mode::Split;
+        let run=|app:&mut crate::LiteTextApp,events| ctx.run(egui::RawInput {
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1500.0,800.0))),events,..Default::default()
+        },|ctx|{egui::CentralPanel::default().show(ctx,|ui|{crate::draft_editor(ui,app.active_mut().unwrap(),&crate::DARK,false,Lang::En);});});
+        for _ in 0..4 {run(&mut app,vec![]);}
+        let row=ctx.data(|d|d.get_temp::<egui::Rect>(egui::Id::new(("markdown_outline_heading",target)))).unwrap();
+        for pressed in [true,false] {run(&mut app,vec![egui::Event::PointerMoved(row.center()),egui::Event::PointerButton{pos:row.center(),button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+        for _ in 0..6 {run(&mut app,vec![]);}
+        assert_eq!(app.active().unwrap().draft_text.as_deref(),Some(source.as_str()));
+        assert!(app.active().unwrap().markdown.split_offset>100.0);
+        assert!(app.active().unwrap().markdown.toc_target.is_none());
     }
 
     #[test]

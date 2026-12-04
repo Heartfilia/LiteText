@@ -68,6 +68,8 @@ mod timing;
 mod undo_settings;
 mod updater;
 mod smoke;
+mod cache_center;
+mod cache_cleanup;
 mod vertical_tabs;
 mod web_tools;
 mod whitespace;
@@ -650,6 +652,10 @@ struct LiteTextApp {
     font_page: bool,
     #[serde(skip)]
     about_page: bool,
+    #[serde(skip)]
+    cache_center_page: bool,
+    #[serde(skip)]
+    cache_center: cache_center::State,
     /// 选中的工作区字体；`None` 表示内置默认栈。
     workspace_font: Option<crate::fonts::Choice>,
     #[serde(skip)]
@@ -823,6 +829,8 @@ impl Default for LiteTextApp {
             workspace_theme_page: false,
             font_page: false,
             about_page: false,
+            cache_center_page: false,
+            cache_center: cache_center::State::default(),
             workspace_font: None,
             font_scan: Default::default(),
             font_previews: Default::default(),
@@ -2347,6 +2355,7 @@ impl eframe::App for LiteTextApp {
                 self.workspace_theme_page = false;
                 self.font_page = false;
                 self.diagnostics.page = false;
+                self.cache_center_page = false;
                 self.about_page = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -3811,6 +3820,8 @@ impl LiteTextApp {
                 egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 1120.0), (ctx.screen_rect().height() - 100.0).clamp(260.0, 620.0))
             } else if self.about_page {
                 egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 600.0), (ctx.screen_rect().height() - 100.0).clamp(260.0, 520.0))
+            } else if self.cache_center_page {
+                egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 780.0), (ctx.screen_rect().height() - 80.0).clamp(260.0, 700.0))
             } else if self.font_page {
                 egui::vec2(
                     (ctx.screen_rect().width() - 56.0).clamp(320.0, 560.0),
@@ -3837,6 +3848,8 @@ impl LiteTextApp {
                     self.font_ui(ui, pal);
                 } else if self.about_page {
                     self.about_ui(ui, pal);
+                } else if self.cache_center_page {
+                    self.cache_center_ui(ui, pal);
                 } else {
                     let footer_height = 34.0;
                     let scroll = egui::ScrollArea::vertical().id_salt("settings_home_scroll")
@@ -4048,6 +4061,9 @@ impl LiteTextApp {
                                             self.scratch_flush(None, true);
                                         }
                                     }
+                                    let cache = ui.button(if self.lang == Lang::ZhCn { "缓存与恢复数据…" } else { "Cache & recovery…" });
+                                    ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("settings_cache_center_rect"),cache.rect));
+                                    if cache.clicked() {self.cache_center_page=true;}
                                     let open_folder = ui.button(t.open_folder);
                                     ui.ctx().data_mut(|d| {
                                         d.insert_temp(
@@ -4124,6 +4140,8 @@ impl LiteTextApp {
                 self.font_previews.clear();
             } else if self.about_page {
                 self.about_page = false;
+            } else if self.cache_center_page {
+                self.cache_center_page = false;
             } else {
                 done_clicked = true;
             }

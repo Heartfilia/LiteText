@@ -84,6 +84,7 @@ pub(crate) fn claim(path: &Path) -> io::Result<std::fs::File> {
         .parent()
         .ok_or_else(|| io::Error::other("Mirror has no parent"))?;
     std::fs::create_dir_all(parent)?;
+    let _namespace_gate = edit_claim_gate(parent)?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("Mirror has no name"))?;
@@ -113,7 +114,7 @@ fn create_mirror(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn root_lock(root: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn root_lock(root: &Path) -> io::Result<std::fs::File> {
     use fs2::FileExt;
     std::fs::create_dir_all(root)?;
     let file = std::fs::OpenOptions::new()
@@ -366,20 +367,72 @@ fn maintain_edits(root: &Path, referenced: &std::collections::HashSet<PathBuf>) 
     Ok(())
 }
 
-/// A mirror that moved to a new window namespace leaves its old directory
-/// empty; remove it so each launch does not accumulate directories.
+/// Serialize quarantine/namespace retirement with new claims. Flat draft
+/// parents share `.litetext-claims.lock`; flat and namespaced edit mirrors share
+/// `edits/.namespace-cleanup.lock`. Acquire root_lock before these gates, never
+/// the reverse. Existing owners retain sidecar locks after this short gate is
+/// released, so cleanup must additionally acquire every selected sidecar.
+/// Callers hold the returned file until the sidecar is acquired or moved.
+pub(crate) fn edit_claim_gate(parent: &Path) -> io::Result<Option<std::fs::File>> {
+    use fs2::FileExt;
+    let edits = parent.parent().filter(|p| p.file_name().is_some_and(|n| n == "edits"));
+    let gate_path = match edits { Some(edits) => edits.join(".namespace-cleanup.lock"), None if parent.file_name().is_some_and(|n|n=="edits") => parent.join(".namespace-cleanup.lock"), None => parent.join(".litetext-claims.lock") };
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(gate_path)?;
+    file.try_lock_exclusive()?;
+    // A cleanup could have removed this directory before the gate was acquired.
+    std::fs::create_dir_all(parent)?;
+    Ok(Some(file))
+}
+
+/// Retire only empty or lock-only namespaces. Unknown files and all actual
+/// mirror content are retained; no recursive deletion is used.
 fn remove_empty_edit_dirs(root: &Path) {
     let edits = root.join("edits");
+    if !std::fs::symlink_metadata(&edits).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) { return; }
+    use fs2::FileExt;
+    let Ok(gate) = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(edits.join(".namespace-cleanup.lock")) else { return; };
+    if gate.try_lock_exclusive().is_err() { return; }
     let Ok(entries) = std::fs::read_dir(&edits) else {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        let name = entry.file_name();
+        let known_namespace = name.to_str().is_some_and(|name| name.starts_with("window-") || name.starts_with("process-"));
+        if !known_namespace || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        if std::fs::read_dir(entry.path()).is_ok_and(|mut children| children.next().is_none()) {
-            let _ = std::fs::remove_dir(entry.path());
+        let directory = entry.path();
+        // Resolve and check the exact deletion boundary before any removal.
+        let Ok(resolved) = std::fs::canonicalize(&directory) else { continue; };
+        let Ok(resolved_edits) = std::fs::canonicalize(&edits) else { continue; };
+        if resolved.parent() != Some(resolved_edits.as_path()) { continue; }
+        let Ok(children) = std::fs::read_dir(&resolved) else { continue; };
+        let mut locks = Vec::new();
+        let mut finder_metadata = Vec::new();
+        let mut safe = true;
+        for child in children {
+            let Ok(child) = child else { safe=false;break; };
+            let path = child.path();
+            if child.file_name()==".DS_Store" && child.file_type().is_ok_and(|kind|kind.is_file()) {
+                finder_metadata.push(path);continue;
+            }
+            let known = child.file_name().to_str().is_some_and(|name| name.starts_with('.') && name.ends_with(".litetext-lock"));
+            if !known || !child.file_type().is_ok_and(|kind| kind.is_file())
+                || !child.metadata().is_ok_and(|meta| meta.len()==0) { safe=false;break; }
+            let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {safe=false;break;};
+            if file.try_lock_exclusive().is_err() {safe=false;break;}
+            locks.push((path,file));
         }
+        if !safe {continue;}
+        // Gate excludes new claims. All sidecar locks were acquired together;
+        // release handles for Windows before unlinking, while retaining gate.
+        let paths: Vec<_> = locks.into_iter().map(|(path,file)| {drop(file);path}).chain(finder_metadata).collect();
+        for path in paths {
+            if path.parent()==Some(resolved.as_path()) {let _=std::fs::remove_file(path);}
+        }
+        let _=std::fs::remove_dir(&resolved);
     }
 }
 
@@ -634,8 +687,8 @@ impl LiteTextApp {
         }
     }
 
-    /// Startup housekeeping for the scratch directory: persist draft metadata
-    /// and flatten edit mirrors left in old per-window directories.
+    /// Startup housekeeping: persist metadata and remove empty edit namespaces.
+    /// Nonempty mirrors stay at stable paths for closed-window recovery.
     pub(crate) fn scratch_maintenance(&mut self) {
         self.flush_draft_meta();
         let Some(root) = self.scratch_root() else {
@@ -650,6 +703,7 @@ impl LiteTextApp {
         if let Err(error) = maintain_edits(&root, &referenced) {
             self.report_scratch_error(&error);
         }
+        remove_empty_edit_dirs(&root);
     }
 
     /// Write changed untitled buffers and unsaved real-file edits. A `None`
@@ -1134,6 +1188,83 @@ impl LiteTextApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_gates_block_flat_and_namespaced_claims_without_root_recursion() {
+        let root = tempfile::tempdir().unwrap();
+        let edits = root.path().join("edits");
+        std::fs::create_dir_all(&edits).unwrap();
+        let root_held = root_lock(root.path()).unwrap();
+        // A root-held allocation can claim: claim must not reacquire root_lock.
+        drop(claim(&root.path().join("untitled.txt")).unwrap());
+        let draft_gate = edit_claim_gate(root.path()).unwrap();
+        assert!(claim(&root.path().join("another.txt")).is_err());
+        drop(draft_gate);
+        let edit_gate = edit_claim_gate(&edits).unwrap();
+        assert!(claim(&edits.join("flat.txt")).is_err());
+        assert!(claim(&edits.join("window-a/namespaced.txt")).is_err());
+        drop(edit_gate);
+        let lease = claim(&edits.join("window-a/namespaced.txt")).unwrap();
+        // Claim releases the gate, but retains independent mirror ownership.
+        let available_gate = edit_claim_gate(&edits).unwrap();
+        drop(available_gate);
+        assert!(claim(&edits.join("window-a/namespaced.txt")).is_err());
+        drop(lease);
+        drop(root_held);
+    }
+
+    #[test]
+    fn lock_only_namespaces_are_removed_but_live_locks_and_mirrors_survive() {
+        let root=tempfile::tempdir().unwrap();
+        let stale=root.path().join("edits/window-stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join(".old.txt.litetext-lock"),[]).unwrap();
+        let live=root.path().join("edits/window-live/mirror.txt");
+        let held=claim(&live).unwrap();
+        let unknown=root.path().join("edits/window-unknown");
+        std::fs::create_dir_all(&unknown).unwrap();
+        std::fs::write(unknown.join(".foreign-lock"),[]).unwrap();
+        let data=root.path().join("edits/window-data");std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("mirror.txt"),"unsaved").unwrap();
+        remove_empty_edit_dirs(root.path());
+        assert!(!stale.exists());assert!(live.parent().unwrap().exists());assert!(unknown.exists());
+        assert_eq!(std::fs::read_to_string(data.join("mirror.txt")).unwrap(),"unsaved");
+        drop(held);
+        remove_empty_edit_dirs(root.path());
+        assert!(!live.parent().unwrap().exists());
+        // A future claim recreates the namespace under the same gate.
+        let _again=claim(&live).unwrap();
+        assert!(live.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn finder_only_namespace_is_empty_but_real_content_is_retained(){
+        let root=tempfile::tempdir().unwrap();
+        let empty=root.path().join("edits/window-finder");let kept=root.path().join("edits/window-content");
+        for dir in [&empty,&kept]{std::fs::create_dir_all(dir).unwrap();std::fs::write(dir.join(".DS_Store"),"finder").unwrap();}
+        std::fs::write(kept.join("content.txt"),"unsaved").unwrap();
+        remove_empty_edit_dirs(root.path());
+        assert!(!empty.exists());assert!(kept.join(".DS_Store").exists());
+        assert_eq!(std::fs::read_to_string(kept.join("content.txt")).unwrap(),"unsaved");
+    }
+
+    #[test]
+    fn startup_maintenance_removes_only_empty_known_edit_namespaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let edits = temp.path().join("edits");
+        for name in ["window-empty", "process-123", "window-kept", "personal-folder"] {
+            std::fs::create_dir_all(edits.join(name)).unwrap();
+        }
+        std::fs::write(edits.join("window-kept/mirror.txt"), "unsaved").unwrap();
+        let mut app = test_app(temp.path());
+        app.scratch_maintenance();
+        assert!(!edits.join("window-empty").exists());
+        assert!(!edits.join("process-123").exists());
+        assert!(edits.join("personal-folder").is_dir());
+        assert_eq!(std::fs::read_to_string(edits.join("window-kept/mirror.txt")).unwrap(), "unsaved");
+        app.scratch_maintenance();
+        assert!(edits.join("window-kept").is_dir());
+    }
 
     fn test_app(root: &Path) -> LiteTextApp {
         LiteTextApp {
