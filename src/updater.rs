@@ -33,6 +33,9 @@ pub(crate) struct Settings {
     proxy_enabled: bool,
     proxy_url: String,
 }
+impl Settings {
+    pub(crate) fn proxy_is_enabled(&self) -> bool { self.proxy_enabled }
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -65,6 +68,7 @@ enum Event {
 }
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) diagnostics: crate::update_diagnostics::State,
     receiver: Option<mpsc::Receiver<Event>>,
     release: Option<Release>,
     checked: Option<(Instant, Settings)>,
@@ -1063,6 +1067,7 @@ impl LiteTextApp {
         }
         let settings = self.updates.clone();
         let release = self.updater.release.clone();
+        self.updater.diagnostics.record(if install {"download / 下载校验"} else {"check / 检查版本"},"started",release.as_ref().map(|r|r.tag_name.as_str()));
         let (tx, rx) = mpsc::channel();
         self.updater.receiver = Some(rx);
         self.updater.message = "连接 GitHub / Connecting to GitHub…".into();
@@ -1131,6 +1136,7 @@ impl LiteTextApp {
                     self.updater.next_auto_check = Some(Instant::now() + remaining);
                     self.updater.receiver = None;
                     self.updater.message.clear();
+                    self.updater.diagnostics.record("check / 检查版本","cooldown skipped",None);
                 }
                 Some(Ok(Event::Progress(message))) => self.updater.message = message,
                 Some(Ok(Event::Checked(release))) => {
@@ -1144,11 +1150,13 @@ impl LiteTextApp {
                         }
                         None => "暂无适用于当前平台的稳定版，仓库可能仅有测试版 / No compatible stable release; prereleases may exist".into(),
                     };
+                    self.updater.diagnostics.record("check / 检查版本",if release.is_some(){"completed"}else{"no compatible release"},release.as_ref().map(|r|r.tag_name.as_str()));
                     self.updater.release = release;
                     self.updater.checked = Some((Instant::now(), self.updates.clone()));
                     self.updater.receiver = None;
                 }
                 Some(Ok(Event::Ready(prepared))) => {
+                    self.updater.diagnostics.record("download / 下载校验","ready",Some(&prepared.plan.version));
                     self.updater.prepared = Some(*prepared);
                     self.updater.message =
                         "更新已就绪，重启前将备份工作区 / Ready to restart".into();
@@ -1160,11 +1168,13 @@ impl LiteTextApp {
                         "updater",
                         "Update operation failed; URL and raw error omitted",
                     );
+                    self.updater.diagnostics.record("update operation / 更新任务","failed (raw error omitted)",None);
                     self.updater.message = format!("更新失败 / Update failed: {error}");
                     self.updater.receiver = None;
                 }
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
                     self.diagnostic_event("ERROR", "updater", "Update worker disconnected");
+                    self.updater.diagnostics.record("update operation / 更新任务","worker disconnected",None);
                     self.updater.message = "Update worker disconnected".into();
                     self.updater.receiver = None;
                 }
@@ -1176,6 +1186,10 @@ impl LiteTextApp {
         if let Some(path) = status_path()
             && let Ok(message) = fs::read_to_string(&path)
         {
+            let outcome=if message.starts_with("更新完成 / Updated to ") {"installed"}
+                else if message.ends_with("Startup not acknowledged; rolled back") {"rolled back"}
+                else {"failed or legacy result (rollback unconfirmed)"};
+            self.updater.diagnostics.record("installer / 安装助手",outcome,None);
             self.updater.message = message;
             let _ = fs::remove_file(path);
             self.updater.status_loaded = true;
@@ -1186,10 +1200,13 @@ impl LiteTextApp {
             return;
         }
         self.updater.restart = false;
+        self.updater.diagnostics.record("handoff / 安装交接","started",None);
         if !self.backup_or_report() {
+            self.updater.diagnostics.record("handoff / 安装交接","workspace backup failed",None);
             return;
         }
         if let Err(error) = self.save_preferences(true) {
+            self.updater.diagnostics.record("handoff / 安装交接","preferences save failed",None);
             self.updater.message =
                 format!("Unable to save preferences; restart cancelled: {error}");
             return;
@@ -1230,6 +1247,7 @@ impl LiteTextApp {
             Ok(())
         })();
         if let Err(error) = result {
+            self.updater.diagnostics.record("handoff / 安装交接","failed",None);
             self.updater.message = error.to_string();
             return;
         }
@@ -1448,6 +1466,7 @@ impl LiteTextApp {
                 && ui.button(if zh { "取消" } else { "Cancel" }).clicked()
             {
                 self.updater.prepared = None;
+                self.updater.diagnostics.record("install / 安装","cancelled",None);
                 self.updater.message = if zh {
                     "已取消安装"
                 } else {
@@ -1493,6 +1512,9 @@ impl LiteTextApp {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("update_status_rect"), status.rect));
         }
+        let diagnostics = ui.button(if zh {"更新与发布诊断…"}else{"Update & release diagnostics…"});
+        ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("settings_update_diagnostics_rect"),diagnostics.rect));
+        if diagnostics.clicked(){self.updater.diagnostics.open=true;}
         if VERSION == "dev" {
             ui.label(
                 egui::RichText::new(if zh {

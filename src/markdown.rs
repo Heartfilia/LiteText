@@ -5,6 +5,9 @@
 //! CommonMark implementation: it covers headings, paragraphs, lists, quotes,
 //! fenced code, rules, simple tables and the common inline styles.
 use crate::{Lang, LoadedFile, Palette};
+#[path = "markdown_links.rs"]
+mod links;
+
 use eframe::egui;
 use egui::{Color32, FontFamily, FontId, Stroke};
 use serde::{Deserialize, Serialize};
@@ -47,6 +50,7 @@ pub(crate) struct State {
     /// Heading byte offset requested by the right-hand outline.
     pub(crate) toc_target: Option<usize>,
     outline: OutlineState,
+    link_editor: links::State,
     /// Byte offset waiting for the platform's paste event after the rendered
     /// right-click menu asked for the clipboard.
     pub(crate) paste_at: Option<usize>,
@@ -602,6 +606,7 @@ pub(crate) fn live_editor(
     let body = body_size(file);
     let avail = ui.available_width().max(240.0);
     let mut editing = file.markdown.editing.take();
+    let mut link_editor = std::mem::take(&mut file.markdown.link_editor);
     let mut cell_editing = file.markdown.cell_editing.take();
     // External undo/source edits are authoritative; never replay a stale cell.
     if cell_editing
@@ -989,6 +994,14 @@ pub(crate) fn live_editor(
                                 }
                             }
                             let response = output.response;
+                            if !code && response.clicked() && let Some(pos)=response.interact_pointer_pos()
+                                && let Some(byte)=links::hit_label(&output.galley,&edit.text,pos-output.galley_pos) {
+                                    let mut click_text=text.clone();
+                                    click_text.replace_range(edit.range.clone(),&edit.text);
+                                    if links::handle_click(ui,&mut link_editor,&click_text,edit.range.start+byte,pos) {
+                                        ui.ctx().memory_mut(|m|m.surrender_focus(edit_id));
+                                    }
+                            }
                             if matches!(block.kind, Kind::Heading(_)) {
                                 heading_positions.push((block.range.start, response.rect.top()));
                             }
@@ -1081,6 +1094,7 @@ pub(crate) fn live_editor(
                             if !fresh
                                 && response.lost_focus()
                                 && !response.context_menu_opened()
+                                && !link_editor.is_open()
                                 && !ui.memory(|memory| {
                                     memory.has_focus(egui::Id::new((
                                         "markdown_code_lang",
@@ -1159,13 +1173,17 @@ pub(crate) fn live_editor(
                                     body,
                                     pal,
                                 );
-                                clicked = Some((
-                                    block.range.clone(),
-                                    raw.to_owned(),
-                                    block.line_start,
-                                    cursor,
-                                    matches!(block.kind, Kind::Code(_)),
-                                ));
+                                let link_used = rendered_link_hit(ui,raw,pos-response.rect.min,&block.kind,content,body,pal)
+                                    .is_some_and(|byte|links::handle_click(ui,&mut link_editor,&text,block.range.start+byte,pos));
+                                if !link_used {
+                                    clicked = Some((
+                                        block.range.clone(),
+                                        raw.to_owned(),
+                                        block.line_start,
+                                        cursor,
+                                        matches!(block.kind, Kind::Code(_)),
+                                    ));
+                                }
                             }
                             response.context_menu(|menu| {
                                 insert_context_menu(
@@ -1241,6 +1259,10 @@ pub(crate) fn live_editor(
     #[cfg(not(test))]
     let _ = live_scroll;
 
+    if let Some((range,replacement))=links::show_popup(ui,&mut link_editor,&text) {
+        pending=Some((range,replacement));editing=None;changed=true;
+    }
+    file.markdown.link_editor=link_editor;
     if let Some((range, replacement)) = pending {
         let new_len = replacement.len();
         text.replace_range(range.clone(), &replacement);
@@ -2649,9 +2671,79 @@ fn wrap_selection(text: &mut String, selection: Range<usize>, left: &str, right:
     let end = selection.end.min(count).max(start);
     let a = char_to_byte(text, start);
     let b = char_to_byte(text, end);
+    if left == "[" {
+        for link in links::parse(text) {
+            // Mouse selection is normalized to visible label characters; allow
+            // hidden syntax at either edge without requiring a literal URL match.
+            if link.label.start == a && link.label.end == b {
+                let open=link.label.start-1;
+                if let Some((consumed,label))=link_parts(&text[open..],"[") {
+                    let label=label.to_owned();
+                    text.replace_range(open..open+consumed,&label);
+                    return start-1..end-1;
+                }
+            }
+        }
+    }
+    if left == right && matches!(left, "*" | "**" | "`") {
+        let marker = left.as_bytes()[0];
+        let width = left.len();
+        if marker == b'*' {
+            let before=text[..a].bytes().rev().take_while(|&c|c==b'*').count();
+            let after=text[b..].bytes().take_while(|&c|c==b'*').count();
+            // Three markers mean both styles; toggle only the requested style.
+            if before==3 && after==3 {
+                text.replace_range(b..b+width,"");
+                text.replace_range(a-width..a,"");
+                return start-width..end-width;
+            }
+        }
+        // Require exact delimiter runs: italic must never consume half a bold
+        // run, nor code delimiters half a longer backtick fence.
+        let pair_at = |open: usize, close: usize| {
+            text.get(open..open + width) == Some(left)
+                && text.get(close..close + width) == Some(right)
+                && (open == 0 || text.as_bytes()[open - 1] != marker)
+                && (close + width == text.len() || text.as_bytes()[close + width] != marker)
+                && (open + width == close || (text.as_bytes().get(open + width) != Some(&marker)
+                    && close.checked_sub(1).and_then(|i| text.as_bytes().get(i)) != Some(&marker)))
+        };
+        // Most common: the selection is the visible text, with hidden markers
+        // immediately outside it. This also handles an empty insertion pair.
+        if a >= width && b + width <= text.len() && pair_at(a - width, b) {
+            text.replace_range(b..b + width, "");
+            text.replace_range(a - width..a, "");
+            return start - width..end - width;
+        }
+        // Also accept an explicitly selected source span including delimiters.
+        if b >= a + 2 * width && pair_at(a, b - width) {
+            text.replace_range(b - width..b, "");
+            text.replace_range(a..a + width, "");
+            return start..end - 2 * width;
+        }
+    }
     text.insert_str(b, right);
     text.insert_str(a, left);
     start + left.chars().count()..end + left.chars().count()
+}
+
+/// Mouse reselection may include some zero-width hidden marker characters.
+/// Trim only hidden syntax at selection edges before toggling the visible run.
+fn visible_format_selection(text:&str, selection:Range<usize>,ui:&egui::Ui)->Range<usize>{
+    if selection.is_empty(){return selection;}
+    let job=editing_job_for(text,&FontId::proportional(14.0),ui.visuals().text_color(),&crate::DARK,1000.0,false);
+    let mut hidden=vec![false;text.chars().count()];
+    for section in &job.sections {
+        if section.format.color==Color32::TRANSPARENT {
+            let start=text[..section.byte_range.start].chars().count();
+            let end=start+text[section.byte_range.clone()].chars().count();
+            hidden[start..end].fill(true);
+        }
+    }
+    let mut start=selection.start.min(hidden.len());let mut end=selection.end.min(hidden.len());
+    while start<end && hidden[start]{start+=1;}
+    while end>start && hidden[end-1]{end-=1;}
+    if start==end{selection}else{start..end}
 }
 
 fn apply_format_shortcut(
@@ -2670,6 +2762,7 @@ fn apply_format_shortcut(
     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     let range = state.cursor.char_range().unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count())));
     let selected = range.primary.index.min(range.secondary.index)..range.primary.index.max(range.secondary.index);
+    let selected = visible_format_selection(text, selected, ui);
     let selected = wrap_selection(text, selected, left, right);
     state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
         egui::text::CCursor::new(selected.start), egui::text::CCursor::new(selected.end))));
@@ -3504,6 +3597,16 @@ fn push_inline_fmt(
             index += consumed;
             plain_start = index;
             continue;
+        }
+        if rest.starts_with("***")
+            && let Some((consumed, inner)) = delimited(rest, "***", "***")
+        {
+            if plain_start < index { append_mapped(job,&text[plain_start..index],origin+plain_start..origin+index,base.clone(),highlight,pal); }
+            let mut strong = base.clone();
+            strong.font_id = FontId::new(base.font_id.size, FontFamily::Name("bold".into()));
+            strong.italics = true;
+            push_inline_fmt(job,inner,&strong,pal,highlight,origin+index+3);
+            index += consumed; plain_start = index; continue;
         }
         if rest.starts_with("**") || rest.starts_with("__") {
             let marker = &rest[..2];
@@ -4519,6 +4622,16 @@ fn push_inline_editing(
             plain_start = index;
             continue;
         }
+        if rest.starts_with("***")
+            && let Some((consumed,inner))=delimited(rest,"***","***")
+        {
+            job.append(&text[plain_start..index],0.0,base.clone());
+            job.append("***",0.0,marker_format(base,pal,true));
+            let mut strong=base.clone();strong.font_id=FontId::new(base.font_id.size,FontFamily::Name("bold".into()));strong.italics=true;
+            push_inline_editing(job,inner,&strong,pal);
+            job.append("***",0.0,marker_format(base,pal,true));
+            index+=consumed;plain_start=index;continue;
+        }
         if (rest.starts_with("**") || rest.starts_with("__"))
             && let Some((consumed, inner)) = delimited(rest, &rest[..2], &rest[..2])
         {
@@ -4593,6 +4706,19 @@ fn table_visible_cursor_byte(raw: &str, cursor: usize, body: f32, pal: &Palette)
         }
     }
     end
+}
+
+fn rendered_link_hit(ui:&egui::Ui,raw:&str,relative:egui::Vec2,kind:&Kind,content:f32,body:f32,pal:&Palette)->Option<usize>{
+    if matches!(kind,Kind::Code(_)|Kind::Table){return None;}
+    let (top,_)=editing_space(kind,body);
+    let (width,x)=match kind {
+        Kind::Quote|Kind::Callout(_)=>((content-28.0).max(24.0),14.0),
+        Kind::List{..}=>((content-22.0).max(24.0),22.0),
+        _=>(content,0.0),
+    };
+    let galley=ui.fonts(|fonts|fonts.layout_job(editing_job(raw,&FontId::proportional(body),pal.text_main,pal,width)));
+    let center=if matches!(kind,Kind::Heading(_)){((width-galley.size().x)*0.5).max(0.0)}else{0.0};
+    links::hit_label(&galley,raw,relative-egui::vec2(x+center,top))
 }
 
 /// Map a click inside a rendered block back to a character offset in its raw
@@ -4685,7 +4811,7 @@ fn delimited<'a>(text: &'a str, open: &str, close: &str) -> Option<(usize, &'a s
     let inner = &rest[..end];
     // In-progress emphasis is literal until it encloses real content.
     // In particular ** must not be treated as an empty *...* span.
-    if matches!(open, "*" | "**" | "_" | "__" | "~~")
+    if matches!(open, "*" | "**" | "***" | "_" | "__" | "~~")
         && (inner.trim().is_empty() || inner.chars().all(|ch| matches!(ch, '*' | '_' | '~') || ch.is_whitespace()))
     {
         return None;
@@ -5610,6 +5736,78 @@ mod tests {
                 .map(|s| &editing.text[s.byte_range.clone()]).collect();
             assert_eq!(visible_edit,visible,"editing: {source}");
         }
+    }
+
+    #[test]
+    fn link_shortcut_removes_existing_url_and_keeps_unicode_label(){
+        let mut text="前 [中文](https://example.com/path) 后".to_owned();
+        let range=wrap_selection(&mut text,3..5,"[","](https://)");
+        assert_eq!(text,"前 中文 后");assert_eq!(range,2..4);
+        let range=wrap_selection(&mut text,range,"[","](https://)");
+        assert_eq!(text,"前 [中文](https://) 后");
+        wrap_selection(&mut text,range,"[","](https://)");
+        assert_eq!(text,"前 中文 后");
+    }
+
+    #[test]
+    fn combined_bold_italic_renders_and_toggles_each_style_independently(){
+
+        let source="***中文 English***";
+        let job=inline_job(source,FontId::proportional(14.0),crate::DARK.text_main,&crate::DARK,500.0,None);
+        assert_eq!(job.text,"中文 English");
+        assert!(job.sections.iter().all(|s|s.format.italics && s.format.font_id.family==FontFamily::Name("bold".into())));
+        for (marker,remaining) in [("*","**中文 English**"),("**","*中文 English*")]{
+            let mut text=source.to_owned();let end=3+"中文 English".chars().count();
+            wrap_selection(&mut text,3..end,marker,marker);
+            assert_eq!(text,remaining);
+        }
+        let mut text="word".to_owned();
+        let range=wrap_selection(&mut text,0..4,"**","**");
+        let range=wrap_selection(&mut text,range,"*","*");
+        assert_eq!(text,"***word***");
+        let range=wrap_selection(&mut text,range,"**","**");assert_eq!(text,"*word*");
+        wrap_selection(&mut text,range,"*","*");assert_eq!(text,"word");
+    }
+
+    #[test]
+    fn reselected_visible_emphasis_trims_any_hidden_marker_edges_before_toggle(){
+
+        let ctx=egui::Context::default();
+        let _=ctx.run(egui::RawInput::default(),|ctx|{egui::CentralPanel::default().show(ctx,|ui|{
+            for marker in ["*","**","`"]{
+                let original=format!("before {marker}中文{marker} after");
+                let visible_start=7+marker.len();let visible_end=visible_start+2;
+                for start in 7..=visible_start {for end in visible_end..=visible_end+marker.len(){
+                    let selected=visible_format_selection(&original,start..end,ui);
+                    let mut text=original.clone();wrap_selection(&mut text,selected,marker,marker);
+                    assert_eq!(text,"before 中文 after","{marker} {start}..{end}");
+                }}
+            }
+        });});
+    }
+
+    #[test]
+    fn format_shortcuts_toggle_unicode_and_empty_pairs_without_eating_other_runs() {
+        for marker in ["**", "*", "`"] {
+            let mut text = "前 中文 后".to_owned();
+            let original = text.clone();
+            let range = wrap_selection(&mut text, 2..4, marker, marker);
+            let range = wrap_selection(&mut text, range, marker, marker);
+            assert_eq!(text, original); assert_eq!(range, 2..4);
+            let mut empty = "hello".to_owned();
+            let range = wrap_selection(&mut empty, 5..5, marker, marker);
+            assert_eq!(wrap_selection(&mut empty, range, marker, marker), 5..5);
+            assert_eq!(empty, "hello");
+        }
+        let mut text = "**中文**".to_owned();
+        assert_eq!(wrap_selection(&mut text, 0..6, "**", "**"), 0..2);
+        assert_eq!(text, "中文");
+        let mut text = "**xx**".to_owned();
+        wrap_selection(&mut text, 2..4, "*", "*");
+        assert_eq!(text, "***xx***", "italic adds emphasis instead of removing half a bold run");
+        let mut text = "```code```".to_owned();
+        wrap_selection(&mut text, 3..7, "`", "`");
+        assert_eq!(text, "````code````", "longer runs are never partially removed");
     }
 
     #[test]
@@ -8790,6 +8988,25 @@ mod tests {
         state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0),egui::text::CCursor::new(2))));state.store(&ctx,id);
         draw(&ctx,&mut app,vec![egui::Event::Key {key:egui::Key::B,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::COMMAND}]);
         assert_eq!(app.active().unwrap().draft_text.as_deref(),Some("**中文** sample"));
+        draw(&ctx,&mut app,vec![egui::Event::Key {key:egui::Key::B,physical_key:None,pressed:false,repeat:false,modifiers:egui::Modifiers::COMMAND}]);
+        draw(&ctx,&mut app,vec![egui::Event::Key {key:egui::Key::B,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::COMMAND}]);
+        assert_eq!(app.active().unwrap().draft_text.as_deref(),Some(source),"second shortcut removes exactly its markers");
+    }
+
+    #[test]
+    fn live_link_click_opens_editor_instead_of_editing_raw_block(){
+        let ctx=egui::Context::default();crate::setup_fonts(&ctx);
+        let mut app=markdown_app();
+        let file=app.active_mut().unwrap();file.draft_text=Some("[Example](https://example.com)".into());file.sync_draft();file.markdown_mode=Mode::Live;
+        let mut output=draw(&ctx,&mut app,vec![]);
+        for _ in 0..3{output=draw(&ctx,&mut app,vec![]);}
+        let pos=output.shapes.iter().find_map(|shape|match &shape.shape{
+            egui::Shape::Text(text)if text.galley.text()=="Example"=>Some(text.pos+egui::vec2(12.0,7.0)),_=>None,
+        }).unwrap();
+        for pressed in [true,false]{draw(&ctx,&mut app,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+        assert!(app.active().unwrap().markdown.link_editor.is_open());
+        assert!(app.active().unwrap().markdown.editing.is_none());
+        assert_eq!(app.active().unwrap().draft_text.as_deref(),Some("[Example](https://example.com)"));
     }
 
     #[test]

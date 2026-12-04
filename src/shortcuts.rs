@@ -712,7 +712,10 @@ impl LiteTextApp {
                     "draft_editor"
                 })
                 .with(file.id);
-                self.tab_mode.remap(ctx, id);
+                if !file.editor_state.caret_active && file.editor_state.block.is_none() {
+                    self.tab_mode.remap(ctx, id);
+                }
+                ctx.data_mut(|d|d.insert_temp(egui::Id::new("multicaret_tab_mode"),self.tab_mode));
             }
         }
         save
@@ -948,9 +951,9 @@ impl LiteTextApp {
                                         }
                                         ui.add_space(6.0);
                                         ui.label(egui::RichText::new(if zh {
-                                            "固定快捷键：仅实时渲染中正在编辑的正文／标题生效。选区两端添加标记；无选区时光标留在标记之间。代码块及输入法组合输入期间不生效。"
+                                            "固定快捷键：仅实时渲染中正在编辑的正文／标题生效。加粗、斜体和行内代码可再次按键移除紧邻的对应标记；链接可插入模板或移除选中文字的链接。无选区时光标留在标记之间。代码块及输入法组合输入期间不生效。"
                                         } else {
-                                            "Fixed shortcuts for focused prose/headings in Live view. Wraps the selection, or places an empty caret between markers. Disabled in code blocks and during IME composition."
+                                            "Fixed shortcuts for focused prose/headings in Live view. Bold, italic and inline code toggle adjacent matching markers; links insert a template or unlink the selected label. An empty caret stays between markers. Disabled in code blocks and during IME composition."
                                         }).small().color(pal.text_faint));
                                     }
                                     for &action in ACTIONS.iter().filter(|a| group < 3 && a.group() == group) {

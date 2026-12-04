@@ -67,6 +67,7 @@ mod text_tools;
 mod timing;
 mod undo_settings;
 mod updater;
+mod update_diagnostics;
 mod smoke;
 mod cache_center;
 mod cache_cleanup;
@@ -3820,6 +3821,8 @@ impl LiteTextApp {
                 egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 1120.0), (ctx.screen_rect().height() - 100.0).clamp(260.0, 620.0))
             } else if self.about_page {
                 egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 600.0), (ctx.screen_rect().height() - 100.0).clamp(260.0, 520.0))
+            } else if self.updater.diagnostics.open {
+                egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 700.0), (ctx.screen_rect().height() - 80.0).clamp(260.0, 620.0))
             } else if self.cache_center_page {
                 egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 780.0), (ctx.screen_rect().height() - 80.0).clamp(260.0, 700.0))
             } else if self.font_page {
@@ -3848,6 +3851,8 @@ impl LiteTextApp {
                     self.font_ui(ui, pal);
                 } else if self.about_page {
                     self.about_ui(ui, pal);
+                } else if self.updater.diagnostics.open {
+                    self.update_diagnostics_ui(ui, pal);
                 } else if self.cache_center_page {
                     self.cache_center_ui(ui, pal);
                 } else {
@@ -4140,6 +4145,8 @@ impl LiteTextApp {
                 self.font_previews.clear();
             } else if self.about_page {
                 self.about_page = false;
+            } else if self.updater.diagnostics.open {
+                self.updater.diagnostics.open = false;
             } else if self.cache_center_page {
                 self.cache_center_page = false;
             } else {
@@ -4369,9 +4376,8 @@ impl LiteTextApp {
                                 if remaining <= 20.0 {
                                     break;
                                 }
-                                let size = (egui::vec2(handle.aspect_ratio() * HEIGHT, HEIGHT)
-                                    * 0.82)
-                                    .min(egui::vec2(remaining, HEIGHT));
+                                let mut size = egui::vec2(handle.aspect_ratio() * HEIGHT, HEIGHT);
+                                if size.x > remaining { size *= remaining / size.x; }
                                 let image = egui::Rect::from_min_size(
                                     egui::pos2(cursor, rect.center().y - size.y * 0.5),
                                     size,
@@ -4383,7 +4389,7 @@ impl LiteTextApp {
                                         egui::pos2(0.0, 0.0),
                                         egui::pos2(1.0, 1.0),
                                     ),
-                                    pal.text_faint,
+                                    pal.text_main,
                                 );
                                 cursor += size.x + gap;
                                 remaining -= size.x + gap;
@@ -5594,9 +5600,15 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
             } else {
                 String::new()
             };
-            let updated = block_select::apply_edits(&current, &edits, &replacement);
+            let mode=ui.ctx().data(|d|d.get_temp::<whitespace::TabMode>(egui::Id::new("multicaret_tab_mode"))).unwrap_or_default();
+            let special=block_select::indent_input(&current,&file.editor_state.block_carets,&edits,&replacement,action==Unindent,mode,if ending==line_endings::LineEnding::Crlf {"\r\n"}else{"\n"});
+            let (updated,special_carets)=if let Some((text,carets))=special {(text,Some(carets))}else{(block_select::apply_edits(&current,&edits,&replacement),None)};
             text_tools::replace_range(file, ui.ctx(), 0..current.len(), updated);
-            if caret_mode {
+            if let Some(carets)=special_carets {
+                file.editor_state.block=None;
+                file.editor_state.caret_active = !carets.is_empty();
+                file.editor_state.block_carets=carets;
+            } else if caret_mode {
                 // Every earlier row's edit shifts this caret by the same delta;
                 // an insertion at the caret itself moves past the new text.
                 let inserted = replacement.chars().count() as isize;

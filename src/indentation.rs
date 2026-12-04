@@ -3,7 +3,7 @@ use crate::{LoadedFile, ViewMode, line_commands, whitespace::TabMode};
 use eframe::egui;
 
 pub(crate) fn handle_tab(file: &mut LoadedFile, ctx: &egui::Context, mode: TabMode) {
-    if file.is_binary || file.view != ViewMode::Text {
+    if file.is_binary || file.view != ViewMode::Text || file.editor_state.caret_active || file.editor_state.block.is_some() {
         return;
     }
     let id = egui::Id::new(if file.editor_state.large.active {

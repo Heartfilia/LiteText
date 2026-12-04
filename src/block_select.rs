@@ -21,6 +21,7 @@ pub(crate) enum Command {
     Delete,
     Backspace,
     Insert,
+    Unindent,
 }
 
 pub(crate) fn is_caret(block: Block) -> bool {
@@ -63,6 +64,9 @@ pub(crate) fn take_command(ui: &egui::Ui) -> Option<Command> {
             command = Some(Command::Cut);
         }
     });
+    if command.is_none() && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+        command = Some(Command::Unindent);
+    }
     if command.is_none()
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
     {
@@ -186,7 +190,7 @@ pub(crate) fn edits_for_carets(
     carets
         .iter()
         .filter_map(|&caret| match command {
-            Command::Insert => Some((caret, caret)),
+            Command::Insert | Command::Unindent => Some((caret, caret)),
             Command::Copy | Command::Cut => None,
             Command::Delete => {
                 (chars.get(caret).is_some_and(|ch| *ch != '\n')).then_some((caret, caret + 1))
@@ -214,7 +218,7 @@ pub(crate) fn edits_for(
     carets
         .iter()
         .filter_map(|&caret| match command {
-            Command::Insert => Some((caret, caret)),
+            Command::Insert | Command::Unindent => Some((caret, caret)),
             Command::Copy | Command::Cut => None,
             Command::Delete => {
                 (chars.get(caret).is_some_and(|ch| *ch != '\n')).then_some((caret, caret + 1))
@@ -354,6 +358,44 @@ pub(crate) fn move_carets(text: &str, carets: &mut Vec<usize>, arrow: Arrow) {
     }
     carets.sort_unstable();
     carets.dedup();
+}
+
+/// Special input produces per-caret replacements and remaps all caret offsets.
+/// Returns None for ordinary text so paste and typing retain their exact bytes.
+pub(crate) fn indent_input(text:&str,carets:&[usize],ranges:&[(usize,usize)],input:&str,unindent:bool,mode:crate::whitespace::TabMode,newline:&str)->Option<(String,Vec<usize>)> {
+    if !unindent && input!="\t" && input!="\n" {return None;}
+    let chars:Vec<_>=text.chars().collect();
+    let mut edits:Vec<(usize,usize,String)>=Vec::new();
+    let targets:Vec<_>=if ranges.is_empty(){carets.iter().map(|&p|(p,p)).collect()}else{ranges.to_vec()};
+    for (a,b) in targets {
+        let start=a.min(chars.len());let end=b.min(chars.len()).max(start);
+        let line=chars[..start].iter().rposition(|&c|c=='\n').map_or(0,|i|i+1);
+        let leading=chars[line..].iter().take_while(|&&c|c==' '||c=='\t').count();
+        if unindent {
+            let count=if chars.get(line)==Some(&'\t'){1}else{chars[line..].iter().take_while(|&&c|c==' ').count().min(mode.width())};
+            if count>0 {edits.push((line,line+count,String::new()));}
+        }else{
+            let replacement=if input=="\t" {
+                if mode==crate::whitespace::TabMode::Default {"\t".into()}else{" ".repeat(mode.width())}
+            }else{format!("{}{}",newline,chars[line..(line+leading).min(start)].iter().collect::<String>())};
+            edits.push((start,end,replacement));
+        }
+    }
+    edits.sort_by_key(|e|e.0);edits.dedup_by(|a,b|a.0==b.0 && a.1==b.1);
+    let positions:Vec<_>=if unindent {if carets.is_empty(){ranges.iter().map(|r|r.0).collect()}else{carets.to_vec()}}else{edits.iter().map(|e|e.0).collect()};
+    let mut result=text.to_owned();
+    for (a,b,value) in edits.iter().rev(){result.replace_range(crate::text_tools::byte_at(text,*a)..crate::text_tools::byte_at(text,*b),value);}
+    let mut mapped:Vec<_>=positions.into_iter().map(|position|{
+        let mut shift=0isize;
+        for(a,b,value)in &edits{
+            if position<*a {break;}
+            let added=value.chars().count();
+            if position<=*b {return (*a as isize+shift+added as isize).max(0)as usize;}
+            shift+=added as isize-(*b-*a)as isize;
+        }
+        (position as isize+shift).max(0)as usize
+    }).collect();mapped.sort_unstable();mapped.dedup();
+    Some((result,mapped))
 }
 
 /// Apply replacements defined by absolute character ranges. Empty ranges are
@@ -890,6 +932,19 @@ mod tests {
             vec![5],
             "down from a line end reaches the next line"
         );
+    }
+
+    #[test]
+    fn tab_enter_and_unindent_respect_each_line_and_settings(){
+        use crate::whitespace::TabMode;
+        let (text,carets)=indent_input("a\nb",&[1,3],&[(1,1),(3,3)],"\t",false,TabMode::Spaces2,"\n").unwrap();
+        assert_eq!(text,"a  \nb  ");assert_eq!(carets,vec![3,7]);
+        let (text,carets)=indent_input("  aa\n\tbb",&[4,8],&[(4,4),(8,8)],"\n",false,TabMode::Default,"\r\n").unwrap();
+        assert_eq!(text,"  aa\r\n  \n\tbb\r\n\t");assert_eq!(carets,vec![8,15]);
+        let (text,carets)=indent_input("    abc",&[5,7],&[(5,5),(7,7)],"",true,TabMode::Spaces2,"\n").unwrap();
+        assert_eq!(text,"  abc");assert_eq!(carets,vec![3,5]);
+        let (text,_)=indent_input("abc",&[1],&[(1,1)],"",true,TabMode::Spaces4,"\n").unwrap();assert_eq!(text,"abc");
+        assert!(indent_input("x",&[1],&[],"pasted\ntext",false,TabMode::Spaces4,"\n").is_none());
     }
 
     #[test]
