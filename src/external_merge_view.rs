@@ -55,7 +55,7 @@ pub(super) fn symbol_button(ui: &mut egui::Ui, caption: &str, selected: bool) ->
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, caption)
     });
     let color = ui.style().interact(&response).fg_stroke.color;
-    let stroke = egui::Stroke::new(1.4, color);
+    let stroke = egui::Stroke::new(1.4_f32, color);
     let center = response.rect.center();
     let painter = ui
         .painter()
@@ -279,7 +279,7 @@ pub(super) fn draw(
                     painter.text(cell.min + egui::vec2(5.0, 2.0), egui::Align2::LEFT_TOP, format!("{:>5}", number + 1), egui::FontId::monospace(12.0), pal.text_faint);
                     let text_rect = egui::Rect::from_min_max(cell.min + egui::vec2(52.0, 0.0), cell.max);
                     painter.with_clip_rect(text_rect.intersect(ui.clip_rect())).text(cell.min + egui::vec2(54.0 - offsets[column], 2.0), egui::Align2::LEFT_TOP, display_line(text), egui::FontId::monospace(13.0), if retained == Some(false) { pal.text_faint } else { pal.text_main });
-                    if retained == Some(false) { painter.line_segment([cell.min + egui::vec2(52.0, height/2.0), egui::pos2(cell.max.x, cell.center().y)], egui::Stroke::new(0.5, pal.text_faint.gamma_multiply(0.45))); }
+                    if retained == Some(false) { painter.line_segment([cell.min + egui::vec2(52.0, height/2.0), egui::pos2(cell.max.x, cell.center().y)], egui::Stroke::new(0.5_f32, pal.text_faint.gamma_multiply(0.45))); }
                 } else if column == 1 && sub == 0 {
                     if let Some(error) = view.error {
                         painter.text(cell.min + egui::vec2(6.0, 2.0), egui::Align2::LEFT_TOP, error, egui::FontId::monospace(12.0), pal.danger);

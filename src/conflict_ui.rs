@@ -28,7 +28,7 @@ pub(super) fn action(
         }))
         .fill(if primary { accent } else { pal.bg_window })
         .stroke(Stroke::new(
-            1.0,
+            1.0_f32,
             if primary { accent } else { pal.bg_elevated },
         ))
         .corner_radius(7),
@@ -44,7 +44,7 @@ pub(super) fn header(ui: &mut egui::Ui, title: &str, close_label: &str, pal: &Pa
             14.0,
             pal.recovery_pending.gamma_multiply(0.13),
         );
-        let ink = Stroke::new(1.6, pal.recovery_pending);
+        let ink = Stroke::new(1.6_f32, pal.recovery_pending);
         ui.painter().line_segment(
             [
                 rect.center() + egui::vec2(0.0, -6.0),
@@ -70,7 +70,7 @@ pub(super) fn header(ui: &mut egui::Ui, title: &str, close_label: &str, pal: &Pa
                 ui.painter().rect_filled(rect, 6, pal.bg_elevated);
             }
             let p = rect.center();
-            let s = Stroke::new(1.3, pal.text_faint);
+            let s = Stroke::new(1.3_f32, pal.text_faint);
             ui.painter()
                 .line_segment([p + egui::vec2(-4.0, -4.0), p + egui::vec2(4.0, 4.0)], s);
             ui.painter()

@@ -4519,8 +4519,8 @@ fn settings_control_style(ui: &mut egui::Ui, pal: &Palette) {
         widget.bg_fill = pal.bg_panel;
         widget.weak_bg_fill = pal.bg_panel;
         widget.corner_radius = egui::CornerRadius::same(7);
-        widget.bg_stroke = Stroke::new(1.0, opaque_tint(pal.bg_window, pal.text_faint, 0.22));
-        widget.fg_stroke = Stroke::new(1.4, pal.text_main);
+        widget.bg_stroke = Stroke::new(1.0_f32, opaque_tint(pal.bg_window, pal.text_faint, 0.22));
+        widget.fg_stroke = Stroke::new(1.4_f32, pal.text_main);
     }
     for widget in [
         &mut style.visuals.widgets.hovered,
@@ -4531,10 +4531,10 @@ fn settings_control_style(ui: &mut egui::Ui, pal: &Palette) {
         widget.weak_bg_fill = widget.bg_fill;
         widget.corner_radius = egui::CornerRadius::same(7);
         widget.bg_stroke = Stroke::new(
-            1.0,
+            1.0_f32,
             opaque_tint(pal.bg_window, ui_material::accent(pal), 0.65),
         );
-        widget.fg_stroke = Stroke::new(1.5, pal.text_main);
+        widget.fg_stroke = Stroke::new(1.5_f32, pal.text_main);
     }
 }
 
@@ -5266,7 +5266,7 @@ fn dropdown_with_font<S: Clone + PartialEq + 'static>(
                 egui::Frame::new()
                     .fill(pal.bg_panel)
                     .corner_radius(10)
-                    .stroke(Stroke::new(1.0, pal.bg_elevated))
+                    .stroke(Stroke::new(1.0_f32, pal.bg_elevated))
                     .shadow(egui::epaint::Shadow {
                         offset: [0, 4],
                         blur: 16,

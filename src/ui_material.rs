@@ -16,7 +16,7 @@ pub(crate) fn accent(pal: &Palette) -> Color32 {
 pub(crate) fn floating(pal: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(pal.bg_panel)
-        .stroke(Stroke::new(1.0, pal.bg_elevated))
+        .stroke(Stroke::new(1.0_f32, pal.bg_elevated))
         .corner_radius(14)
         .inner_margin(20)
         .shadow(egui::epaint::Shadow {
@@ -31,7 +31,7 @@ pub(crate) fn card(pal: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(pal.bg_window)
         .stroke(Stroke::new(
-            1.0,
+            1.0_f32,
             opaque_tint(pal.bg_window, pal.text_faint, 0.16),
         ))
         .corner_radius(10)
@@ -56,7 +56,7 @@ pub(crate) fn control(ui: &egui::Ui, rect: egui::Rect, pal: &Palette, active: bo
         rect,
         7,
         fill,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
 }
@@ -88,14 +88,14 @@ pub(crate) fn navigation(
         ui.painter().rect_stroke(
             rect.shrink(1.0),
             7,
-            Stroke::new(1.5, color),
+            Stroke::new(1.5_f32, color),
             egui::StrokeKind::Inside,
         );
     }
     let center = egui::pos2(rect.left() + 17.0, rect.center().y);
     let painter = ui.painter();
     let ink = opaque_tint(pal.bg_window, pal.text_main, 0.65);
-    let stroke = Stroke::new(1.4, ink);
+    let stroke = Stroke::new(1.4_f32, ink);
     match icon {
         SettingsIcon::Theme => {
             painter.circle_stroke(center, 7.0, stroke);
@@ -173,7 +173,7 @@ pub(crate) fn scroll_boundary(
 ) {
     ui.painter().line_segment(
         [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0, opaque_tint(pal.bg_panel, pal.text_faint, 0.18)),
+        Stroke::new(1.0_f32, opaque_tint(pal.bg_panel, pal.text_faint, 0.18)),
     );
     if below {
         let cue = egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0));
@@ -183,14 +183,14 @@ pub(crate) fn scroll_boundary(
                 center + egui::vec2(-3.0, -1.5),
                 center + egui::vec2(0.0, 1.5),
             ],
-            Stroke::new(1.2, pal.text_faint),
+            Stroke::new(1.2_f32, pal.text_faint),
         );
         ui.painter().line_segment(
             [
                 center + egui::vec2(0.0, 1.5),
                 center + egui::vec2(3.0, -1.5),
             ],
-            Stroke::new(1.2, pal.text_faint),
+            Stroke::new(1.2_f32, pal.text_faint),
         );
         ui.interact(
             cue,
@@ -217,7 +217,7 @@ fn header_action(ui: &mut egui::Ui, pal: &Palette, label: &str, back: bool) -> e
         ui.painter().rect_stroke(
             rect.shrink(1.0),
             7,
-            Stroke::new(1.5, accent(pal)),
+            Stroke::new(1.5_f32, accent(pal)),
             egui::StrokeKind::Inside,
         );
     }
@@ -235,7 +235,7 @@ fn header_action(ui: &mut egui::Ui, pal: &Palette, label: &str, back: bool) -> e
     };
     for [a, b] in segments {
         ui.painter()
-            .line_segment([center + a, center + b], Stroke::new(1.4, pal.text_faint));
+            .line_segment([center + a, center + b], Stroke::new(1.4_f32, pal.text_faint));
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     response.on_hover_text(label)
@@ -320,7 +320,7 @@ pub(crate) fn settings_header(
                     egui::pos2(rect.left() + 9.0, y),
                     egui::pos2(rect.right() - 9.0, y),
                 ],
-                Stroke::new(1.4, color),
+                Stroke::new(1.4_f32, color),
             );
             ui.painter().circle_filled(
                 egui::pos2(rect.left() + 9.0 + (rect.width() - 18.0) * knob, y),
@@ -348,7 +348,7 @@ pub(crate) fn settings_header(
                 ui.painter().rect_stroke(
                     rect.shrink(1.0),
                     7,
-                    Stroke::new(1.5, accent(pal)),
+                    Stroke::new(1.5_f32, accent(pal)),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -359,7 +359,7 @@ pub(crate) fn settings_header(
                         center + egui::vec2(-4.0, -4.0 * sign),
                         center + egui::vec2(4.0, 4.0 * sign),
                     ],
-                    Stroke::new(1.4, pal.text_faint),
+                    Stroke::new(1.4_f32, pal.text_faint),
                 );
             }
             ui.ctx()

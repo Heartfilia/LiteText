@@ -81,7 +81,7 @@ fn rasterize(
             egui::Pos2::ZERO,
             egui::pos2(1200.0, 800.0),
         ));
-        for triangle in mesh.indices.chunks_exact(3) {
+        for triangle in mesh.indices.as_chunks::<3>().0 {
             let mut vertices = [
                 mesh.vertices[triangle[0] as usize],
                 mesh.vertices[triangle[1] as usize],
