@@ -157,12 +157,6 @@ impl crate::LiteTextApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         let zh=self.lang==crate::Lang::ZhCn;
-        ui.horizontal(|ui| {
-            if action(ui,pal,if zh {"‹ 设置"}else{"‹ Settings"},true,false).clicked(){self.cache_center_page=false;}
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(if zh {"缓存与恢复数据"}else{"Cache & recovery"}).size(20.0).strong().color(pal.text_main));
-        });
-        ui.add_space(5.0);
         ui.label(egui::RichText::new(if zh {"查看草稿与恢复副本，定位目录残留。这里不是垃圾清理器。"}else{"Inspect drafts and recovery copies. This is not a junk cleaner."}).size(12.0).color(pal.text_faint));
         let current=self.scratch_root();
         if current!=self.cache_center.root {

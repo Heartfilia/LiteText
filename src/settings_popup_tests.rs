@@ -1,4 +1,408 @@
 //! Popups over text must be opaque from their first visible frame.
+
+#[test]
+fn navigation_rows_have_visible_focus_and_activate_with_enter() {
+    for pal in [&DARK, &LIGHT] {
+        for lang in [Lang::En, Lang::ZhCn] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let label = crate::i18n::tr(lang).workspace_theme;
+            let mut target = None;
+            let mut activated = false;
+            let mut render = |events, focus| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.set_width(300.0);
+                            let response = crate::ui_material::navigation(
+                                ui,
+                                pal,
+                                label,
+                                crate::ui_material::SettingsIcon::Theme,
+                            );
+                            if focus {
+                                response.request_focus();
+                            }
+                            target = Some(response.rect);
+                            activated |= response.clicked();
+                        });
+                    },
+                )
+            };
+            render(vec![], false);
+            render(
+                vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+                false,
+            );
+            let output = render(vec![], false);
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width == 1.5 && r.stroke.color == crate::ui_material::accent(pal))));
+            render(
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+                false,
+            );
+            assert!(activated, "keyboard navigation: {lang:?}");
+            assert_eq!(target.unwrap().height(), 36.0);
+        }
+    }
+}
+
+#[test]
+fn subpage_navigation_is_single_compact_row_and_returns_without_closing() {
+    for pal in [&DARK, &LIGHT] {
+        for lang in [Lang::En, Lang::ZhCn] {
+            for page in 0..7 {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let mut app = LiteTextApp {
+                    show_settings: true,
+                    lang,
+                    terminal_installed: Some(vec![]),
+                    ..Default::default()
+                };
+                app.diagnostics_settings.unlocked = true;
+                // Navigation tests must not race background font discovery, which
+                // changes the centered window size between pointer down/up.
+                app.font_scan.seed(vec![]);
+                // Prevent cache inventory from inspecting the user's actual scratch directory.
+                app.scratch_dir = Some(
+                    std::env::temp_dir()
+                        .join(format!("litetext-nav-no-directory-{}", std::process::id())),
+                );
+                match page {
+                    0 => app.workspace_theme_page = true,
+                    1 => app.font_page = true,
+                    2 => app.shortcuts_page = true,
+                    3 => app.about_page = true,
+                    4 => app.diagnostics.page = true,
+                    5 => app.updater.diagnostics.open = true,
+                    _ => app.cache_center_page = true,
+                }
+                let mut output = draw(&ctx, &mut app, pal, vec![]);
+                for _ in 0..5 {
+                    output = draw(&ctx, &mut app, pal, vec![]);
+                }
+                let rect = |id| {
+                    ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id)))
+                        .unwrap()
+                };
+                let header = rect("settings_header_rect");
+                let back = rect("settings_back_rect");
+                let close = rect("settings_close_rect");
+                assert_eq!(back.size(), egui::vec2(32.0, 32.0));
+                assert_eq!(close.size(), back.size());
+                assert!(header.height() <= 34.0, "page {page}: {header:?}");
+                assert!((back.center().y - close.center().y).abs() <= 1.0);
+                assert!(back.right() < close.left());
+                assert!(
+                    header.width() > 300.0,
+                    "header must fill the page width: {page} {header:?}"
+                );
+                assert!(
+                    (header.right() - close.right()).abs() <= 1.0,
+                    "close button belongs at the far right"
+                );
+                assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == crate::i18n::tr(lang).settings && header.contains(t.pos))), "subpage header must not repeat home title: page {page}");
+                click(&ctx, &mut app, pal, back.center());
+                assert!(
+                    app.show_settings
+                        && !app.workspace_theme_page
+                        && !app.font_page
+                        && !app.shortcuts_page
+                        && !app.about_page
+                        && !app.diagnostics.page
+                        && !app.updater.diagnostics.open
+                        && !app.cache_center_page,
+                    "return failed for page {page}, language {lang:?}, dark {}",
+                    pal.dark
+                );
+                assert!(app.io_error.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn theme_reset_reports_live_palette_without_resetting_other_options() {
+    for lang in [Lang::ZhCn, Lang::En] {
+        for pal in [&DARK, &LIGHT] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut app = LiteTextApp {
+                lang,
+                show_settings: true,
+                workspace_theme_page: true,
+                ..Default::default()
+            };
+            app.workspace_theme.texture = crate::workspace_theme::Texture::Notebook;
+            app.workspace_theme.syntax = false;
+            app.workspace_theme.custom = Some(app.workspace_theme.colors(pal.dark));
+            let mut output = draw(&ctx, &mut app, pal, vec![]);
+            for _ in 0..5 {
+                output = draw(&ctx, &mut app, pal, vec![]);
+            }
+            option_text(
+                &output,
+                if lang == Lang::ZhCn {
+                    "使用自定义配色 · 即时生效"
+                } else {
+                    "Custom colors · applied live"
+                },
+            );
+            let reset = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("theme_reset_rect")))
+                .unwrap();
+            click(&ctx, &mut app, pal, reset.center());
+            let output = draw(&ctx, &mut app, pal, vec![]);
+            assert!(app.workspace_theme.custom.is_none());
+            assert!(!app.workspace_theme.syntax);
+            assert_eq!(
+                app.workspace_theme.texture,
+                crate::workspace_theme::Texture::Notebook
+            );
+            option_text(
+                &output,
+                if lang == Lang::ZhCn {
+                    "使用预设配色 · 即时生效"
+                } else {
+                    "Preset colors · applied live"
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn font_feedback_reports_fallback_instead_of_claiming_success() {
+    for lang in [Lang::ZhCn, Lang::En] {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let root = tempfile::tempdir().unwrap();
+        let choice = crate::fonts::Choice {
+            family: "Unavailable".into(),
+            path: root.path().join("missing.ttf"),
+            index: 0,
+        };
+        crate::fonts::apply(&ctx, Some(&choice));
+        let mut app = LiteTextApp {
+            lang,
+            show_settings: true,
+            font_page: true,
+            workspace_font: Some(choice),
+            ..Default::default()
+        };
+        app.font_scan.seed(vec![]);
+        for _ in 0..5 {
+            draw(&ctx, &mut app, &LIGHT, vec![]);
+        }
+        let output = draw(&ctx, &mut app, &LIGHT, vec![]);
+        let expected = if lang == Lang::ZhCn {
+            "字体不可用，已回退内置字体"
+        } else {
+            "Font unavailable; using the built-in font"
+        };
+        option_text(&output, expected);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == expected && t.galley.job.sections.iter().all(|section| section.format.color == LIGHT.danger))));
+        let reset = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("font_reset_rect")))
+            .unwrap();
+        click(&ctx, &mut app, &LIGHT, reset.center());
+        let output = draw(&ctx, &mut app, &LIGHT, vec![]);
+        assert!(app.workspace_font.is_none());
+        option_text(
+            &output,
+            if lang == Lang::ZhCn {
+                "正在使用内置字体"
+            } else {
+                "Using the built-in font"
+            },
+        );
+    }
+}
+
+#[test]
+fn settings_scroll_hint_disappears_at_bottom_and_footer_stays_separate() {
+    for pal in [&DARK, &LIGHT] {
+        for lang in [Lang::En, Lang::ZhCn] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut app = LiteTextApp {
+                show_settings: true,
+                lang,
+                terminal_installed: Some(vec![]),
+                ..Default::default()
+            };
+            for _ in 0..8 {
+                draw(&ctx, &mut app, pal, vec![]);
+            }
+            let (boundary, below) = ctx
+                .data(|d| {
+                    d.get_temp::<(egui::Rect, bool)>(egui::Id::new("settings_scroll_boundary"))
+                })
+                .unwrap();
+            let viewport = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
+                .unwrap();
+            assert!(below);
+            assert!(boundary.top() >= viewport.bottom());
+            assert!(
+                boundary.height() <= 40.0,
+                "footer must stay a single compact row: {boundary:?}"
+            );
+            assert!(
+                boundary.bottom() - viewport.bottom() <= 46.0,
+                "footer must not regain a large chin"
+            );
+            for id in [
+                "settings_repository_rect",
+                "settings_version_rect",
+                "settings_about_rect",
+            ] {
+                let control = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id)))
+                    .unwrap();
+                assert!(
+                    boundary.contains_rect(control),
+                    "footer control clipped: {id} {control:?}"
+                );
+                assert!(
+                    (control.center().y - boundary.center().y).abs() <= 1.0,
+                    "footer control must be vertically centered: {id} {control:?} {boundary:?}"
+                );
+                assert!(
+                    control.top() - boundary.top() >= 7.0,
+                    "footer control must not touch separator: {id}"
+                );
+            }
+            draw(
+                &ctx,
+                &mut app,
+                pal,
+                vec![
+                    egui::Event::PointerMoved(viewport.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -5000.0),
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+            for _ in 0..40 {
+                draw(&ctx, &mut app, pal, vec![]);
+            }
+            let (bottom, below) = ctx
+                .data(|d| {
+                    d.get_temp::<(egui::Rect, bool)>(egui::Id::new("settings_scroll_boundary"))
+                })
+                .unwrap();
+            assert!(!below, "hint must disappear at bottom {lang:?}");
+            assert!((bottom.top() - boundary.top()).abs() < 1.0);
+            assert!(app.show_settings && app.io_error.is_none());
+        }
+    }
+}
+
+#[test]
+fn settings_material_is_opaque_and_controls_fit_bilingual_narrow_windows() {
+    for pal in [&DARK, &LIGHT] {
+        for lang in [Lang::En, Lang::ZhCn] {
+            for size in [egui::vec2(420.0, 760.0), egui::vec2(1200.0, 800.0)] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let mut app = LiteTextApp {
+                    show_settings: true,
+                    lang,
+                    terminal_installed: Some(vec![]),
+                    ..Default::default()
+                };
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                let mut output = None;
+                for _ in 0..8 {
+                    output = Some(ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(bounds),
+                            ..Default::default()
+                        },
+                        |ctx| app.settings_window(ctx, pal),
+                    ));
+                }
+                let output = output.unwrap();
+                let close = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_close_rect")))
+                    .unwrap();
+                assert!(bounds.contains_rect(close), "{size:?} {close:?}");
+                let header = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_header_rect")))
+                    .unwrap();
+                let content = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
+                    .unwrap();
+                assert!(
+                    header.height() <= 36.0,
+                    "header should remain compact: {header:?}"
+                );
+                assert!(
+                    (close.center().y - header.center().y).abs() <= 1.0,
+                    "close button must be centered in header"
+                );
+                assert!(
+                    content.top() - header.bottom() <= 14.0,
+                    "header-to-content gap should stay compact"
+                );
+                let labels = [
+                    crate::i18n::tr(lang).language,
+                    if lang == Lang::ZhCn {
+                        "标签栏排布"
+                    } else {
+                        "Tab bar layout"
+                    },
+                ];
+                for (key, label) in ["settings_lang", "settings_tab_layout"]
+                    .into_iter()
+                    .zip(labels)
+                {
+                    let rect = ctx
+                        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(key).with("button_rect")))
+                        .unwrap();
+                    assert!(bounds.contains_rect(rect), "{lang:?} {size:?}: {rect:?}");
+                    assert_eq!(rect.height(), crate::SETTINGS_ROW_HEIGHT);
+                    let label_rect = output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == label => {
+                                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!(
+                        !label_rect.intersects(rect),
+                        "label overlaps control: {label} {label_rect:?} {rect:?}"
+                    );
+                    assert_eq!(fill_at(&output, rect.center(), 20.0).a(), 255);
+                }
+                assert!(app.show_settings && app.io_error.is_none());
+            }
+        }
+    }
+}
+
 use crate::{DARK, LIGHT, Lang, LiteTextApp, Palette};
 use eframe::egui;
 
@@ -128,7 +532,7 @@ fn click(
     pal: &Palette,
     pos: egui::Pos2,
 ) -> egui::FullOutput {
-    let mut last = draw(ctx, app, pal, vec![]);
+    let mut last = draw(ctx, app, pal, vec![egui::Event::PointerMoved(pos)]);
     for pressed in [true, false] {
         last = draw(
             ctx,
@@ -148,7 +552,7 @@ fn click(
     last
 }
 
-/// Find the language selector's shared-width, 26-point painted background.
+/// Find the language selector's shared-width painted background.
 fn chip_rect(output: &egui::FullOutput) -> egui::Rect {
     output
         .shapes
@@ -156,7 +560,7 @@ fn chip_rect(output: &egui::FullOutput) -> egui::Rect {
         .find_map(|shape| match &shape.shape {
             egui::Shape::Rect(rect)
                 if (rect.rect.width() - crate::SETTINGS_SELECT_WIDTH).abs() < 1.0
-                    && (rect.rect.height() - 26.0).abs() < 1.0 =>
+                    && (rect.rect.height() - crate::SETTINGS_ROW_HEIGHT).abs() < 1.0 =>
             {
                 Some(rect.rect)
             }
@@ -285,6 +689,7 @@ fn general_rows_share_one_uniform_gap() {
     let labels = [
         "界面语言",
         "标签栏排布",
+        "草稿首行作为标签标题",
         "预览视图常驻",
         "启动时恢复上次会话",
         "本地文件改动自动保存",
@@ -299,7 +704,10 @@ fn general_rows_share_one_uniform_gap() {
     let min = gaps.iter().copied().fold(f32::INFINITY, f32::min);
     let max = gaps.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     assert!(max - min < 0.6, "row gaps must match: {gaps:?}");
-    assert!(max <= 32.0, "row pitch must stay tight: {gaps:?}");
+    assert!(
+        (max - (crate::SETTINGS_ROW_HEIGHT + crate::SETTINGS_ROW_GAP)).abs() < 0.6,
+        "row pitch must follow the shared control rhythm: {gaps:?}"
+    );
 }
 
 #[test]
@@ -315,6 +723,7 @@ fn general_page_toggles_preview_persistence_and_startup_restore() {
         draw(&ctx, &mut app, &DARK, vec![]);
     }
     for (id, next) in [
+        ("settings_draft_first_line_titles", true),
         ("settings_minimap_persistent", true),
         ("settings_restore_session", false),
     ] {
@@ -330,10 +739,10 @@ fn general_page_toggles_preview_persistence_and_startup_restore() {
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with(("option_rect", wanted))))
             .unwrap();
         click(&ctx, &mut app, &DARK, option.center());
-        let actual = if id == "settings_minimap_persistent" {
-            app.minimap_persistent
-        } else {
-            app.restore_session_on_startup
+        let actual = match id {
+            "settings_draft_first_line_titles" => app.draft_first_line_titles,
+            "settings_minimap_persistent" => app.minimap_persistent,
+            _ => app.restore_session_on_startup,
         };
         assert_eq!(actual, next, "{id} must switch to the picked value");
     }
@@ -378,7 +787,7 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
     let home = ctx
         .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
         .unwrap();
-    for _ in 0..4 {
+    for _ in 0..20 {
         output = draw(
             &ctx,
             &mut app,
@@ -387,15 +796,29 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
                 egui::Event::PointerMoved(home.center()),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -300.0),
+                    delta: egui::vec2(0.0, -60.0),
                     modifiers: Default::default(),
                 },
             ],
         );
+        let rect = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_font_rect")))
+            .unwrap();
+        if home.shrink(12.0).contains_rect(rect) {
+            break;
+        }
     }
-    let entry = option_text(&output, "工作区字体    ›");
+    for _ in 0..12 {
+        output = draw(&ctx, &mut app, &DARK, vec![]);
+    }
+    let entry = option_text(&output, "工作区字体");
     let _ = click(&ctx, &mut app, &DARK, entry);
     assert!(app.font_page && !app.shortcuts_page && !app.workspace_theme_page);
+    // Let the centered window settle at the subpage's new dimensions before
+    // turning a font row rect into a pointer target.
+    for _ in 0..4 {
+        draw(&ctx, &mut app, &DARK, vec![]);
+    }
     let output = draw(&ctx, &mut app, &DARK, vec![]);
     assert!(
         output
@@ -502,10 +925,12 @@ fn shortcuts_page_offers_tab_close_modes_below_the_back_button() {
             output = Some(draw(&ctx, &mut app, pal, vec![]));
         }
         let output = output.unwrap();
-        let back = option_text(&output, "‹ 返回系统设置");
+        let back = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_back_rect")))
+            .unwrap();
         let label = option_text(&output, "关闭标签方式");
         assert!(
-            label.y > back.y,
+            label.y > back.bottom(),
             "the tab-close row belongs below the back button"
         );
         assert_eq!(option_text(&output, "双击关闭").y, label.y);
@@ -575,7 +1000,7 @@ fn scratch_open_folder_button_opens_the_configured_directory() {
         );
         open_rect =
             ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("scratch_open_folder_rect")));
-        if open_rect.is_some() {
+        if open_rect.is_some_and(|rect| view.shrink(8.0).contains_rect(rect)) {
             break;
         }
     }

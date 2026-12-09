@@ -687,16 +687,29 @@ pub(crate) fn installed_bold(paths: &[&str], chinese: bool) -> Option<egui::Font
     for path in paths {
         let path = Path::new(path);
         for (_, index, offset, _) in families_in_file(path) {
-            let Some((start, length)) = table_range(path, offset, b"OS/2") else { continue };
-            if length < 6 { continue; }
-            let Some(weight) = read_at(path, start, 6).and_then(|bytes| u16be(&bytes, 4)) else { continue };
+            let Some((start, length)) = table_range(path, offset, b"OS/2") else {
+                continue;
+            };
+            if length < 6 {
+                continue;
+            }
+            let Some(weight) = read_at(path, start, 6).and_then(|bytes| u16be(&bytes, 4)) else {
+                continue;
+            };
             // Hiragino Sans GB W6 is a real semibold face (600), visibly
             // stronger than its regular W3 (300). Prefer it over regular CJK.
-            if weight < if chinese { 600 } else { 700 }
-                || chinese && !chinese_at(path, offset) { continue; }
-            let Ok(mut bytes) = std::fs::read(path) else { continue };
-            let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index) else { continue };
-            if ab_glyph::Font::glyph_id(&font, 'A').0 == 0 { continue; }
+            if weight < if chinese { 600 } else { 700 } || chinese && !chinese_at(path, offset) {
+                continue;
+            }
+            let Ok(mut bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index) else {
+                continue;
+            };
+            if ab_glyph::Font::glyph_id(&font, 'A').0 == 0 {
+                continue;
+            }
             // patch_cjk_line_gap handles a collection's first face. Point its
             // header at the selected face while applying the same metric fix.
             if chinese {
@@ -711,16 +724,31 @@ pub(crate) fn installed_bold(paths: &[&str], chinese: bool) -> Option<egui::Font
             }
             let mut data = egui::FontData::from_owned(bytes);
             data.index = index;
-            if chinese { data.tweak.y_offset_factor = 0.04; }
+            if chinese {
+                data.tweak.y_offset_factor = 0.04;
+            }
             return Some(data);
         }
     }
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Applied {
+    BuiltIn,
+    Selected,
+    Fallback,
+}
+
 /// Layer the chosen font over the built-in stack and install it. Invalid or
-/// missing files fall back to the default definitions.
-pub(crate) fn apply(ctx: &egui::Context, choice: Option<&Choice>) {
+/// missing files still fall back; report that outcome so settings never claim
+/// a font was applied when it could not be loaded.
+pub(crate) fn apply(ctx: &egui::Context, choice: Option<&Choice>) -> Applied {
+    let mut outcome = if choice.is_some() {
+        Applied::Fallback
+    } else {
+        Applied::BuiltIn
+    };
     let mut definitions = crate::build_font_definitions();
     if let Some(choice) = choice
         && let Ok(bytes) = std::fs::read(&choice.path)
@@ -729,6 +757,7 @@ pub(crate) fn apply(ctx: &egui::Context, choice: Option<&Choice>) {
         // it rather than silently shipping a broken stack.
         && ab_glyph::Font::glyph_id(&font, 'A').0 != 0
     {
+        outcome = Applied::Selected;
         let mut data = egui::FontData::from_owned(bytes);
         data.index = choice.index;
         definitions
@@ -741,7 +770,11 @@ pub(crate) fn apply(ctx: &egui::Context, choice: Option<&Choice>) {
         }
     }
     ctx.set_fonts(definitions);
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new("cjktext_fonts"), true));
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new("cjktext_fonts"), true);
+        data.insert_temp(egui::Id::new("workspace_font_applied"), outcome);
+    });
+    outcome
 }
 
 #[cfg(test)]
@@ -825,7 +858,9 @@ mod tests {
         assert!(bold.ends_with(brand));
         for name in ["strong-latin", "strong-cjk"] {
             if let Some(data) = definitions.font_data.get(name) {
-                assert!(ab_glyph::FontRef::try_from_slice_and_index(&data.font, data.index).is_ok());
+                assert!(
+                    ab_glyph::FontRef::try_from_slice_and_index(&data.font, data.index).is_ok()
+                );
             }
         }
         // A Regular font must never be accepted merely because of its path.
@@ -965,5 +1000,37 @@ mod tests {
         );
         let fallback = measure(&ctx);
         assert!((fallback - default).abs() < 0.01);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<Applied>(egui::Id::new("workspace_font_applied"))),
+            Some(Applied::Fallback)
+        );
+        assert_eq!(apply(&ctx, None), Applied::BuiltIn);
+    }
+
+    #[test]
+    fn apply_reports_selected_invalid_and_missing_fonts_without_losing_fallback() {
+        let ctx = egui::Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("test.ttf");
+        let choice = Choice {
+            family: "Test".into(),
+            path: path.clone(),
+            index: 0,
+        };
+        assert_eq!(apply(&ctx, Some(&choice)), Applied::Fallback);
+        std::fs::write(&path, b"not a font").unwrap();
+        assert_eq!(apply(&ctx, Some(&choice)), Applied::Fallback);
+        std::fs::write(&path, EMBEDDED).unwrap();
+        assert_eq!(apply(&ctx, Some(&choice)), Applied::Selected);
+        let invalid_index = Choice {
+            index: u32::MAX,
+            ..choice
+        };
+        assert_eq!(apply(&ctx, Some(&invalid_index)), Applied::Fallback);
+        assert_eq!(apply(&ctx, None), Applied::BuiltIn);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<Applied>(egui::Id::new("workspace_font_applied"))),
+            Some(Applied::BuiltIn)
+        );
     }
 }

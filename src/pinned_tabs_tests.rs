@@ -1,4 +1,198 @@
 use super::*;
+
+#[test]
+fn close_direction_labels_follow_tab_orientation() {
+    for lang in [crate::Lang::ZhCn, crate::Lang::En] {
+        for vertical in [false, true] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut app = LiteTextApp {
+                lang,
+                vertical_tabs: vertical,
+                ..Default::default()
+            };
+            app.new_document();
+            let id = app.active_id.unwrap();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.tab_context_menu(ui, id);
+                });
+            });
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            let t = tr(lang);
+            let (above, below) = if lang == crate::Lang::ZhCn {
+                ("关闭上面", "关闭下面")
+            } else {
+                ("Close Above", "Close Below")
+            };
+            for label in [above, below] {
+                assert_eq!(labels.contains(&label), vertical, "{labels:?}");
+            }
+            for label in [t.close_left, t.close_right] {
+                assert_eq!(labels.contains(&label), !vertical, "{labels:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bulk_close_preview_uses_actual_close_ids_and_excludes_pinned_unsaved_tabs() {
+    for lang in [crate::Lang::ZhCn, crate::Lang::En] {
+        let mut app = LiteTextApp {
+            lang,
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            app.new_document();
+        }
+        let ids: Vec<_> = app.files.iter().map(|file| file.id).collect();
+        // One dirty pinned tab, a dirty normal tab, an empty normal tab, the
+        // dirty target itself and a detached empty copy (still unsaved).
+        for index in [0, 1, 3] {
+            app.files[index].draft_text = Some("edited".into());
+            app.files[index].sync_draft();
+        }
+        app.files[4].source_path = Some("/tmp/source.md".into());
+        app.toggle_pin(ids[0]);
+        let before: Vec<_> = app
+            .files
+            .iter()
+            .map(|file| (file.id, file.content_revision))
+            .collect();
+        for (action, closing, dirty) in [
+            (
+                TabAction::CloseOthers(ids[3]),
+                vec![ids[1], ids[2], ids[4]],
+                2,
+            ),
+            (TabAction::CloseLeft(ids[3]), vec![ids[1], ids[2]], 1),
+            (TabAction::CloseRight(ids[3]), vec![ids[4]], 1),
+            (TabAction::CloseLeft(ids[1]), vec![], 0),
+            (TabAction::CloseRight(ids[4]), vec![], 0),
+        ] {
+            assert_eq!(app.closing_ids(&action), closing);
+            let expected = if lang == crate::Lang::ZhCn {
+                format!(
+                    "将关闭 {} 个标签\n其中未保存：{dirty}\n固定标签保留：1",
+                    closing.len()
+                )
+            } else {
+                format!(
+                    "Tabs to close: {}\nUnsaved: {dirty}\nPinned tabs kept: 1",
+                    closing.len()
+                )
+            };
+            assert_eq!(
+                app.close_scope_preview(&action).as_deref(),
+                Some(expected.as_str())
+            );
+        }
+        assert!(app.close_scope_preview(&TabAction::Close(ids[3])).is_none());
+        assert!(
+            app.pending_close.is_none(),
+            "previews never start a close/confirmation"
+        );
+        assert_eq!(
+            app.files
+                .iter()
+                .map(|file| (file.id, file.content_revision))
+                .collect::<Vec<_>>(),
+            before
+        );
+    }
+}
+
+#[test]
+fn bulk_close_hover_displays_preview_in_both_orientations_and_languages() {
+    for lang in [crate::Lang::ZhCn, crate::Lang::En] {
+        for vertical in [false, true] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut app = LiteTextApp {
+                lang,
+                vertical_tabs: vertical,
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                app.new_document();
+            }
+            let id = app.files[1].id;
+            app.toggle_pin(app.files[0].id);
+            let t = tr(lang);
+            let directional = if vertical {
+                if lang == crate::Lang::ZhCn {
+                    ["关闭上面", "关闭下面"]
+                } else {
+                    ["Close Above", "Close Below"]
+                }
+            } else {
+                [t.close_left, t.close_right]
+            };
+            let mut time = 0.0;
+            let mut draw_menu = |events| {
+                time += 1.0;
+                ctx.run(
+                    egui::RawInput {
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            assert!(app.tab_context_menu(ui, id).is_none());
+                        });
+                    },
+                )
+            };
+            for label in [t.close_others, directional[0], directional[1]] {
+                let output = draw_menu(vec![]);
+                let rect = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                draw_menu(vec![egui::Event::PointerMoved(rect.center())]);
+                let mut output = draw_menu(vec![]);
+                // Tooltips may need a sizing pass before emitting text shapes.
+                for _ in 0..2 {
+                    output = draw_menu(vec![]);
+                }
+                let labels: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text()),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = if lang == crate::Lang::ZhCn {
+                    "固定标签保留：1"
+                } else {
+                    "Pinned tabs kept: 1"
+                };
+                assert!(
+                    labels.iter().any(|text| text.contains(expected)),
+                    "{label}: {labels:?}"
+                );
+            }
+            assert_eq!(app.files.len(), 3);
+            assert!(app.pending_close.is_none());
+        }
+    }
+}
+
 use crate::{DARK, LIGHT, Lang, recovery};
 
 fn draw(

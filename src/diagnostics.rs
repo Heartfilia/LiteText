@@ -393,21 +393,6 @@ impl LiteTextApp {
 
     pub(crate) fn diagnostics_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let zh = self.lang == Lang::ZhCn;
-        let back = ui.button(if zh {
-            "‹ 返回设置"
-        } else {
-            "‹ Back to settings"
-        });
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new("diagnostics_back_rect"), back.rect));
-        if back.clicked() {
-            self.diagnostics.page = false;
-        }
-        ui.heading(if zh {
-            "诊断日志"
-        } else {
-            "Diagnostic logs"
-        });
         let mut enabled = self.diagnostics_settings.enabled;
         let toggle = ui.checkbox(
             &mut enabled,

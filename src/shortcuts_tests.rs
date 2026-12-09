@@ -637,6 +637,8 @@ fn settings_shortcuts_entry_opens_secondary_page_and_back_preserves_settings() {
             ctx.run(input(events), |ctx| app.settings_window(ctx, &crate::DARK))
         };
         let click = |app: &mut LiteTextApp, rect: egui::Rect| {
+            // Hover a settled target before pressing, just as a real pointer does.
+            run(app, vec![egui::Event::PointerMoved(rect.center())]);
             for pressed in [true, false] {
                 run(
                     app,
@@ -655,28 +657,56 @@ fn settings_shortcuts_entry_opens_secondary_page_and_back_preserves_settings() {
         };
         run(&mut app, vec![]);
         run(&mut app, vec![]);
-        // The general card can grow past the first screen; scroll as a user would.
-        let home = ctx
-            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
-            .unwrap();
-        for _ in 0..4 {
+        // Navigation is no longer the last card: stop at the visible entry,
+        // rather than scrolling to the bottom and clicking a cached rectangle.
+        let mut entry = None;
+        for _ in 0..80 {
+            let mut output = run(&mut app, vec![]);
+            for _ in 0..12 {
+                output = run(&mut app, vec![]);
+            }
+            let home = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
+                .unwrap();
+            let candidate =
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_shortcuts_rect")));
+            let label = tr(lang).shortcuts;
+            if let Some(rect) = candidate
+                && home.contains_rect(rect)
+                && output.shapes.iter().any(|s| {
+                    matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == label
+                        && home.contains_rect(egui::Rect::from_min_size(t.pos, t.galley.size())))
+                })
+            {
+                entry = Some(rect);
+                break;
+            }
+            let delta = if candidate.is_some_and(|rect| rect.top() < home.top()) {
+                100.0
+            } else {
+                -100.0
+            };
             run(
                 &mut app,
                 vec![
                     egui::Event::PointerMoved(home.center()),
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
-                        delta: egui::vec2(0.0, -300.0),
+                        delta: egui::vec2(0.0, delta),
                         modifiers: Modifiers::NONE,
                     },
                 ],
             );
         }
-        let entry = ctx
-            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_shortcuts_rect")))
-            .unwrap();
-        click(&mut app, entry);
+        click(
+            &mut app,
+            entry.expect("shortcut entry must be visibly reachable"),
+        );
         assert!(app.shortcuts_page && app.show_settings);
+        for _ in 0..8 {
+            run(&mut app, vec![]);
+        }
         let output = run(&mut app, vec![]);
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == tr(lang).shortcuts_desc)));
         let back = ctx
@@ -876,7 +906,7 @@ fn custom_bindings_record_conflicts_cancel_and_survive_serialization() {
     assert_eq!(app.shortcut_recording, Some(Action::Save));
     run(&mut app, vec![key(Action::Open)]);
     assert!(app.shortcut_error.is_some());
-    assert_eq!(app.shortcut_conflict, Some((Action::Save,Action::Open)));
+    assert_eq!(app.shortcut_conflict, Some((Action::Save, Action::Open)));
     assert_eq!(app.shortcut_recording, Some(Action::Save));
     let binding = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
     run(

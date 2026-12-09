@@ -54,6 +54,20 @@ fn click(
 }
 
 #[test]
+fn vertical_list_blank_double_click_creates_one_tab(){
+    for pal in [&DARK,&LIGHT] {
+        let ctx=egui::Context::default();crate::setup_fonts(&ctx);
+        let mut app=LiteTextApp{vertical_tabs:true,..Default::default()};app.new_document();
+        for frame in 0..3{draw(&ctx,&mut app,egui::vec2(1080.0,720.0),frame as f64,vec![],pal);}
+        let blank=ctx.data(|d|d.get_temp::<egui::Rect>(egui::Id::new("vertical_tabs_blank_new_rect"))).unwrap();
+        assert!(blank.height()>100.0);
+        let count=app.files.len();
+        for (i,pressed) in [true,false,true,false].into_iter().enumerate(){draw(&ctx,&mut app,egui::vec2(1080.0,720.0),3.0+i as f64*0.05,vec![egui::Event::PointerMoved(blank.center()),egui::Event::PointerButton{pos:blank.center(),button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}],pal);}
+        assert_eq!(app.files.len(),count+1);
+    }
+}
+
+#[test]
 fn vertical_toolbar_moves_to_left_and_all_submenus_open_right() {
     for vertical in [true, false] {
         let ctx = egui::Context::default();

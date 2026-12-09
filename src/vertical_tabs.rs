@@ -22,6 +22,7 @@ impl LiteTextApp {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("vertical_tabs_active"), self.active_id));
         let mut action = None;
         let mut reorder = None;
+        let mut create = false;
         let blocked = self.shortcuts_blocked();
         egui::SidePanel::left("vertical_tabs_panel")
             .default_width(160.0)
@@ -151,6 +152,17 @@ impl LiteTextApp {
                                 .color(pal.text_faint),
                             );
                         }
+                        // Fill only the viewport remainder, never overlap tab
+                        // rows or extend the scrollable content beyond it.
+                        let blank = egui::Rect::from_min_max(
+                            ui.cursor().min,
+                            egui::pos2(ui.max_rect().right(), ui.clip_rect().bottom().max(ui.cursor().top())),
+                        ).intersect(ui.clip_rect());
+                        if blank.is_positive() {
+                            let response = ui.interact(blank,egui::Id::new("vertical_tabs_blank_new"),egui::Sense::click());
+                            ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("vertical_tabs_blank_new_rect"),blank));
+                            create = crate::tab_clicks::new_tab_double_click(&response, !blocked);
+                        }
                     });
                 // Explicit divider separates the list from the editor's own
                 // line-number gutter (including the empty-document screen).
@@ -171,6 +183,10 @@ impl LiteTextApp {
             self.request_tab_action(action);
             ctx.request_repaint();
         }
+        if create {
+            self.new_document();
+            ctx.request_repaint();
+        }
     }
 
     fn vertical_tab_row(
@@ -185,13 +201,6 @@ impl LiteTextApp {
         let active = self.active_id == Some(id);
         let dirty = file.has_unsaved_changes();
         let title = self.tab_title(id);
-        let path = if !file.path.as_os_str().is_empty() {
-            file.path.display().to_string()
-        } else if let Some(path) = &file.scratch_path {
-            path.display().to_string()
-        } else {
-            title.clone()
-        };
         let (_, rect) = ui.allocate_space(egui::vec2(width, 30.0));
         let response = ui.interact(
             rect,
@@ -204,7 +213,7 @@ impl LiteTextApp {
         );
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new(("vertical_tab_rect", id)), rect));
-        let response = response.on_hover_text(path);
+        let response = response.on_hover_ui(|ui| self.tab_hover_ui(ui, id));
         let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
         painter.rect_filled(
             rect,

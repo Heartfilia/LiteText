@@ -34,7 +34,9 @@ pub(crate) struct Settings {
     proxy_url: String,
 }
 impl Settings {
-    pub(crate) fn proxy_is_enabled(&self) -> bool { self.proxy_enabled }
+    pub(crate) fn proxy_is_enabled(&self) -> bool {
+        self.proxy_enabled
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -73,6 +75,7 @@ pub(crate) struct State {
     release: Option<Release>,
     checked: Option<(Instant, Settings)>,
     message: String,
+    message_failed: bool,
     prepared: Option<Prepared>,
     restart: bool,
     // Held until the GUI process exits; the installer waits on this exact lock.
@@ -87,6 +90,65 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn diagnostic_status(&self) -> &str {
         &self.message
+    }
+
+    fn show_check_result(&mut self, lang: Lang, cached: bool) {
+        let zh = lang == Lang::ZhCn;
+        let result = match &self.release {
+            Some(release) if is_newer(&release.tag_name, VERSION).unwrap_or(false) => {
+                if zh {
+                    format!("可更新至 {}", release.tag_name)
+                } else {
+                    format!("Update available: {}", release.tag_name)
+                }
+            }
+            Some(_) => if zh {
+                "已是最新版本"
+            } else {
+                "Up to date"
+            }
+            .into(),
+            None if includes_prereleases(VERSION).unwrap_or(false) => if zh {
+                "暂无适用于当前平台的版本"
+            } else {
+                "No release for this platform yet"
+            }
+            .into(),
+            None => if zh {
+                "暂无适用于当前平台的稳定版"
+            } else {
+                "No stable release for this platform yet"
+            }
+            .into(),
+        };
+        self.message = if cached {
+            format!(
+                "{} · {result}",
+                if zh {
+                    "刚刚检查"
+                } else {
+                    "Checked recently"
+                }
+            )
+        } else {
+            result
+        };
+        self.message_failed = false;
+    }
+
+    fn status_color(&self, pal: &Palette) -> egui::Color32 {
+        if self.message_failed {
+            pal.danger
+        } else if self.receiver.is_none()
+            && self
+                .release
+                .as_ref()
+                .is_some_and(|release| is_newer(&release.tag_name, VERSION).unwrap_or(false))
+        {
+            egui::Color32::from_rgb(48, 160, 92)
+        } else {
+            pal.text_main
+        }
     }
 }
 
@@ -1067,10 +1129,25 @@ impl LiteTextApp {
         }
         let settings = self.updates.clone();
         let release = self.updater.release.clone();
-        self.updater.diagnostics.record(if install {"download / 下载校验"} else {"check / 检查版本"},"started",release.as_ref().map(|r|r.tag_name.as_str()));
+        self.updater.diagnostics.record(
+            if install {
+                "download / 下载校验"
+            } else {
+                "check / 检查版本"
+            },
+            "started",
+            release.as_ref().map(|r| r.tag_name.as_str()),
+        );
         let (tx, rx) = mpsc::channel();
         self.updater.receiver = Some(rx);
-        self.updater.message = "连接 GitHub / Connecting to GitHub…".into();
+        self.updater.message_failed = false;
+        self.updater.message = match (install, self.lang == Lang::ZhCn) {
+            (false, true) => "正在检查更新…",
+            (false, false) => "Checking for updates…",
+            (true, true) => "正在连接 GitHub…",
+            (true, false) => "Connecting to GitHub…",
+        }
+        .into();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = if install {
@@ -1136,28 +1213,38 @@ impl LiteTextApp {
                     self.updater.next_auto_check = Some(Instant::now() + remaining);
                     self.updater.receiver = None;
                     self.updater.message.clear();
-                    self.updater.diagnostics.record("check / 检查版本","cooldown skipped",None);
+                    self.updater.message_failed = false;
+                    self.updater
+                        .diagnostics
+                        .record("check / 检查版本", "cooldown skipped", None);
                 }
-                Some(Ok(Event::Progress(message))) => self.updater.message = message,
+                Some(Ok(Event::Progress(message))) => {
+                    self.updater.message = message;
+                    self.updater.message_failed = false;
+                }
                 Some(Ok(Event::Checked(release))) => {
-                    self.updater.message = match &release {
-                        Some(release) if is_newer(&release.tag_name, VERSION).unwrap_or(false) => {
-                            format!("发现新版本 / Available: {}", release.tag_name)
-                        }
-                        Some(_) => "已是最新版本 / Up to date".into(),
-                        None if includes_prereleases(VERSION).unwrap_or(false) => {
-                            "暂无适用于当前平台的已发布版本，请等待打包完成 / No compatible release available yet".into()
-                        }
-                        None => "暂无适用于当前平台的稳定版，仓库可能仅有测试版 / No compatible stable release; prereleases may exist".into(),
-                    };
-                    self.updater.diagnostics.record("check / 检查版本",if release.is_some(){"completed"}else{"no compatible release"},release.as_ref().map(|r|r.tag_name.as_str()));
+                    self.updater.diagnostics.record(
+                        "check / 检查版本",
+                        if release.is_some() {
+                            "completed"
+                        } else {
+                            "no compatible release"
+                        },
+                        release.as_ref().map(|r| r.tag_name.as_str()),
+                    );
                     self.updater.release = release;
+                    self.updater.show_check_result(self.lang, false);
                     self.updater.checked = Some((Instant::now(), self.updates.clone()));
                     self.updater.receiver = None;
                 }
                 Some(Ok(Event::Ready(prepared))) => {
-                    self.updater.diagnostics.record("download / 下载校验","ready",Some(&prepared.plan.version));
+                    self.updater.diagnostics.record(
+                        "download / 下载校验",
+                        "ready",
+                        Some(&prepared.plan.version),
+                    );
                     self.updater.prepared = Some(*prepared);
+                    self.updater.message_failed = false;
                     self.updater.message =
                         "更新已就绪，重启前将备份工作区 / Ready to restart".into();
                     self.updater.receiver = None;
@@ -1168,14 +1255,33 @@ impl LiteTextApp {
                         "updater",
                         "Update operation failed; URL and raw error omitted",
                     );
-                    self.updater.diagnostics.record("update operation / 更新任务","failed (raw error omitted)",None);
-                    self.updater.message = format!("更新失败 / Update failed: {error}");
+                    self.updater.diagnostics.record(
+                        "update operation / 更新任务",
+                        "failed (raw error omitted)",
+                        None,
+                    );
+                    self.updater.message_failed = true;
+                    self.updater.message = if self.lang == Lang::ZhCn {
+                        format!("更新失败：{error}")
+                    } else {
+                        format!("Update failed: {error}")
+                    };
                     self.updater.receiver = None;
                 }
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
                     self.diagnostic_event("ERROR", "updater", "Update worker disconnected");
-                    self.updater.diagnostics.record("update operation / 更新任务","worker disconnected",None);
-                    self.updater.message = "Update worker disconnected".into();
+                    self.updater.diagnostics.record(
+                        "update operation / 更新任务",
+                        "worker disconnected",
+                        None,
+                    );
+                    self.updater.message_failed = true;
+                    self.updater.message = if self.lang == Lang::ZhCn {
+                        "更新任务已断开连接"
+                    } else {
+                        "Update worker disconnected"
+                    }
+                    .into();
                     self.updater.receiver = None;
                 }
                 _ => break,
@@ -1186,10 +1292,17 @@ impl LiteTextApp {
         if let Some(path) = status_path()
             && let Ok(message) = fs::read_to_string(&path)
         {
-            let outcome=if message.starts_with("更新完成 / Updated to ") {"installed"}
-                else if message.ends_with("Startup not acknowledged; rolled back") {"rolled back"}
-                else {"failed or legacy result (rollback unconfirmed)"};
-            self.updater.diagnostics.record("installer / 安装助手",outcome,None);
+            let outcome = if message.starts_with("更新完成 / Updated to ") {
+                "installed"
+            } else if message.ends_with("Startup not acknowledged; rolled back") {
+                "rolled back"
+            } else {
+                "failed or legacy result (rollback unconfirmed)"
+            };
+            self.updater
+                .diagnostics
+                .record("installer / 安装助手", outcome, None);
+            self.updater.message_failed = outcome != "installed";
             self.updater.message = message;
             let _ = fs::remove_file(path);
             self.updater.status_loaded = true;
@@ -1200,13 +1313,20 @@ impl LiteTextApp {
             return;
         }
         self.updater.restart = false;
-        self.updater.diagnostics.record("handoff / 安装交接","started",None);
+        self.updater
+            .diagnostics
+            .record("handoff / 安装交接", "started", None);
         if !self.backup_or_report() {
-            self.updater.diagnostics.record("handoff / 安装交接","workspace backup failed",None);
+            self.updater
+                .diagnostics
+                .record("handoff / 安装交接", "workspace backup failed", None);
             return;
         }
         if let Err(error) = self.save_preferences(true) {
-            self.updater.diagnostics.record("handoff / 安装交接","preferences save failed",None);
+            self.updater
+                .diagnostics
+                .record("handoff / 安装交接", "preferences save failed", None);
+            self.updater.message_failed = true;
             self.updater.message =
                 format!("Unable to save preferences; restart cancelled: {error}");
             return;
@@ -1215,6 +1335,7 @@ impl LiteTextApp {
             eframe::set_value(storage, eframe::APP_KEY, self);
             storage.flush();
         } else {
+            self.updater.message_failed = true;
             self.updater.message = "No settings storage; restart cancelled".into();
             return;
         }
@@ -1247,7 +1368,10 @@ impl LiteTextApp {
             Ok(())
         })();
         if let Err(error) = result {
-            self.updater.diagnostics.record("handoff / 安装交接","failed",None);
+            self.updater
+                .diagnostics
+                .record("handoff / 安装交接", "failed", None);
+            self.updater.message_failed = true;
             self.updater.message = error.to_string();
             return;
         }
@@ -1430,6 +1554,8 @@ impl LiteTextApp {
                 if !cached {
                     self.updater.release = None;
                     self.start_update_job(false, ui.ctx());
+                } else {
+                    self.updater.show_check_result(self.lang, true);
                 }
             }
             let available = self
@@ -1466,7 +1592,10 @@ impl LiteTextApp {
                 && ui.button(if zh { "取消" } else { "Cancel" }).clicked()
             {
                 self.updater.prepared = None;
-                self.updater.diagnostics.record("install / 安装","cancelled",None);
+                self.updater
+                    .diagnostics
+                    .record("install / 安装", "cancelled", None);
+                self.updater.message_failed = false;
                 self.updater.message = if zh {
                     "已取消安装"
                 } else {
@@ -1494,27 +1623,45 @@ impl LiteTextApp {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("update_install_hint_rect"), hint.rect));
         }
+        ui.ctx()
+            .data_mut(|d| d.remove::<egui::Rect>(egui::Id::new("update_busy_spinner_rect")));
         if !self.updater.message.is_empty() {
-            let has_new_version = self
-                .updater
-                .release
-                .as_ref()
-                .is_some_and(|release| is_newer(&release.tag_name, VERSION).unwrap_or(false));
-            let status_text =
-                egui::RichText::new(&self.updater.message)
-                    .size(14.0)
-                    .color(if has_new_version {
-                        egui::Color32::from_rgb(48, 160, 92)
-                    } else {
-                        pal.text_main
+            let status = ui.horizontal_wrapped(|ui| {
+                if self.updater.receiver.is_some() {
+                    let spinner = ui.spinner();
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("update_busy_spinner_rect"), spinner.rect)
                     });
-            let status = ui.add(egui::Label::new(status_text).wrap());
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new("update_status_rect"), status.rect));
+                }
+                let status_text = egui::RichText::new(&self.updater.message)
+                    .size(14.0)
+                    .color(self.updater.status_color(pal));
+                ui.add(egui::Label::new(status_text).wrap());
+            });
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("update_status_rect"), status.response.rect)
+            });
         }
-        let diagnostics = ui.button(if zh {"更新与发布诊断…"}else{"Update & release diagnostics…"});
-        ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("settings_update_diagnostics_rect"),diagnostics.rect));
-        if diagnostics.clicked(){self.updater.diagnostics.open=true;}
+        if self.diagnostics_settings.unlocked {
+            let diagnostics = ui.button(if zh {
+                "更新与发布诊断…"
+            } else {
+                "Update & release diagnostics…"
+            });
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new("settings_update_diagnostics_rect"),
+                    diagnostics.rect,
+                )
+            });
+            if diagnostics.clicked() {
+                self.updater.diagnostics.open = true;
+            }
+        } else {
+            ui.ctx().data_mut(|d| {
+                d.remove::<egui::Rect>(egui::Id::new("settings_update_diagnostics_rect"))
+            });
+        }
         if VERSION == "dev" {
             ui.label(
                 egui::RichText::new(if zh {
@@ -1530,72 +1677,159 @@ impl LiteTextApp {
 
     pub(crate) fn about_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let zh = self.lang == crate::Lang::ZhCn;
-        let back = ui.button(if zh { "‹ 返回设置" } else { "‹ Back to settings" });
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings_about_back_rect"), back.rect));
-        if back.clicked() { self.about_page = false; }
-        ui.add_space(10.0);
-        ui.heading("LiteText");
-        ui.label(egui::RichText::new(if zh { "轻量、原生、跨平台的文本编辑与 HEX 阅读工具" } else { "A lightweight native text editor and HEX viewer" }).color(pal.text_faint));
-        ui.add_space(16.0);
-        egui::Grid::new("about_build_info").num_columns(2).spacing([18.0, 8.0]).show(ui, |ui| {
-            for (label, value) in [
-                (if zh { "版本" } else { "Version" }, VERSION.to_owned()),
-                (if zh { "构建提交" } else { "Commit" }, BUILD_COMMIT.to_owned()),
-                (if zh { "平台" } else { "Platform" }, std::env::consts::OS.to_owned()),
-                (if zh { "架构" } else { "Architecture" }, std::env::consts::ARCH.to_owned()),
-                (if zh { "可执行文件" } else { "Executable" }, std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_else(|_| "unavailable".into())),
-            ] {
-                ui.label(egui::RichText::new(label).color(pal.text_faint));
-                ui.label(egui::RichText::new(value).monospace());
-                ui.end_row();
-            }
-        });
+        egui::ScrollArea::vertical()
+            .id_salt("settings_about_scroll")
+            .auto_shrink([false, true])
+            .max_height(ui.available_height().max(80.0))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(if zh {
+                        "轻量、原生、跨平台的文本编辑与 HEX 阅读工具"
+                    } else {
+                        "A lightweight native text editor and HEX viewer"
+                    })
+                    .color(pal.text_faint),
+                );
+                ui.add_space(10.0);
+                egui::Grid::new("about_build_info")
+                    .num_columns(2)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        for (label, value) in [
+                            (if zh { "版本" } else { "Version" }, VERSION.to_owned()),
+                            (
+                                if zh { "构建提交" } else { "Commit" },
+                                BUILD_COMMIT.to_owned(),
+                            ),
+                            (
+                                if zh { "平台" } else { "Platform" },
+                                std::env::consts::OS.to_owned(),
+                            ),
+                            (
+                                if zh { "架构" } else { "Architecture" },
+                                std::env::consts::ARCH.to_owned(),
+                            ),
+                        ] {
+                            ui.label(egui::RichText::new(label).color(pal.text_faint));
+                            ui.label(egui::RichText::new(value).monospace());
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(10.0);
+                let executable = std::env::current_exe()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| "unavailable".into());
+                about_executable_path(ui, pal, zh, &executable);
+            });
     }
 
     /// Always-visible footer below the scrollable settings page. Keeping it
     /// outside the scroll area means adding settings never hides the version.
-    pub(crate) fn settings_footer(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let response = github_icon(ui, pal);
-            if response.clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(REPOSITORY));
-            }
-            let version = ui
-                .add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("LiteText  {VERSION}")).color(pal.text_faint),
-                    )
-                    .sense(egui::Sense::click()),
-                )
-                .on_hover_text(format!(
-                    "Build: {}\nExecutable: {}",
-                    BUILD_COMMIT,
-                    std::env::current_exe()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|_| "unavailable".into())
-                ));
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new("settings_version_rect"), version.rect));
-            if version.clicked() {
-                self.diagnostics_version_click(ui.input(|i| i.time));
-            } else if ui.input(|i| i.pointer.any_click()) {
-                self.diagnostics.reset_clicks();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (rect, about) = ui.allocate_exact_size(egui::vec2(24.0,24.0), egui::Sense::click());
-                let about = about.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(if self.lang == crate::Lang::ZhCn { "关于 LiteText" } else { "About LiteText" });
-                let color = if about.hovered() { pal.accent } else { pal.text_faint };
-                if about.hovered() { ui.painter().rect_filled(rect,4.0,pal.bg_elevated); }
-                ui.painter().circle_stroke(rect.center(),8.0,egui::Stroke::new(1.3_f32,color));
-                ui.painter().circle_filled(rect.center()+egui::vec2(0.0,-3.5),1.0,color);
-                ui.painter().line_segment([rect.center()+egui::vec2(0.0,-0.5),rect.center()+egui::vec2(0.0,4.0)],egui::Stroke::new(1.5_f32,color));
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings_about_rect"), rect));
-                if about.clicked() { self.about_page = true; }
+    pub(crate) fn settings_footer(&mut self, ui: &mut egui::Ui, pal: &Palette, more_below: bool) {
+        let footer = egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(0, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 24.0;
+                ui.horizontal(|ui| {
+                    let response = github_icon(ui, pal);
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("settings_repository_rect"), response.rect)
+                    });
+                    if response.clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(REPOSITORY));
+                    }
+                    let version = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("LiteText  {VERSION}"))
+                                    .color(pal.text_faint),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(format!(
+                            "Build: {}\nExecutable: {}",
+                            BUILD_COMMIT,
+                            std::env::current_exe()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|_| "unavailable".into())
+                        ));
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("settings_version_rect"), version.rect)
+                    });
+                    if version.clicked() {
+                        self.diagnostics_version_click(ui.input(|i| i.time));
+                    } else if ui.input(|i| i.pointer.any_click()) {
+                        self.diagnostics.reset_clicks();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (rect, about) =
+                            ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                        let about = about
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if self.lang == crate::Lang::ZhCn {
+                                "关于 LiteText"
+                            } else {
+                                "About LiteText"
+                            });
+                        let color = if about.hovered() {
+                            pal.accent
+                        } else {
+                            pal.text_faint
+                        };
+                        if about.hovered() {
+                            ui.painter().rect_filled(rect, 4.0, pal.bg_elevated);
+                        }
+                        ui.painter().circle_stroke(
+                            rect.center(),
+                            8.0,
+                            egui::Stroke::new(1.3_f32, color),
+                        );
+                        ui.painter().circle_filled(
+                            rect.center() + egui::vec2(0.0, -3.5),
+                            1.0,
+                            color,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                rect.center() + egui::vec2(0.0, -0.5),
+                                rect.center() + egui::vec2(0.0, 4.0),
+                            ],
+                            egui::Stroke::new(1.5_f32, color),
+                        );
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new("settings_about_rect"), rect)
+                        });
+                        if about.clicked() {
+                            self.about_page = true;
+                        }
+                    });
+                });
             });
-        });
+        crate::ui_material::scroll_boundary(
+            ui,
+            pal,
+            footer.response.rect,
+            more_below,
+            self.lang == crate::Lang::ZhCn,
+        );
     }
+}
+
+/// Paths can contain a single very long component: explicit anywhere-wrapping
+/// keeps the full, selectable value without widening the settings window.
+fn about_executable_path(ui: &mut egui::Ui, pal: &Palette, zh: bool, path: &str) -> egui::Response {
+    ui.label(
+        egui::RichText::new(if zh { "可执行文件" } else { "Executable" }).color(pal.text_faint),
+    );
+    let mut job = egui::text::LayoutJob::simple(
+        path.to_owned(),
+        egui::FontId::monospace(12.0),
+        pal.text_main,
+        ui.available_width(),
+    );
+    job.wrap.break_anywhere = true;
+    ui.add(egui::Label::new(job).wrap().selectable(true))
+        .on_hover_text(path)
 }
 
 fn github_icon(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
@@ -1634,6 +1868,144 @@ fn github_icon(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn cached_check_feedback_is_localized_and_clears_failure_without_changing_result() {
+        for lang in [Lang::ZhCn, Lang::En] {
+            let checked = Instant::now();
+            let mut state = State {
+                release: Some(release_for_test("v999.0.0", false)),
+                checked: Some((checked, Settings::default())),
+                message_failed: true,
+                ..Default::default()
+            };
+            state.show_check_result(lang, true);
+            assert!(state.message.contains(if lang == Lang::ZhCn {
+                "刚刚检查"
+            } else {
+                "Checked recently"
+            }));
+            assert!(state.message.contains("v999.0.0"));
+            assert!(!state.message_failed);
+            assert_eq!(state.checked.as_ref().unwrap().0, checked);
+            assert!(
+                state.receiver.is_none(),
+                "cached feedback must not start a worker"
+            );
+            assert_eq!(state.release.as_ref().unwrap().tag_name, "v999.0.0");
+            state.release = None;
+            state.show_check_result(lang, true);
+            assert!(
+                state
+                    .message
+                    .contains(if lang == Lang::ZhCn { "暂无" } else { "No " })
+            );
+        }
+    }
+
+    #[test]
+    fn failed_download_keeps_error_details_and_release_but_not_success_color() {
+        for lang in [Lang::ZhCn, Lang::En] {
+            let mut app = LiteTextApp {
+                lang,
+                ..Default::default()
+            };
+            app.updater.status_loaded = true;
+            app.updater.release = Some(release_for_test("v999.0.0", false));
+            let (tx, rx) = mpsc::channel();
+            app.updater.receiver = Some(rx);
+            app.updater.message = "Connecting to GitHub…".into();
+            let ctx = egui::Context::default();
+            let draw = |app: &mut LiteTextApp| {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.update_settings_ui(ui, &crate::DARK));
+                });
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("update_busy_spinner_rect")))
+            };
+            assert!(draw(&mut app).is_some(), "active worker needs a spinner");
+            assert_eq!(
+                app.updater.status_color(&crate::DARK),
+                crate::DARK.text_main
+            );
+            tx.send(Event::Failed("connection reset: test detail".into()))
+                .unwrap();
+            app.poll_updates();
+            assert!(
+                app.updater
+                    .message
+                    .contains("connection reset: test detail")
+            );
+            assert!(app.updater.message_failed);
+            assert!(
+                app.updater.release.is_some(),
+                "failure must not remove retry target"
+            );
+            assert!(app.updater.receiver.is_none());
+            assert_eq!(app.updater.status_color(&crate::DARK), crate::DARK.danger);
+            assert!(
+                draw(&mut app).is_none(),
+                "finished worker must remove spinner"
+            );
+
+            let (tx, rx) = mpsc::channel();
+            app.updater.receiver = Some(rx);
+            tx.send(Event::Checked(Some(release_for_test("v999.0.0", false))))
+                .unwrap();
+            app.poll_updates();
+            assert!(!app.updater.message_failed);
+            assert_eq!(
+                app.updater.status_color(&crate::DARK),
+                egui::Color32::from_rgb(48, 160, 92)
+            );
+        }
+    }
+
+    #[test]
+    fn about_executable_path_wraps_long_components_without_losing_text() {
+        let path = format!(
+            "/Applications/{}/LiteText.app/Contents/MacOS/litetext",
+            "very-long-install-directory".repeat(18)
+        );
+        for zh in [false, true] {
+            for width in [280.0, 600.0] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0));
+                let mut response_rect = None;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(bounds),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            response_rect =
+                                Some(about_executable_path(ui, &crate::LIGHT, zh, &path).rect);
+                        });
+                    },
+                );
+                let rect = response_rect.unwrap();
+                assert!(
+                    bounds.contains_rect(rect),
+                    "path must not widen the page: {rect:?}"
+                );
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == path => Some(text),
+                        _ => None,
+                    })
+                    .expect(
+                        "the complete executable path must remain rendered, without truncation",
+                    );
+                assert!(text.galley.rows.len() > 2, "long path needs real wrapping");
+                assert!(text.galley.size().x <= width - 16.0 + 1.0);
+                assert!(rect.height() >= text.galley.size().y);
+            }
+        }
+    }
 
     #[test]
     fn skipped_check_reschedules_shared_deadline_without_an_extra_day() {
@@ -1959,9 +2331,11 @@ mod tests {
         drop(tx);
         let mut app = LiteTextApp::default();
         app.updater.status_loaded = true;
+        app.updater.message_failed = true;
         app.updater.receiver = Some(rx);
         app.poll_updates();
         assert!(app.updater.receiver.is_none());
+        assert!(!app.updater.message_failed);
         assert!(app.updater.prepared.is_some());
         assert!(root_path.exists() && stage_path.exists());
         app.updater.prepared = None;
@@ -2422,17 +2796,37 @@ mod tests {
                     ];
                     let _ = ctx.run(input, |ctx| app.settings_window(ctx, pal));
                 };
-                for (id, to_bottom) in [
-                    ("show_terminal_toolbar_rect", false),
-                    ("update_proxy_checkbox_rect", true),
-                ] {
-                    for _ in 0..12 {
-                        wheel(&mut app, if to_bottom { -500.0 } else { 500.0 });
+                for id in ["show_terminal_toolbar_rect", "update_proxy_checkbox_rect"] {
+                    let mut visible = None;
+                    for _ in 0..80 {
+                        let mut output = ctx.run(raw(), |ctx| app.settings_window(ctx, pal));
+                        // Let wheel smoothing finish before reading the hit area.
+                        for _ in 0..12 {
+                            output = ctx.run(raw(), |ctx| app.settings_window(ctx, pal));
+                        }
+                        let checkbox = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id)));
+                        if let Some(rect) = checkbox
+                            && view.contains_rect(rect)
+                            && output.shapes.iter().any(|s| {
+                                matches!(&s.shape,
+                                egui::Shape::Rect(r) if rect.contains(r.rect.center())
+                                    && (r.rect.width() - 14.0).abs() < 1.0)
+                            })
+                        {
+                            visible = Some((rect, output.shapes));
+                            break;
+                        }
+                        wheel(
+                            &mut app,
+                            if checkbox.is_some_and(|rect| rect.top() < view.top()) {
+                                100.0
+                            } else {
+                                -100.0
+                            },
+                        );
                     }
-                    let checkbox = ctx
-                        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id)))
-                        .unwrap();
-                    let shapes = ctx.run(raw(), |ctx| app.settings_window(ctx, pal)).shapes;
+                    let (checkbox, shapes) =
+                        visible.expect("checkbox must be painted inside the scroll viewport");
                     let outline = shapes
                         .iter()
                         .find_map(|s| match &s.shape {
@@ -2448,11 +2842,14 @@ mod tests {
                     assert!(outline.stroke.width >= 1.0);
                     assert!((outline.rect.height() - 14.0).abs() < 1.0);
                     assert!(
-                        checkbox.height() >= 26.0,
-                        "Keep the hit area comfortable despite the smaller icon"
+                        (checkbox.height() - 32.0).abs() < 0.1,
+                        "Checkbox must use the shared 32-point hit area"
                     );
                     assert!(outline.stroke.color.a() > 100);
                     assert_ne!(outline.stroke.color, pal.bg_window);
+                    let mut hover = raw();
+                    hover.events = vec![egui::Event::PointerMoved(checkbox.center())];
+                    let _ = ctx.run(hover, |ctx| app.settings_window(ctx, pal));
                     for pressed in [true, false] {
                         let mut input = raw();
                         input.events = vec![
@@ -2466,8 +2863,19 @@ mod tests {
                         ];
                         let _ = ctx.run(input, |ctx| app.settings_window(ctx, pal));
                     }
-                    // The checkmark is asserted while the card is still in view.
+                    // Re-read the rendered hit area after the click; enabling
+                    // proxy settings can change the content below this control.
+                    for _ in 0..8 {
+                        let _ = ctx.run(raw(), |ctx| app.settings_window(ctx, pal));
+                    }
                     let shapes = ctx.run(raw(), |ctx| app.settings_window(ctx, pal)).shapes;
+                    let checkbox = ctx
+                        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id)))
+                        .unwrap();
+                    assert!(
+                        view.contains_rect(checkbox),
+                        "checked checkbox must remain visible"
+                    );
                     assert!(
                         shapes.iter().any(|s| match &s.shape {
                             egui::Shape::Path(path) =>
@@ -2484,7 +2892,7 @@ mod tests {
                     .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("terminal_refresh_rect")))
                     .unwrap();
                 assert!(
-                    refresh.width() < 200.0 && refresh.height() <= 28.0,
+                    refresh.width() < 200.0 && refresh.height() <= 32.0,
                     "Refresh must be content-sized: {refresh:?}"
                 );
                 // The scoped settings styling must not leak to toolbar buttons.

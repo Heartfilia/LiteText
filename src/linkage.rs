@@ -21,6 +21,13 @@ pub(crate) struct DiskState {
     pub stamp: Option<(u64, SystemTime)>,
     pub pending: Option<External>,
     pub loaded: Option<ReadStamp>,
+    /// Keep the association and the old saved baseline: neither manual nor auto
+    /// save may silently overwrite the external version after this choice.
+    pub retained: bool,
+    /// Hide this notification until explicitly revisited (never a modal loop).
+    pub notice_dismissed: bool,
+    /// An automatic read failure is reported once, not automatically retried.
+    pub reload_error: Option<String>,
 }
 
 /// A best-effort stable read token, not a cross-process filesystem lock.
@@ -157,14 +164,31 @@ pub(crate) fn check(file: &mut LoadedFile, force: bool) {
     }
     file.disk.checked = true;
     file.disk.stamp = result.ok();
-    file.disk.pending = match std::fs::read(&file.path) {
+    let pending = match std::fs::read(&file.path) {
         Ok(bytes) if bytes != file.saved_bytes => Some(External::Changed),
         Ok(_) => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(External::Missing),
         Err(error) => Some(External::Unreadable(error.to_string())),
     };
+    if pending != file.disk.pending {
+        // Recovery snapshots must now include any endangered working copy,
+        // even when its text itself has not changed since the last snapshot.
+        file.content_revision += 1;
+    }
+    file.disk.pending = pending;
 }
 
+/// Acknowledging a conflict is not saving it or accepting a new disk baseline.
+pub(crate) fn retain(file: &mut LoadedFile) {
+    if file.disk.pending.is_some() {
+        file.disk.retained = true;
+        file.disk.notice_dismissed = true;
+        // Invalidate any read transaction captured before this explicit choice.
+        file.content_revision += 1;
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn detach(file: &mut LoadedFile) {
     if file.path.as_os_str().is_empty() {
         return;
@@ -446,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn external_dialog_detach_button_keeps_text_and_removes_repeat_prompts() {
+    fn external_notice_keep_button_retains_association_content_and_save_guard() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.txt");
         std::fs::write(&path, b"original").unwrap();
@@ -455,22 +479,26 @@ mod tests {
             ..Default::default()
         };
         app.open_paths(vec![path.clone()]);
+        app.lang = crate::Lang::En;
+        app.active_mut().unwrap().draft_text = Some("local edits".into());
+        app.active_mut().unwrap().sync_draft();
         std::fs::write(&path, b"external").unwrap();
         check(app.active_mut().unwrap(), true);
         let ctx = eframe::egui::Context::default();
         let mut click = None;
-        for frame in 0..5 {
-            let events = if frame == 2 || frame == 3 {
+        for frame in 0..8 {
+            let events = if (4..=6).contains(&frame) {
                 let pos = click.unwrap();
-                vec![
-                    eframe::egui::Event::PointerMoved(pos),
-                    eframe::egui::Event::PointerButton {
+                let mut events = vec![eframe::egui::Event::PointerMoved(pos)];
+                if frame != 4 {
+                    events.push(eframe::egui::Event::PointerButton {
                         pos,
                         button: eframe::egui::PointerButton::Primary,
-                        pressed: frame == 2,
+                        pressed: frame == 5,
                         modifiers: Default::default(),
-                    },
-                ]
+                    });
+                }
+                events
             } else {
                 vec![]
             };
@@ -487,18 +515,22 @@ mod tests {
             );
             for shape in output.shapes {
                 if let eframe::egui::Shape::Text(text) = shape.shape
-                    && text.galley.text() == crate::tr(app.lang).detach_copy
+                    && text.galley.text() == "Keep working copy"
                 {
                     click = Some(text.pos + text.galley.size() * 0.5);
                 }
             }
         }
-        assert!(app.active().unwrap().path.as_os_str().is_empty());
+        assert_eq!(app.active().unwrap().path, resolved(&path));
         assert_eq!(
             app.active().unwrap().draft_text.as_deref(),
-            Some("original")
+            Some("local edits")
         );
+        assert!(app.active().unwrap().disk.retained);
+        assert!(app.active().unwrap().disk.notice_dismissed);
         check(app.active_mut().unwrap(), true);
-        assert!(app.active().unwrap().disk.pending.is_none());
+        assert_eq!(app.active().unwrap().disk.pending, Some(External::Changed));
+        assert!(recovery::save_document(app.active_mut().unwrap(), &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"external");
     }
 }

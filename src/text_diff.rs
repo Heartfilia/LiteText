@@ -104,19 +104,19 @@ struct Snapshot {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Row {
-    left: Option<usize>,
-    right: Option<usize>,
-    changed: bool,
+pub(crate) struct Row {
+    pub(crate) left: Option<usize>,
+    pub(crate) right: Option<usize>,
+    pub(crate) changed: bool,
 }
 
 #[derive(Debug)]
-struct Diff {
-    left: Vec<String>,
-    right: Vec<String>,
-    rows: Vec<Row>,
-    changes: Vec<usize>,
-    coarse: bool,
+pub(crate) struct Diff {
+    pub(crate) left: Vec<String>,
+    pub(crate) right: Vec<String>,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) changes: Vec<usize>,
+    pub(crate) coarse: bool,
 }
 
 fn validate(text: &str) -> Result<(), &'static str> {
@@ -272,7 +272,7 @@ fn anchors(a: &[Cow<'_, str>], b: &[Cow<'_, str>]) -> Vec<(usize, usize)> {
     result
 }
 
-fn diff(left: &str, right: &str, options: Options) -> Result<Diff, &'static str> {
+pub(crate) fn diff(left: &str, right: &str, options: Options) -> Result<Diff, &'static str> {
     validate(left)?;
     validate(right)?;
     let a: Vec<_> = left.split('\n').map(|s| key(s, options)).collect();

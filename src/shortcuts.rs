@@ -224,10 +224,34 @@ impl Action {
                     "Cut"
                 }
             }
-            MarkdownBold => if zh { "加粗（**文字**）" } else { "Bold (**text**)" },
-            MarkdownItalic => if zh { "斜体（*文字*）" } else { "Italic (*text*)" },
-            MarkdownCode => if zh { "行内代码（`代码`）" } else { "Inline code (`code`)" },
-            MarkdownLink => if zh { "插入链接" } else { "Insert link" },
+            MarkdownBold => {
+                if zh {
+                    "加粗（**文字**）"
+                } else {
+                    "Bold (**text**)"
+                }
+            }
+            MarkdownItalic => {
+                if zh {
+                    "斜体（*文字*）"
+                } else {
+                    "Italic (*text*)"
+                }
+            }
+            MarkdownCode => {
+                if zh {
+                    "行内代码（`代码`）"
+                } else {
+                    "Inline code (`code`)"
+                }
+            }
+            MarkdownLink => {
+                if zh {
+                    "插入链接"
+                } else {
+                    "Insert link"
+                }
+            }
             Copy => t.copy,
             Paste => {
                 if zh {
@@ -544,19 +568,19 @@ impl LiteTextApp {
         self.show_settings
             || self.command_palette.open
             || self.text_diff.open
+            || self.external_diff.open
             || self.rename_draft.is_some()
             || self.restoring()
             || !self.open_errors.is_empty() && !self.opening_files()
             || self.pending_batch.is_some()
             || self.pending_search.is_some()
             || self.encoding_task.is_some()
-            || self.reload_task.is_some()
+            || self.reload_blocks_ui()
             || self.save_failure.is_some()
             || self.plugin_error.is_some()
             || self.pending_close.is_some()
             || self.pending_window_close
             || self.pending_save.is_some()
-            || self.files.iter().any(|file| file.disk.pending.is_some())
             || self.inspector_popup.is_some()
     }
 
@@ -567,25 +591,28 @@ impl LiteTextApp {
     pub(crate) fn status_controls_blocked(&self) -> bool {
         self.show_settings
             || self.text_diff.open
+            || self.external_diff.open
             || self.rename_draft.is_some()
             || self.restoring()
             || !self.open_errors.is_empty() && !self.opening_files()
             || self.pending_batch.is_some()
             || self.encoding_task.is_some()
-            || self.reload_task.is_some()
+            || self.reload_blocks_ui()
             || self.save_failure.is_some()
             || self.plugin_error.is_some()
             || self.pending_close.is_some()
             || self.pending_window_close
             || self.pending_save.is_some()
-            || self.files.iter().any(|file| file.disk.pending.is_some())
     }
 
     /// Returns a deferred save flag so input in this frame is included in the save.
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("app_keymap_managed"), true);
-            d.insert_temp(egui::Id::new("app_shortcut_keymap"), self.shortcut_keys.clone());
+            d.insert_temp(
+                egui::Id::new("app_shortcut_keymap"),
+                self.shortcut_keys.clone(),
+            );
         });
         if self.shortcuts_blocked() {
             return false;
@@ -755,7 +782,9 @@ impl LiteTextApp {
                 if !file.editor_state.caret_active && file.editor_state.block.is_none() {
                     self.tab_mode.remap(ctx, id);
                 }
-                ctx.data_mut(|d|d.insert_temp(egui::Id::new("multicaret_tab_mode"),self.tab_mode));
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("multicaret_tab_mode"), self.tab_mode)
+                });
             }
         }
         save
@@ -838,80 +867,90 @@ impl LiteTextApp {
     pub(crate) fn shortcuts_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let zh = self.lang == Lang::ZhCn;
         let t = tr(self.lang);
-        let back = ui.button(if zh {
-            "‹ 返回系统设置"
-        } else {
-            "‹ Back to settings"
-        });
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new("shortcuts_back_rect"), back.rect));
-        if back.clicked() {
-            self.shortcuts_page = false;
-            self.shortcut_recording = None;
-            self.shortcut_error = None;
-            self.shortcut_conflict = None;
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(t.close_tab_mode).size(13.0));
-            ui.add_space(10.0);
-            let options = vec![
-                (
-                    t.close_tab_double.to_owned(),
-                    crate::TabCloseMode::DoubleClick,
-                ),
-                (
-                    t.close_tab_middle.to_owned(),
-                    crate::TabCloseMode::MiddleClick,
-                ),
-                (
-                    t.close_tab_both.to_owned(),
-                    crate::TabCloseMode::DoubleOrMiddle,
-                ),
-                (t.close_tab_button.to_owned(), crate::TabCloseMode::Button),
-                (
-                    t.close_tab_button_double.to_owned(),
-                    crate::TabCloseMode::ButtonOrDouble,
-                ),
-                (
-                    t.close_tab_button_middle.to_owned(),
-                    crate::TabCloseMode::ButtonOrMiddle,
-                ),
-            ];
-            let selector_width = options
-                .iter()
-                .map(|(label, _)| {
-                    ui.painter()
-                        .layout_no_wrap(
-                            label.clone(),
-                            egui::FontId::proportional(13.0),
-                            pal.text_main,
-                        )
-                        .size()
-                        .x
-                        + 56.0
-                })
-                .fold(230.0_f32, f32::max);
-            if let Some(mode) = crate::dropdown(
-                ui,
-                pal,
-                egui::Id::new("settings_tab_close_mode"),
-                self.tab_close_mode.label(self.lang).to_owned(),
-                options,
-                selector_width,
-            ) {
-                self.tab_close_mode = mode;
-                ui.ctx().request_repaint();
-            }
-        });
-        ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(tr(self.lang).shortcuts_desc)
+            egui::RichText::new(t.shortcuts_desc)
                 .size(13.0)
                 .color(pal.text_faint),
         );
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        let options = vec![
+            (
+                t.close_tab_double.to_owned(),
+                crate::TabCloseMode::DoubleClick,
+            ),
+            (
+                t.close_tab_middle.to_owned(),
+                crate::TabCloseMode::MiddleClick,
+            ),
+            (
+                t.close_tab_both.to_owned(),
+                crate::TabCloseMode::DoubleOrMiddle,
+            ),
+            (t.close_tab_button.to_owned(), crate::TabCloseMode::Button),
+            (
+                t.close_tab_button_double.to_owned(),
+                crate::TabCloseMode::ButtonOrDouble,
+            ),
+            (
+                t.close_tab_button_middle.to_owned(),
+                crate::TabCloseMode::ButtonOrMiddle,
+            ),
+        ];
+        let selector_width = options
+            .iter()
+            .map(|(label, _)| {
+                ui.painter()
+                    .layout_no_wrap(
+                        label.clone(),
+                        egui::FontId::proportional(13.0),
+                        pal.text_main,
+                    )
+                    .size()
+                    .x
+                    + 56.0
+            })
+            .fold(230.0_f32, f32::max);
+        let label_width = ui
+            .painter()
+            .layout_no_wrap(
+                t.close_tab_mode.to_owned(),
+                egui::FontId::proportional(13.0),
+                pal.text_main,
+            )
+            .size()
+            .x;
+        let width = ui.available_width();
+        let stacked = label_width + selector_width + 18.0 > width;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, crate::SETTINGS_ROW_HEIGHT),
+            if stacked {
+                egui::Layout::top_down(egui::Align::Min)
+            } else {
+                egui::Layout::left_to_right(egui::Align::Center)
+            },
+            |ui| {
+                let label = ui.label(egui::RichText::new(t.close_tab_mode).size(13.0));
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("shortcuts_tab_close_label_rect"), label.rect)
+                });
+                if !stacked {
+                    ui.add_space(10.0);
+                }
+                if let Some(mode) = crate::dropdown(
+                    ui,
+                    pal,
+                    egui::Id::new("settings_tab_close_mode"),
+                    self.tab_close_mode.label(self.lang).to_owned(),
+                    options,
+                    selector_width.min(width),
+                ) {
+                    self.tab_close_mode = mode;
+                    ui.ctx().request_repaint();
+                }
+            },
+        );
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button(if zh {
                     "恢复全部默认"
@@ -951,7 +990,12 @@ impl LiteTextApp {
         let groups = if zh {
             ["文件与标签页", "基础编辑", "查找替换", "Markdown 实时编辑"]
         } else {
-            ["Files & tabs", "Editing", "Find & replace", "Markdown live editing"]
+            [
+                "Files & tabs",
+                "Editing",
+                "Find & replace",
+                "Markdown live editing",
+            ]
         };
         // Two cards per row at most: three columns made the page (and every
         // label/control pair inside a card) unnecessarily wide on large screens.
@@ -959,7 +1003,7 @@ impl LiteTextApp {
         let scroll = egui::ScrollArea::vertical()
             .id_salt("shortcuts_scroll")
             .auto_shrink([false, true])
-            .max_height((ui.ctx().screen_rect().height() - 210.0).max(140.0))
+            .max_height(ui.available_height().max(80.0))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(16.0, 12.0);
                 for start in (0..groups.len()).step_by(columns) {
@@ -969,11 +1013,7 @@ impl LiteTextApp {
                             if group >= groups.len() {
                                 continue;
                             }
-                            let card = egui::Frame::new()
-                                .fill(pal.bg_window)
-                                .stroke(egui::Stroke::new(1.0_f32, pal.bg_elevated))
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::same(12))
+                            let card = crate::ui_material::card(pal)
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 4.0;
@@ -1133,17 +1173,27 @@ fn shortcut_row(
     let button = if let Some(other) = conflict {
         button.on_hover_text(format!(
             "{}: {} · {}",
-            if lang == Lang::ZhCn { "快捷键冲突" } else { "Shortcut conflicts with" },
+            if lang == Lang::ZhCn {
+                "快捷键冲突"
+            } else {
+                "Shortcut conflicts with"
+            },
             other.label(lang),
             if lang == Lang::ZhCn {
-                if other.group() == 4 { "Markdown 实时编辑；按全局去重规则拒绝" } else { "全局去重规则；不同视图也不可重复" }
+                if other.group() == 4 {
+                    "Markdown 实时编辑；按全局去重规则拒绝"
+                } else {
+                    "全局去重规则；不同视图也不可重复"
+                }
             } else if other.group() == 4 {
                 "Markdown Live editing; rejected by global uniqueness rule"
             } else {
                 "Global uniqueness rule, including different views"
             },
         ))
-    } else { button };
+    } else {
+        button
+    };
     button.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -1179,12 +1229,16 @@ fn shortcut_row(
     }
     if conflict.is_some() {
         ui.painter().rect_stroke(
-            binding_rect.expand(5.0_f32), 8.0_f32,
-            egui::Stroke::new(5.0_f32, pal.danger.gamma_multiply(0.18)), egui::StrokeKind::Outside,
+            binding_rect.expand(5.0_f32),
+            8.0_f32,
+            egui::Stroke::new(5.0_f32, pal.danger.gamma_multiply(0.18)),
+            egui::StrokeKind::Outside,
         );
         ui.painter().rect_stroke(
-            binding_rect.expand(4.0_f32), 7.0_f32,
-            egui::Stroke::new(2.0_f32, pal.danger), egui::StrokeKind::Outside,
+            binding_rect.expand(4.0_f32),
+            7.0_f32,
+            egui::Stroke::new(2.0_f32, pal.danger),
+            egui::StrokeKind::Outside,
         );
     }
     for (index, (key, width)) in keys.iter().zip(widths).enumerate() {
@@ -1244,14 +1298,105 @@ mod markdown_keymap_tests {
     use super::*;
 
     #[test]
+    fn close_tab_selector_stacks_without_overflow_and_remains_selectable() {
+        for lang in [Lang::ZhCn, Lang::En] {
+            for width in [320.0, 900.0] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let mut app = LiteTextApp {
+                    lang,
+                    shortcuts_page: true,
+                    ..Default::default()
+                };
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
+                let frame = |app: &mut LiteTextApp, events| {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(bounds),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                crate::settings_control_style(ui, &crate::DARK);
+                                app.shortcuts_ui(ui, &crate::DARK);
+                            });
+                        },
+                    )
+                };
+                for _ in 0..4 {
+                    frame(&mut app, vec![]);
+                }
+                let label = ctx
+                    .data(|d| {
+                        d.get_temp::<egui::Rect>(egui::Id::new("shortcuts_tab_close_label_rect"))
+                    })
+                    .unwrap();
+                let id = egui::Id::new("settings_tab_close_mode");
+                let button = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(id.with("button_rect")))
+                    .unwrap();
+                assert!(
+                    bounds.contains_rect(label) && bounds.contains_rect(button),
+                    "{lang:?} {width}: {label:?} {button:?}"
+                );
+                assert!(!label.intersects(button));
+                if width == 320.0 {
+                    assert!(label.bottom() <= button.top());
+                } else {
+                    assert!((label.center().y - button.center().y).abs() < 1.0);
+                }
+                let click = |app: &mut LiteTextApp, pos| {
+                    frame(app, vec![egui::Event::PointerMoved(pos)]);
+                    for pressed in [true, false] {
+                        frame(
+                            app,
+                            vec![
+                                egui::Event::PointerMoved(pos),
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed,
+                                    modifiers: Default::default(),
+                                },
+                            ],
+                        );
+                    }
+                };
+                click(&mut app, button.center());
+                for _ in 0..3 {
+                    frame(&mut app, vec![]);
+                }
+                let target = ctx
+                    .data(|d| {
+                        d.get_temp::<egui::Rect>(
+                            id.with(("option_rect", tr(lang).close_tab_button.to_owned())),
+                        )
+                    })
+                    .unwrap();
+                assert!(bounds.contains_rect(target));
+                click(&mut app, target.center());
+                assert_eq!(app.tab_close_mode, crate::TabCloseMode::Button);
+                assert!(app.shortcuts_page);
+            }
+        }
+    }
+
+    #[test]
     fn markdown_actions_append_without_changing_existing_indices_or_defaults() {
         assert_eq!(Action::Palette as usize, 29);
         assert_eq!(Action::MarkdownBold as usize, 30);
-        for (&action, key) in ACTIONS[30..].iter().zip([Key::B, Key::I, Key::Backtick, Key::K]) {
+        for (&action, key) in ACTIONS[30..]
+            .iter()
+            .zip([Key::B, Key::I, Key::Backtick, Key::K])
+        {
             assert_eq!(action.group(), 4);
             assert_eq!(ACTIONS[action as usize], action);
             for mac in [false, true] {
-                assert_eq!(action.binding_for(mac), KeyboardShortcut::new(Modifiers::COMMAND, key));
+                assert_eq!(
+                    action.binding_for(mac),
+                    KeyboardShortcut::new(Modifiers::COMMAND, key)
+                );
             }
         }
     }
@@ -1262,12 +1407,19 @@ mod markdown_keymap_tests {
         let custom = KeyboardShortcut::new(Modifiers::ALT, Key::F8);
         keymap.set(Action::MarkdownBold, custom).unwrap();
         assert_eq!(keymap.set(Action::Save, custom), Err(Action::MarkdownBold));
-        assert_eq!(keymap.set(Action::MarkdownItalic, Action::Save.binding()), Err(Action::Save));
+        assert_eq!(
+            keymap.set(Action::MarkdownItalic, Action::Save.binding()),
+            Err(Action::Save)
+        );
         keymap.clear(Action::MarkdownCode);
-        let restored: Keymap = serde_json::from_str(&serde_json::to_string(&keymap).unwrap()).unwrap();
+        let restored: Keymap =
+            serde_json::from_str(&serde_json::to_string(&keymap).unwrap()).unwrap();
         assert_eq!(restored.binding(Action::MarkdownBold), Some(custom));
         assert_eq!(restored.binding(Action::MarkdownCode), None);
-        assert_eq!(restored.binding(Action::MarkdownLink), Some(Action::MarkdownLink.binding()));
+        assert_eq!(
+            restored.binding(Action::MarkdownLink),
+            Some(Action::MarkdownLink.binding())
+        );
         assert!(restored.conflict(Action::MarkdownBold).is_none());
     }
 
@@ -1280,16 +1432,24 @@ mod markdown_keymap_tests {
         app.shortcut_keys.clear(Action::Undo);
         app.shortcut_keys.set(Action::MarkdownBold, custom).unwrap();
         app.shortcut_keys.clear(Action::MarkdownCode);
-        let _ = ctx.run(egui::RawInput {
-            events: vec![egui::Event::Key { key: custom.logical_key, physical_key: None, pressed: true,
-                repeat: false, modifiers: custom.modifiers }],
-            ..Default::default()
-        }, |ctx| {
-            app.handle_shortcuts(ctx);
-            assert_eq!(context_binding(ctx, Action::MarkdownBold), Some(custom));
-            assert_eq!(context_binding(ctx, Action::MarkdownCode), None);
-            assert!(take_binding(ctx, custom));
-        });
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: custom.logical_key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: custom.modifiers,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_shortcuts(ctx);
+                assert_eq!(context_binding(ctx, Action::MarkdownBold), Some(custom));
+                assert_eq!(context_binding(ctx, Action::MarkdownCode), None);
+                assert!(take_binding(ctx, custom));
+            },
+        );
         app.show_settings = true;
         app.shortcut_keys.clear(Action::MarkdownBold);
         app.handle_shortcuts(&ctx);
@@ -1299,7 +1459,9 @@ mod markdown_keymap_tests {
     #[test]
     fn persisted_duplicate_bindings_are_detected_on_both_rows() {
         let mut keymap = Keymap::default();
-        keymap.overrides.insert(Action::MarkdownBold, Some(Action::Save.binding()));
+        keymap
+            .overrides
+            .insert(Action::MarkdownBold, Some(Action::Save.binding()));
         assert_eq!(keymap.conflict(Action::MarkdownBold), Some(Action::Save));
         assert_eq!(keymap.conflict(Action::Save), Some(Action::MarkdownBold));
     }

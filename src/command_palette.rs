@@ -1,5 +1,5 @@
 //! Searchable command palette (⌘⇧P): one entry point for the app's existing
-//! commands, plugins, themes and recent files.
+//! commands, plugins, themes, recent files and already open tabs.
 use crate::{Lang, LiteTextApp, Palette, TabAction};
 use eframe::egui;
 
@@ -29,6 +29,7 @@ pub(crate) enum Command {
     Markdown(crate::markdown::Mode),
     Theme(crate::workspace_theme::Preset),
     Recent(std::path::PathBuf),
+    SwitchTab(u64),
     ExportHtml,
     Json,
     Sql,
@@ -237,14 +238,86 @@ impl LiteTextApp {
         entries
     }
 
+    fn open_tab_entries(&self, zh: bool) -> Vec<Entry> {
+        let mut files: Vec<_> = self.files.iter().collect();
+        // Stable ordering: the active tab first, then the visual tab order.
+        files.sort_by_key(|file| self.active_id != Some(file.id));
+        files
+            .into_iter()
+            .map(|file| {
+                let command = Command::SwitchTab(file.id);
+                let path = if !file.path.as_os_str().is_empty() {
+                    file.path.as_path()
+                } else {
+                    file.source_path.as_deref().unwrap_or(&file.path)
+                };
+                Entry {
+                    label: self.command_entry_label(&command, zh),
+                    // Include the entire path, not just the displayed directory
+                    // or disambiguated tab title. Do not index document contents.
+                    keywords: format!(
+                        "tab switch opened 标签 切换 已打开 {} {}",
+                        file.name,
+                        path.display()
+                    ),
+                    command,
+                }
+            })
+            .collect()
+    }
+
+    fn palette_tab_detail(&self, id: u64, zh: bool) -> Option<String> {
+        let file = self.files.iter().find(|file| file.id == id)?;
+        let path = if !file.path.as_os_str().is_empty() {
+            Some(file.path.as_path())
+        } else {
+            file.source_path.as_deref()
+        };
+        let directory = path
+            .and_then(std::path::Path::parent)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_else(|| {
+                if zh {
+                    "尚未保存到文件"
+                } else {
+                    "Not saved to a file"
+                }
+                .into()
+            });
+        // Keep state badges visible even when the directory is wider than a row.
+        let mut parts = Vec::new();
+        if file.has_unsaved_changes() {
+            parts.push(if zh { "未保存" } else { "Unsaved" }.into());
+        }
+        if file.pinned {
+            parts.push(if zh { "已固定" } else { "Pinned" }.into());
+        }
+        if self.active_id == Some(id) {
+            parts.push(if zh { "当前标签" } else { "Active tab" }.into());
+        }
+        parts.push(directory);
+        Some(parts.join(" · "))
+    }
+
     fn filtered_commands(&self, zh: bool) -> Vec<Command> {
-        let query = self.command_palette.query.trim().to_lowercase();
-        self.command_entries(zh)
+        let query = self.command_palette.query.to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
+        let mut entries = self.command_entries(zh);
+        let mut tabs = self.open_tab_entries(zh);
+        // Preserve the familiar default command/Enter behavior on an empty
+        // query, but prefer open tabs when searching for a title or path.
+        if terms.is_empty() {
+            entries.append(&mut tabs);
+        } else {
+            tabs.append(&mut entries);
+            entries = tabs;
+        }
+        entries
             .into_iter()
             .filter(|entry| {
-                query.is_empty()
-                    || entry.label.to_lowercase().contains(&query)
-                    || entry.keywords.to_lowercase().contains(&query)
+                let haystack = format!("{} {}", entry.label, entry.keywords).to_lowercase();
+                terms.iter().all(|term| haystack.contains(*term))
             })
             .map(|entry| entry.command)
             .collect()
@@ -300,6 +373,29 @@ impl LiteTextApp {
             .iter()
             .map(|command| self.command_entry_label(command, zh))
             .collect();
+        let details: Vec<_> = commands
+            .iter()
+            .map(|command| match command {
+                Command::SwitchTab(id) => self.palette_tab_detail(*id, zh),
+                _ => None,
+            })
+            .collect();
+        let tooltips: Vec<_> = commands
+            .iter()
+            .map(|command| match command {
+                Command::SwitchTab(id) => {
+                    self.files.iter().find(|file| file.id == *id).map(|file| {
+                        let path = if file.path.as_os_str().is_empty() {
+                            file.source_path.as_deref().unwrap_or(&file.path)
+                        } else {
+                            &file.path
+                        };
+                        format!("{}\n{}", self.tab_title(*id), path.display())
+                    })
+                }
+                _ => None,
+            })
+            .collect();
         let width = (ctx.screen_rect().width() - 80.0).clamp(320.0, 560.0);
         let top = (ctx.screen_rect().height() * 0.18).max(40.0);
         let state = &mut self.command_palette;
@@ -322,9 +418,9 @@ impl LiteTextApp {
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut state.query)
                                 .hint_text(if zh {
-                                    "输入命令名称…"
+                                    "搜索命令或已打开标签（标题 / 路径）…"
                                 } else {
-                                    "Type a command…"
+                                    "Search commands or open tabs (title / path)…"
                                 })
                                 .desired_width(f32::INFINITY)
                                 .margin(egui::Margin::symmetric(6, 4)),
@@ -332,6 +428,13 @@ impl LiteTextApp {
                         if state.focus {
                             edit.request_focus();
                             state.focus = false;
+                        }
+                        if edit.changed() {
+                            state.selected = 0;
+                            // The list was computed before TextEdit consumed this
+                            // frame's input. Never run a stale row for a new query.
+                            picked = None;
+                            ui.ctx().request_repaint();
                         }
                         ui.add_space(6.0);
                         egui::ScrollArea::vertical()
@@ -343,9 +446,9 @@ impl LiteTextApp {
                                 if commands.is_empty() {
                                     ui.label(
                                         egui::RichText::new(if zh {
-                                            "没有匹配的命令"
+                                            "没有匹配的命令或已打开标签"
                                         } else {
-                                            "No matching command"
+                                            "No matching command or open tab"
                                         })
                                         .size(12.0)
                                         .color(pal.text_faint),
@@ -354,11 +457,26 @@ impl LiteTextApp {
                                 }
                                 for (index, _) in commands.iter().enumerate() {
                                     let label = &labels[index];
+                                    let detail = details[index].as_deref();
                                     let selected = index == state.selected;
                                     let (rect, response) = ui.allocate_exact_size(
-                                        egui::vec2(ui.available_width(), 24.0),
+                                        egui::vec2(
+                                            ui.available_width(),
+                                            if detail.is_some() { 42.0 } else { 24.0 },
+                                        ),
                                         egui::Sense::click(),
                                     );
+                                    let response = if let Some(tooltip) = &tooltips[index] {
+                                        response.on_hover_text(tooltip)
+                                    } else {
+                                        response
+                                    };
+                                    if selected && (step != 0 || edit.changed()) {
+                                        ui.scroll_to_rect(
+                                            rect.expand2(egui::vec2(0.0, 24.0)),
+                                            Some(egui::Align::Center),
+                                        );
+                                    }
                                     if ui.is_rect_visible(rect) {
                                         let painter = ui.painter_at(rect);
                                         if selected {
@@ -370,21 +488,42 @@ impl LiteTextApp {
                                         } else if response.hovered() {
                                             painter.rect_filled(rect, 4.0, pal.bg_elevated);
                                         }
-                                        painter.text(
-                                            egui::pos2(rect.left() + 8.0, rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            label,
+                                        let title_color = if selected {
+                                            pal.text_main
+                                        } else {
+                                            pal.text_faint
+                                        };
+                                        let title = painter.layout(
+                                            label.clone(),
                                             egui::FontId::proportional(13.0),
-                                            if selected {
-                                                pal.text_main
-                                            } else {
-                                                pal.text_faint
-                                            },
+                                            title_color,
+                                            f32::INFINITY,
                                         );
-                                        if selected && step != 0 {
-                                            ui.scroll_to_rect(
-                                                rect.expand2(egui::vec2(0.0, 24.0)),
-                                                Some(egui::Align::Center),
+                                        // Long paths/titles must stay within their row.
+                                        let painter = painter.with_clip_rect(
+                                            painter
+                                                .clip_rect()
+                                                .intersect(rect.shrink2(egui::vec2(8.0, 0.0))),
+                                        );
+                                        painter.galley(
+                                            egui::pos2(
+                                                rect.left() + 8.0,
+                                                if detail.is_some() {
+                                                    rect.top() + 3.0
+                                                } else {
+                                                    rect.center().y - title.size().y * 0.5
+                                                },
+                                            ),
+                                            title,
+                                            title_color,
+                                        );
+                                        if let Some(detail) = detail {
+                                            painter.text(
+                                                egui::pos2(rect.left() + 8.0, rect.top() + 25.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                detail,
+                                                egui::FontId::proportional(11.0),
+                                                pal.text_faint,
                                             );
                                         }
                                         ui.ctx().data_mut(|d| {
@@ -394,7 +533,7 @@ impl LiteTextApp {
                                             )
                                         });
                                     }
-                                    if response.clicked() {
+                                    if response.clicked() && !edit.changed() {
                                         clicked = Some(index);
                                     }
                                 }
@@ -457,6 +596,20 @@ impl LiteTextApp {
                     format!("Theme: {}", preset.label(false))
                 }
             }
+            Command::SwitchTab(id) => format!(
+                "{}: {}{}",
+                if zh { "切换标签" } else { "Switch tab" },
+                if self
+                    .files
+                    .iter()
+                    .any(|file| file.id == *id && file.has_unsaved_changes())
+                {
+                    "● "
+                } else {
+                    ""
+                },
+                self.tab_title(*id),
+            ),
             Command::Recent(path) => {
                 let name = path
                     .file_name()
@@ -560,6 +713,18 @@ impl LiteTextApp {
                 self.workspace_theme.preset = preset;
             }
             Command::Recent(path) => self.queue_open(vec![path]),
+            Command::SwitchTab(id) => {
+                // IDs, not row indices or paths: duplicate names, pinned tabs,
+                // reordering and tabs closed while the palette is open are safe.
+                if self.files.iter().any(|file| file.id == id) {
+                    self.active_id = Some(id);
+                    self.reveal_tab = Some(id);
+                    self.focus_editor = Some(id);
+                    self.selection = None;
+                    self.drag_anchor = None;
+                    self.inspector_popup = None;
+                }
+            }
             Command::Json => self.format_active_json(ctx),
             Command::Sql => self.format_active_sql(ctx),
             Command::Web(tool) => self.apply_web_tool(ctx, tool),
@@ -618,6 +783,173 @@ mod tests {
         assert_eq!(app.files.len(), before + 1);
         app.run_palette_command(&ctx, Command::Compare);
         assert!(app.text_diff.open);
+    }
+
+    #[test]
+    fn open_tabs_match_title_and_full_path_with_all_query_words() {
+        let mut app = app();
+        let first = app.active_id.unwrap();
+        app.active_mut().unwrap().name = "Report.md".into();
+        app.active_mut().unwrap().path = "/work/Alpha/Report.md".into();
+        app.new_document();
+        let second = app.active_id.unwrap();
+        app.active_mut().unwrap().name = "Report.md".into();
+        app.active_mut().unwrap().path = "/work/Beta/Report.md".into();
+        app.new_document();
+        let draft = app.active_id.unwrap();
+        app.active_mut().unwrap().name = "项目笔记".into();
+        app.active_mut().unwrap().draft_text = Some("private content is not indexed".into());
+        app.toggle_pin(first);
+
+        let tab_ids = |app: &LiteTextApp, zh| {
+            app.filtered_commands(zh)
+                .into_iter()
+                .filter_map(|command| {
+                    if let Command::SwitchTab(id) = command {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for zh in [false, true] {
+            app.command_palette.query = "  REPORT   /WORK/BETA  ".into();
+            assert_eq!(tab_ids(&app, zh), [second]);
+            assert!(matches!(app.filtered_commands(zh)[0], Command::SwitchTab(id) if id == second));
+            app.command_palette.query = "/work/alpha/report.md".into();
+            assert_eq!(tab_ids(&app, zh), [first], "pinned tabs remain searchable");
+            app.command_palette.query = "项目 笔记".into();
+            assert_eq!(tab_ids(&app, zh), [draft]);
+            app.command_palette.query = "private content".into();
+            assert!(
+                tab_ids(&app, zh).is_empty(),
+                "never search document contents"
+            );
+            app.command_palette.query = "report nonexistent".into();
+            assert!(tab_ids(&app, zh).is_empty(), "every query word must match");
+            app.command_palette.query = "  \t ".into();
+            assert!(
+                matches!(app.filtered_commands(zh)[0], Command::New),
+                "empty query preserves command ordering"
+            );
+            assert_eq!(
+                tab_ids(&app, zh),
+                [draft, first, second],
+                "active first, then stable tab order"
+            );
+        }
+        app.command_palette.query = "plugin sql".into();
+        for zh in [false, true] {
+            assert!(matches!(
+                app.filtered_commands(zh).first(),
+                Some(Command::Sql)
+            ));
+        }
+    }
+
+    #[test]
+    fn tab_results_show_unsaved_directory_and_detached_source_without_changing_buffers() {
+        let mut app = app();
+        let id = app.active_id.unwrap();
+        app.active_mut().unwrap().name = "notes.md".into();
+        app.active_mut().unwrap().source_path = Some("/archive/team/notes.md".into());
+        app.active_mut().unwrap().draft_text = Some("edited".into());
+        let before = app.active().unwrap().content_revision;
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        for (zh, unsaved) in [(true, "未保存"), (false, "Unsaved")] {
+            let detail = app.palette_tab_detail(id, zh).unwrap();
+            assert!(detail.contains("/archive/team"));
+            assert!(detail.contains(unsaved));
+            assert!(
+                app.command_entry_label(&Command::SwitchTab(id), zh)
+                    .contains("●")
+            );
+            app.command_palette.query = "archive notes.md".into();
+            assert!(
+                matches!(app.filtered_commands(zh)[0], Command::SwitchTab(target) if target == id)
+            );
+            app.lang = if zh { Lang::ZhCn } else { Lang::En };
+            app.command_palette.open = true;
+            let mut output = ctx.run(egui::RawInput::default(), |ctx| {
+                app.command_palette(ctx, &DARK)
+            });
+            for _ in 0..2 {
+                output = ctx.run(egui::RawInput::default(), |ctx| {
+                    app.command_palette(ctx, &DARK)
+                });
+            }
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|text| text.contains(unsaved) && text.contains("/archive/team")),
+                "{labels:?}"
+            );
+        }
+        assert_eq!(app.active().unwrap().content_revision, before);
+        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("edited"));
+        app.new_document();
+        let empty = app.active_id.unwrap();
+        let detail = app.palette_tab_detail(empty, false).unwrap();
+        assert!(detail.contains("Not saved to a file"));
+        assert!(
+            !detail.contains("Unsaved"),
+            "empty scratch has no user changes to lose"
+        );
+    }
+
+    #[test]
+    fn enter_on_tab_result_activates_and_reveals_by_id_without_reopening() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let target = app.active_id.unwrap();
+        app.active_mut().unwrap().name = "palette-target.md".into();
+        app.toggle_pin(target);
+        app.new_document();
+        let other = app.active_id.unwrap();
+        app.open_command_palette();
+        app.command_palette.query = "palette-target.md".into();
+        let before: Vec<_> = app.files.iter().map(|file| file.id).collect();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.command_palette(ctx, &DARK),
+        );
+        assert!(!app.command_palette.open);
+        assert_eq!(app.active_id, Some(target));
+        assert_eq!(app.reveal_tab, Some(target));
+        assert_eq!(app.focus_editor, Some(target));
+        assert_eq!(
+            app.files.iter().map(|file| file.id).collect::<Vec<_>>(),
+            before
+        );
+        assert!(app.files[0].pinned);
+        app.run_palette_command(&ctx, Command::SwitchTab(u64::MAX));
+        assert_eq!(
+            app.active_id,
+            Some(target),
+            "a stale tab ID is a safe no-op"
+        );
+        app.run_palette_command(&ctx, Command::SwitchTab(other));
+        assert_eq!(app.active_id, Some(other));
+        assert_eq!(app.reveal_tab, Some(other));
     }
 
     #[test]

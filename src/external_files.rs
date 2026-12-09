@@ -1,0 +1,230 @@
+//! Non-modal external-file notices. Reads are delegated to reload's existing
+//! revision-checked, cancellable transaction; conflicts never change saved_bytes.
+use crate::{Lang, LiteTextApp, linkage};
+use eframe::egui;
+
+impl LiteTextApp {
+    /// Call once per frame after background disk results have been polled.
+    /// Clean tabs reload serially in the background. Dirty/failed/missing tabs
+    /// remain usable and keep their association and original save baseline.
+    pub(crate) fn external_file_notifications(&mut self, ctx: &egui::Context) {
+        if crate::new_window::finished() || self.restoring() {
+            return;
+        }
+        if let Some(id) = self
+            .files
+            .iter()
+            .find(|file| {
+                file.disk.pending == Some(linkage::External::Changed)
+                    && !file.has_unsaved_changes()
+                    && !file.disk.retained
+                    && file.disk.reload_error.is_none()
+            })
+            .map(|file| file.id)
+        {
+            self.request_external_reload(id, false);
+        }
+        let pending = self
+            .files
+            .iter()
+            .filter(|file| file.disk.pending.is_some())
+            .count();
+        if pending == 0 {
+            return;
+        }
+        let zh = self.lang == Lang::ZhCn;
+        let t = crate::tr(self.lang);
+        let visible = self.files.iter().position(|file| {
+            file.disk.pending.is_some()
+                && !file.disk.notice_dismissed
+                && !self.reload_in_progress(file.id)
+        });
+        let mut choice = 0;
+        // An Area with buttons, not a modal Window: never captures keyboard
+        // focus, blocks the editor, activates a tab, or repeats a native dialog.
+        let pal = &self.workspace_theme.palette(ctx.system_theme());
+        let width = 380.0_f32.min((ctx.screen_rect().width() - 72.0).max(220.0));
+        egui::Area::new(egui::Id::new("external_file_notice"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -40.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                crate::conflict_ui::frame(pal).show(ui, |ui| {
+                    if visible.is_some() {
+                        ui.set_width(width);
+                    }
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                    if let Some(index) = visible {
+                        let file = &self.files[index];
+                        if crate::conflict_ui::header(
+                            ui,
+                            t.external_title,
+                            if zh { "稍后处理" } else { "Later" },
+                            pal,
+                        ) {
+                            choice = 3;
+                        }
+                        crate::conflict_ui::path(ui, &file.path, pal);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(match file.disk.pending.as_ref().unwrap() {
+                                    linkage::External::Changed => {
+                                        if zh {
+                                            "磁盘内容已更新，工作副本尚未覆盖。"
+                                        } else {
+                                            "Disk content changed. Your working copy is preserved."
+                                        }
+                                    }
+                                    linkage::External::Missing => t.external_missing,
+                                    linkage::External::Unreadable(_) => t.external_unreadable,
+                                })
+                                .size(13.0)
+                                .color(pal.text_main),
+                            )
+                            .wrap(),
+                        )
+                        .on_hover_text(t.external_changed);
+                        if let Some(error) = &file.disk.reload_error {
+                            ui.add(egui::Label::new(error).wrap());
+                        } else if let Some(linkage::External::Unreadable(error)) =
+                            &file.disk.pending
+                        {
+                            ui.add(egui::Label::new(error).wrap());
+                        }
+                        ui.add_space(2.0);
+                        let button_width = (ui.available_width() - 10.0) / 2.0;
+                        ui.horizontal(|ui| {
+                            let preview = crate::conflict_ui::action(
+                                ui,
+                                if zh {
+                                    "查看差异"
+                                } else {
+                                    "View differences"
+                                },
+                                button_width,
+                                true,
+                                false,
+                                pal,
+                            );
+                            let keep = crate::conflict_ui::action(
+                                ui,
+                                t.detach_copy,
+                                button_width,
+                                false,
+                                false,
+                                pal,
+                            )
+                            .on_hover_text(if zh {
+                                "保留工作区内容；之后按保存可确认覆盖磁盘。"
+                            } else {
+                                "Keep your edits. Save later to confirm overwriting disk."
+                            });
+                            #[cfg(test)]
+                            ctx.data_mut(|data| {
+                                data.insert_temp(
+                                    egui::Id::new("external_file_diff_button"),
+                                    preview.rect,
+                                );
+                                data.insert_temp(
+                                    egui::Id::new("external_file_keep_button"),
+                                    keep.rect,
+                                );
+                            });
+                            if preview.clicked() {
+                                choice = 5;
+                            }
+                            if keep.clicked() {
+                                choice = 2;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let reload = crate::conflict_ui::action(
+                                ui,
+                                t.reload_disk,
+                                button_width,
+                                false,
+                                false,
+                                pal,
+                            )
+                            .on_hover_text(t.reload_warning);
+                            #[cfg(test)]
+                            ctx.data_mut(|data| {
+                                data.insert_temp(
+                                    egui::Id::new("external_file_reload_button"),
+                                    reload.rect,
+                                )
+                            });
+                            if reload.clicked() {
+                                choice = 1;
+                            }
+                            if file.draft_text.is_some()
+                                && file.disk.pending == Some(linkage::External::Changed)
+                            {
+                                let overwrite = crate::conflict_ui::action(
+                                    ui,
+                                    if zh {
+                                        "覆盖磁盘…"
+                                    } else {
+                                        "Overwrite disk…"
+                                    },
+                                    button_width,
+                                    false,
+                                    true,
+                                    pal,
+                                )
+                                .on_hover_text(if zh {
+                                    "以工作副本覆盖磁盘，需要再次确认。"
+                                } else {
+                                    "Overwrite disk with the working copy. Confirmation required."
+                                });
+                                #[cfg(test)]
+                                ctx.data_mut(|data| {
+                                    data.insert_temp(
+                                        egui::Id::new("external_file_overwrite_button"),
+                                        overwrite.rect,
+                                    )
+                                });
+                                if overwrite.clicked() {
+                                    choice = 6;
+                                }
+                            }
+                        });
+                    } else if ui
+                        .small_button(if zh {
+                            format!("外部文件通知（{pending}）")
+                        } else {
+                            format!("External file notices ({pending})")
+                        })
+                        .clicked()
+                    {
+                        choice = 4;
+                    }
+                });
+            });
+        if let Some(index) = visible {
+            let id = self.files[index].id;
+            match choice {
+                1 => self.request_external_reload(id, true),
+                2 => {
+                    linkage::retain(&mut self.files[index]);
+                    // Persist content without changing the disk association or
+                    // baseline. Recovery's existing save checks remain active.
+                    self.backup_or_report();
+                }
+                3 => self.files[index].disk.notice_dismissed = true,
+                5 => self.open_external_diff(ctx, id),
+                6 => {
+                    self.save_file(id);
+                }
+                _ => {}
+            }
+        } else if choice == 4 {
+            for file in &mut self.files {
+                file.disk.notice_dismissed = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "external_files_tests.rs"]
+mod tests;

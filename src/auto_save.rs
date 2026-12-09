@@ -54,7 +54,19 @@ impl crate::LiteTextApp {
             {
                 continue;
             }
-            if self.save_file(id) {
+            // Only explicit user saves may ask to overwrite an external
+            // version. Recheck each candidate: the disk worker may not have
+            // observed a recent change when the idle list was collected.
+            let Some(file) = self.files.iter_mut().find(|file| file.id == id) else {
+                continue;
+            };
+            crate::linkage::check(file, true);
+            if file.disk.pending.is_some() {
+                continue;
+            }
+            let target = file.path.clone();
+            // Commit against the saved baseline, never with overwrite approval.
+            if self.commit_save(id, &target, None) {
                 self.auto_save_state.remove(&id);
             } else {
                 // Keep the idle clock so a transient failure is retried after
@@ -98,6 +110,42 @@ mod tests {
         assert!(app.active().unwrap().has_unsaved_changes());
         assert!(app.auto_save_state.is_empty());
         let _ = id;
+    }
+
+    #[test]
+    fn newly_changed_disk_candidates_never_open_overwrite_confirmation() {
+        let ctx = egui::Context::default();
+        let (dir, mut app, first, path) = fixture(1);
+        let other = dir.path().join("second.txt");
+        std::fs::write(&other, "second original").unwrap();
+        app.open_paths(vec![other.clone()]);
+        let second = app.active_id.unwrap();
+        for file in &mut app.files {
+            text_tools::replace_range(file, &ctx, 0..0, "local ".into());
+        }
+        app.auto_save_tick(&ctx);
+        for id in [first, second] {
+            let signature = app.auto_save_state[&id].0;
+            app.auto_save_state.insert(
+                id,
+                (
+                    signature,
+                    std::time::Instant::now() - std::time::Duration::from_secs(3),
+                ),
+            );
+        }
+        std::fs::write(&path, "first external").unwrap();
+        std::fs::write(&other, "second external").unwrap();
+        app.auto_save_tick(&ctx);
+        assert!(app.pending_save.is_none());
+        assert!(app.save_failure.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "first external");
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "second external");
+        for file in &app.files {
+            assert_eq!(file.disk.pending, Some(linkage::External::Changed));
+            assert!(file.draft_text.as_ref().unwrap().starts_with("local "));
+            assert!(file.has_unsaved_changes());
+        }
     }
 
     #[test]

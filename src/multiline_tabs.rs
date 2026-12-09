@@ -26,6 +26,31 @@ fn tab_rows(widths: &[f32], available: f32) -> Vec<Vec<f32>> {
     rows
 }
 
+/// Quiet affordance: two overlapping pointers, without a button surface.
+fn paint_double_click_hint(ui:&egui::Ui,pal:&Palette,rect:egui::Rect,response:&egui::Response){
+    if rect.width()<20.0 || rect.height()<20.0{return;}
+    // The combined drawing is centered vertically and biased 3pt toward the
+    // outer edge of the rail, leaving more breathing room beside the tabs.
+    let center=rect.center()+egui::vec2(5.0,-1.0);
+    let painter=ui.painter_at(rect);
+    for (offset,opacity,foreground) in [(egui::vec2(-3.0,3.0),0.20_f32,false),(egui::Vec2::ZERO,0.32_f32,true)]{
+        let p=|x:f32,y:f32|center+offset+egui::vec2(x,y);
+        let points=vec![p(-5.0,-6.0),p(-5.0,4.0),p(-2.0,1.5),p(0.0,5.0),p(2.0,4.0),p(0.0,0.5),p(4.0,0.5),p(-5.0,-6.0)];
+        if foreground {
+            // The cursor is concave: explicitly triangulate its interior to
+            // hide the rear outline rather than drawing crossed wireframes.
+            let mut mask=egui::Mesh::default();
+            for &point in &points[..7]{mask.colored_vertex(point,pal.bg_panel);}
+            for [a,b,c] in [[0,1,2],[0,2,5],[0,5,6],[2,3,4],[2,4,5]]{
+                mask.add_triangle(a,b,c);
+            }
+            painter.add(egui::Shape::mesh(mask));
+        }
+        painter.add(egui::Shape::line(points,egui::Stroke::new(1.0_f32,pal.text_faint.gamma_multiply(opacity))));
+    }
+    response.clone().on_hover_text("双击新建标签 / Double-click to create a tab");
+}
+
 impl LiteTextApp {
     pub(crate) fn multiline_tab_bar(&mut self, ctx: &egui::Context, pal: &Palette) {
         let mut create = false;
@@ -39,7 +64,7 @@ impl LiteTextApp {
                 });
                 let (blank,response) = ui.allocate_exact_size(ui.available_size(),egui::Sense::click());
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("tab_blank_new_rect"),blank));
-                create |= response.double_clicked_by(egui::PointerButton::Primary);
+                create |= crate::tab_clicks::new_tab_double_click(&response, !self.shortcuts_blocked() && self.tab_drag_id.is_none());
             });
         let ids: Vec<_> = self.files.iter().filter(|f| f.pinned).chain(self.files.iter().filter(|f| !f.pinned)).map(|f| f.id).collect();
         let available = (ctx.available_rect().width()-16.0).max(40.0);
@@ -81,12 +106,25 @@ impl LiteTextApp {
                     let blank = egui::Rect::from_min_max(egui::pos2((x-GAP).min(ui.max_rect().right()),y),egui::pos2(ui.max_rect().right(),y+ROW_HEIGHT));
                     let response=ui.interact(blank,egui::Id::new(("multiline_blank",row_index)),egui::Sense::click());
                     ctx.data_mut(|d|d.insert_temp(egui::Id::new(("multiline_blank",row_index)),blank));
-                    create|=response.double_clicked_by(egui::PointerButton::Primary);
+                    create|=crate::tab_clicks::new_tab_double_click(&response, !self.shortcuts_blocked() && self.tab_drag_id.is_none());
                 }
                 if rows.is_empty() {
-                    create|=ui.interact(ui.max_rect(),egui::Id::new("multiline_empty"),egui::Sense::click()).double_clicked_by(egui::PointerButton::Primary);
+                    let response=ui.interact(ui.max_rect(),egui::Id::new("multiline_empty"),egui::Sense::click());
+                    create|=crate::tab_clicks::new_tab_double_click(&response, !self.shortcuts_blocked() && self.tab_drag_id.is_none());
                 }
-                ctx.data_mut(|d|d.insert_temp(egui::Id::new("multiline_header_height"),height));
+                // One shared hint rail for all rows, rather than an icon in
+                // each row's differently-sized trailing whitespace.
+                let rail=egui::Rect::from_min_max(
+                    egui::pos2((ui.max_rect().right()-BLANK).max(origin.x),origin.y),
+                    egui::pos2(ui.max_rect().right(),origin.y+rows.len().max(1) as f32*(ROW_HEIGHT+3.0)-3.0),
+                );
+                let response=ui.interact(rail,egui::Id::new("multiline_shared_hint"),egui::Sense::hover());
+                paint_double_click_hint(ui,pal,rail,&response);
+                ctx.data_mut(|d|{
+                    d.insert_temp(egui::Id::new("multiline_hint_rect"),rail);
+                    d.insert_temp(egui::Id::new("multiline_hint_count"),1usize);
+                    d.insert_temp(egui::Id::new("multiline_header_height"),height);
+                });
             });
         if ctx.input(|i|i.pointer.any_released()) {self.tab_drag_id=None;}
         if let Some(order)=reorder {self.reorder_normal_tabs(&order);}
@@ -120,7 +158,7 @@ impl LiteTextApp {
                 rect,
             )
         });
-        let response = response.on_hover_text(title.clone());
+        let response = response.on_hover_ui(|ui| self.tab_hover_ui(ui, id));
         let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
         let fill = if active {
             pal.bg_window
@@ -201,6 +239,21 @@ impl LiteTextApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_hint_stays_right_and_centers_over_all_rows(){
+        use crate::*;
+        for count in [1,8,15]{
+            let ctx=egui::Context::default();setup_fonts(&ctx);
+            let mut app=LiteTextApp{vertical_tabs:false,multiline_tabs:true,..Default::default()};
+            for _ in 0..count{app.new_document();}
+            for _ in 0..3{let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.0,700.0))),..Default::default()},|ctx|app.top_bar(ctx,&DARK));}
+            let rail=ctx.data(|d|d.get_temp::<egui::Rect>(egui::Id::new("multiline_hint_rect"))).unwrap();
+            let height=ctx.data(|d|d.get_temp::<f32>(egui::Id::new("multiline_header_height"))).unwrap();
+            assert_eq!(ctx.data(|d|d.get_temp::<usize>(egui::Id::new("multiline_hint_count"))),Some(1));
+            assert!(rail.right()>780.0);assert!((rail.center().y-(height-3.0)*0.5).abs()<0.1);
+        }
+    }
+
     #[test]
     fn tool_rail_is_left_of_editor_and_blank_double_click_creates_tab() {
         use crate::*;

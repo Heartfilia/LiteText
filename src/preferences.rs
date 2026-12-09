@@ -26,6 +26,8 @@ struct Preferences {
     vertical_tabs: bool,
     #[serde(default)]
     multiline_tabs: bool,
+    #[serde(default)]
+    draft_first_line_titles: bool,
     undo_limit: usize,
     #[serde(default)]
     minimap_persistent: bool,
@@ -66,6 +68,7 @@ impl Preferences {
             tab_close_mode: app.tab_close_mode,
             vertical_tabs: app.vertical_tabs,
             multiline_tabs: app.multiline_tabs,
+            draft_first_line_titles: app.draft_first_line_titles,
             undo_limit: app.undo_limit.clamp(20, 500),
             minimap_persistent: app.minimap_persistent,
             restore_session_on_startup: app.restore_session_on_startup,
@@ -94,6 +97,7 @@ impl Preferences {
         app.tab_close_mode = self.tab_close_mode;
         app.vertical_tabs = self.vertical_tabs;
         app.multiline_tabs = self.multiline_tabs;
+        app.draft_first_line_titles = self.draft_first_line_titles;
         app.undo_limit = self.undo_limit.clamp(20, 500);
         app.minimap_persistent = self.minimap_persistent;
         app.restore_session_on_startup = self.restore_session_on_startup;
@@ -118,7 +122,7 @@ pub(crate) struct State {
     observed: Option<Vec<u8>>,
     pending_since: Option<Instant>,
     initialize_only: bool,
-    #[cfg(test)]
+    /// Explicit isolated store for tests and the opt-in native smoke runner.
     pub(crate) path_override: Option<PathBuf>,
 }
 
@@ -137,9 +141,12 @@ fn load(path: &Path, app: &mut LiteTextApp) -> io::Result<bool> {
 
 impl LiteTextApp {
     fn preferences_path(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.preferences.path_override {
+            return Some(path.clone());
+        }
         #[cfg(test)]
         {
-            self.preferences.path_override.clone()
+            None
         }
         #[cfg(not(test))]
         {
@@ -231,6 +238,24 @@ impl LiteTextApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_line_titles_round_trip_and_legacy_stays_off() {
+        let mut app = LiteTextApp {
+            draft_first_line_titles: true,
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&Preferences::capture(&app)).unwrap();
+        let mut restored = LiteTextApp::default();
+        serde_json::from_slice::<Preferences>(&bytes)
+            .unwrap()
+            .apply(&mut restored);
+        assert!(restored.draft_first_line_titles);
+        serde_json::from_str::<Preferences>("{}")
+            .unwrap()
+            .apply(&mut app);
+        assert!(!app.draft_first_line_titles);
+    }
 
     #[test]
     fn preferences_survive_reinstall_and_unchanged_windows_do_not_overwrite() {

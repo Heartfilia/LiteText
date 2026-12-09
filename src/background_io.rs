@@ -44,7 +44,7 @@ pub(crate) struct State {
 struct DiskResult {
     id: u64,
     path: PathBuf,
-    revision: (u64, u64),
+    revision: (u64, u64, u64),
     stamp: Option<(u64, std::time::SystemTime)>,
     external: Option<linkage::External>,
 }
@@ -209,6 +209,7 @@ fn load_inner(
             stamp: stamp(path),
             pending: None,
             loaded: Some(before),
+            ..Default::default()
         },
     };
     // Build expensive logical-line indices off the UI thread, with no native history to migrate.
@@ -520,12 +521,20 @@ impl LiteTextApp {
                         if let Some(file) = self.files.iter_mut().find(|file| {
                             file.id == result.id
                                 && file.path == result.path
-                                && (file.content_revision, file.editor_state.large.revision)
-                                    == result.revision
+                                && (
+                                    file.content_revision,
+                                    file.editor_state.large.revision,
+                                    file.saved_generation,
+                                ) == result.revision
                                 && file.disk.pending.is_none()
                         }) {
                             file.disk.checked = true;
                             file.disk.stamp = result.stamp;
+                            if file.disk.pending != result.external {
+                                // A missing/unreadable or retained binary copy
+                                // now needs inline recovery despite unchanged bytes.
+                                file.content_revision += 1;
+                            }
                             file.disk.pending = result.external;
                         }
                     }
@@ -705,7 +714,11 @@ impl LiteTextApp {
             files.push((
                 file.id,
                 file.path.clone(),
-                (file.content_revision, file.editor_state.large.revision),
+                (
+                    file.content_revision,
+                    file.editor_state.large.revision,
+                    file.saved_generation,
+                ),
                 file.disk.clone(),
                 baseline.1.clone(),
             ));

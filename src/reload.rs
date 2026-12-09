@@ -15,6 +15,8 @@ pub(crate) struct Task {
     path: PathBuf,
     revision: (u64, u64, u64),
     confirm: bool,
+    /// External changes use the same transaction, without a modal or focus request.
+    background: bool,
     error: Option<String>,
     receiver: Option<mpsc::Receiver<std::io::Result<LoadedFile>>>,
     cancel: Arc<AtomicBool>,
@@ -37,12 +39,92 @@ fn revision(file: &LoadedFile) -> (u64, u64, u64) {
     )
 }
 
+/// Map each selection endpoint by logical line and Unicode column. Changed or
+/// removed lines clamp safely; an untouched prefix keeps the exact caret.
+fn relocated_cursor(old: &LoadedFile, new: &LoadedFile) -> Option<egui::text::CCursorRange> {
+    let text = new.draft_text.as_deref()?;
+    let old_text = old.draft_text.as_deref().unwrap_or_default();
+    let position = |index: usize| {
+        let (mut line, mut column) = (0usize, 0usize);
+        for ch in old_text.chars().take(index) {
+            if ch == '\n' {
+                line += 1;
+                column = 0;
+            } else {
+                column += 1;
+            }
+        }
+        (line, column)
+    };
+    let locate = |line: usize, column: usize| {
+        let mut start = 0;
+        let mut lines = text.split_inclusive('\n').peekable();
+        for _ in 0..line {
+            match lines.peek() {
+                Some(value) if value.ends_with('\n') => {
+                    start += lines.next().unwrap().chars().count();
+                }
+                _ => break,
+            }
+        }
+        let width = lines
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(['\r', '\n'])
+            .chars()
+            .count();
+        start + column.min(width)
+    };
+    let cursor = old
+        .editor_state
+        .cursor
+        .or_else(|| old.editor_state.large.tool_cursor());
+    let (secondary, primary) = cursor.map_or_else(
+        || {
+            let at = (old.editor_state.cursor_line, 0);
+            (at, at)
+        },
+        |cursor| {
+            (
+                position(cursor.secondary.index),
+                position(cursor.primary.index),
+            )
+        },
+    );
+    Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(locate(secondary.0, secondary.1)),
+        egui::text::CCursor::new(locate(primary.0, primary.1)),
+    ))
+}
+
 impl LiteTextApp {
     pub(crate) fn request_reload(&mut self, id: u64, confirmed: bool) {
+        self.request_reload_mode(id, confirmed, false);
+    }
+
+    pub(crate) fn reload_blocks_ui(&self) -> bool {
+        self.reload_task
+            .as_ref()
+            .is_some_and(|task| !task.background)
+    }
+
+    pub(crate) fn reload_in_progress(&self, id: u64) -> bool {
+        self.reload_task.as_ref().is_some_and(|task| task.id == id)
+    }
+
+    pub(crate) fn request_external_reload(&mut self, id: u64, confirmed: bool) {
+        self.request_reload_mode(id, confirmed, true);
+    }
+
+    fn request_reload_mode(&mut self, id: u64, confirmed: bool, background: bool) {
         if self.reload_task.is_some()
             || self.encoding_task.is_some()
             || self.pending_search.is_some()
             || self.pending_batch.is_some()
+            || self.pending_save.is_some()
+            || self.save_failure.is_some()
+            || self.pending_close.is_some()
+            || self.pending_window_close
             || self.restoring()
         {
             return;
@@ -54,11 +136,17 @@ impl LiteTextApp {
         else {
             return;
         };
+        // An automatic request can never discard local edits or an explicit
+        // keep choice; a notification's Reload button passes confirmed=true.
+        if background && !confirmed && (file.has_unsaved_changes() || file.disk.retained) {
+            return;
+        }
         self.reload_task = Some(Task {
             id,
             path: file.path.clone(),
             revision: revision(file),
             confirm: file.has_unsaved_changes() && !confirmed,
+            background,
             error: None,
             receiver: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -118,7 +206,11 @@ impl LiteTextApp {
         let Some(mut task) = self.reload_task.take() else {
             return;
         };
-        if crate::new_window::finished() {
+        if crate::new_window::finished()
+            || task.background && (self.encoding_task.is_some() || self.pending_save.is_some())
+        {
+            // A user-initiated encoding/save transaction has priority. Dropping
+            // this task cancels its worker; pending disk state stays protected.
             return;
         }
         if let Some(receiver) = &task.receiver {
@@ -141,7 +233,7 @@ impl LiteTextApp {
                                 .iter_mut()
                                 .find(|file| file.id == task.id)
                                 .unwrap();
-                            let line = file.editor_state.cursor_line;
+                            let cursor = relocated_cursor(file, &loaded);
                             loaded.id = file.id;
                             loaded.pinned = file.pinned;
                             // A reload replaces the working copy; the old edit
@@ -151,42 +243,70 @@ impl LiteTextApp {
                             }
                             loaded.content_revision = file.content_revision + 1;
                             loaded.saved_generation = file.saved_generation + 1;
-                            loaded.editor_state.tools.wrap = file.editor_state.tools.wrap;
-                            loaded.editor_state.tools.whitespace =
-                                file.editor_state.tools.whitespace;
+                            let mut tools = file.editor_state.tools.clone();
+                            // Invalidate content-derived search and mark state, not
+                            // query/replace/regex/wrap/whitespace/pen preferences.
+                            tools.apply_edit(0..file.byte_len(), loaded.byte_len());
+                            tools.marks.clear();
+                            tools.focus_find = None;
+                            tools.pending_action = None;
+                            tools.search_error = None;
+                            tools.not_found = false;
+                            loaded.editor_state.tools = tools;
+                            loaded.editor_state.font_size = file.editor_state.font_size;
                             loaded.language_override = file.language_override.clone();
+                            // Reload content, not the tab's Markdown presentation.
+                            // Keep only view state: block/cell edit buffers and parsed
+                            // ranges refer to the old content and must stay reset.
+                            loaded.markdown_mode = file.markdown_mode;
+                            loaded.markdown.split_offset = file.markdown.split_offset;
                             if !loaded.is_binary {
                                 loaded.view = file.view;
                             }
-                            if let Some(text) = &loaded.draft_text {
-                                let line = line.min(loaded.line_count().saturating_sub(1));
-                                let start = if loaded.editor_state.large.active {
-                                    loaded
-                                        .editor_state
-                                        .large
-                                        .line_start(text, line)
-                                        .unwrap_or(0)
+                            if let Some(cursor) = cursor {
+                                loaded.editor_state.cursor = Some(cursor);
+                                loaded.editor_state.cursor_line = loaded
+                                    .draft_text
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(cursor.primary.index)
+                                    .filter(|ch| *ch == '\n')
+                                    .count();
+                                if task.background {
+                                    // Seed the native/global cursor directly: pending_selection
+                                    // intentionally reveals and scrolls to the caret.
+                                    loaded.editor_state.large.set_tool_cursor(cursor);
                                 } else {
-                                    text.split_inclusive('\n')
-                                        .take(line)
-                                        .map(|line| line.chars().count())
-                                        .sum()
-                                };
-                                loaded.editor_state.pending_selection = Some(start..start);
-                                loaded.editor_state.cursor = Some(egui::text::CCursorRange::one(
-                                    egui::text::CCursor::new(start),
-                                ));
+                                    loaded.editor_state.pending_selection =
+                                        Some(cursor.secondary.index..cursor.primary.index);
+                                }
                             }
                             *file = loaded;
                             for name in ["draft_editor", "large_editor"] {
-                                egui::text_edit::TextEditState::default()
-                                    .store(ctx, egui::Id::new(name).with(file.id));
+                                let id = egui::Id::new(name).with(file.id);
+                                let mut state = if task.background {
+                                    egui::TextEdit::load_state(ctx, id).unwrap_or_default()
+                                } else {
+                                    egui::text_edit::TextEditState::default()
+                                };
+                                state.clear_undoer();
+                                // Large native coordinates are window-relative;
+                                // its global cursor was installed above instead.
+                                state.cursor.set_char_range(if name == "draft_editor" {
+                                    cursor
+                                } else {
+                                    None
+                                });
+                                state.store(ctx, id);
                             }
                             if self.active_id == Some(file.id) {
                                 self.selection = None;
                                 self.drag_anchor = None;
                                 self.inspector_popup = None;
-                                self.focus_editor = Some(file.id);
+                                if !task.background {
+                                    self.focus_editor = Some(file.id);
+                                }
                             }
                             self.backup_or_report();
                             ctx.request_repaint();
@@ -223,6 +343,20 @@ impl LiteTextApp {
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+        if task.background {
+            if let Some(error) = task.error.take() {
+                if let Some(file) = self.files.iter_mut().find(|file| file.id == task.id) {
+                    file.disk.reload_error = Some(error);
+                    file.disk.notice_dismissed = false;
+                    // A previously clean copy now needs inline recovery too.
+                    file.content_revision += 1;
+                }
+            } else {
+                self.reload_task = Some(task);
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+            return;
         }
         let zh = self.lang == Lang::ZhCn;
         let mut retry = false;

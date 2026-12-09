@@ -51,6 +51,35 @@ impl LiteTextApp {
         self.reveal_tab = Some(id);
     }
 
+    fn close_scope_preview(&self, action: &TabAction) -> Option<String> {
+        if !matches!(
+            action,
+            TabAction::CloseOthers(_) | TabAction::CloseLeft(_) | TabAction::CloseRight(_)
+        ) {
+            return None;
+        }
+        // The same IDs drive the existing close prompt and actual close action.
+        // In particular, pinned tabs and the clicked target are never counted.
+        let ids = self.closing_ids(action);
+        let unsaved = self
+            .files
+            .iter()
+            .filter(|file| ids.contains(&file.id) && file.has_unsaved_changes())
+            .count();
+        let pinned = self.files.iter().filter(|file| file.pinned).count();
+        Some(if self.lang == crate::Lang::ZhCn {
+            format!(
+                "将关闭 {} 个标签\n其中未保存：{unsaved}\n固定标签保留：{pinned}",
+                ids.len()
+            )
+        } else {
+            format!(
+                "Tabs to close: {}\nUnsaved: {unsaved}\nPinned tabs kept: {pinned}",
+                ids.len()
+            )
+        })
+    }
+
     pub(crate) fn tab_context_menu(&self, menu: &mut egui::Ui, id: u64) -> Option<TabAction> {
         let file = self.files.iter().find(|file| file.id == id)?;
         let t = tr(self.lang);
@@ -95,10 +124,30 @@ impl LiteTextApp {
             for (label, value) in [
                 (t.close, TabAction::Close(id)),
                 (t.close_others, TabAction::CloseOthers(id)),
-                (t.close_left, TabAction::CloseLeft(id)),
-                (t.close_right, TabAction::CloseRight(id)),
+                (
+                    if self.vertical_tabs {
+                        if zh { "关闭上面" } else { "Close Above" }
+                    } else {
+                        t.close_left
+                    },
+                    TabAction::CloseLeft(id),
+                ),
+                (
+                    if self.vertical_tabs {
+                        if zh { "关闭下面" } else { "Close Below" }
+                    } else {
+                        t.close_right
+                    },
+                    TabAction::CloseRight(id),
+                ),
             ] {
-                if menu.button(label).clicked() {
+                let response = menu.button(label);
+                let response = if let Some(preview) = self.close_scope_preview(&value) {
+                    response.on_hover_text(preview)
+                } else {
+                    response
+                };
+                if response.clicked() {
                     action = Some(value);
                 }
             }
@@ -137,14 +186,6 @@ impl LiteTextApp {
                         let Some(file) = self.files.iter().find(|file| file.id == id) else {
                             continue;
                         };
-                        let title = self.tab_title(id);
-                        let tooltip = if !file.path.as_os_str().is_empty() {
-                            format!("{title}\n{}", file.path.display())
-                        } else if let Some(scratch) = &file.scratch_path {
-                            format!("{title}\n{}", scratch.display())
-                        } else {
-                            title.clone()
-                        };
                         let rect = egui::Rect::from_min_size(
                             origin + egui::vec2(index as f32 * (WIDTH + GAP), 6.0),
                             egui::vec2(WIDTH, if active { 32.0 } else { 26.0 }),
@@ -158,7 +199,7 @@ impl LiteTextApp {
                                 egui::Id::new("file_tab").with(id),
                                 egui::Sense::click(),
                             )
-                            .on_hover_text(tooltip);
+                            .on_hover_ui(|ui| self.tab_hover_ui(ui, id));
                         let painter = ui.painter_at(rect);
                         painter.rect_filled(
                             rect,

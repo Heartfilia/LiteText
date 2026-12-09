@@ -168,9 +168,15 @@ impl LiteTextApp {
             return false;
         }
         let same = !file.path.as_os_str().is_empty() && linkage::resolved(&file.path) == resolved;
-        if !same {
+        {
+            // The original path needs the same explicit approval as Save As
+            // when its bytes no longer match the saved baseline.
             match std::fs::read(&target) {
-                Ok(expected) => {
+                Ok(expected) if !same || expected != file.saved_bytes => {
+                    if same && let Some(file) = self.files.iter_mut().find(|file| file.id == id) {
+                        linkage::check(file, true);
+                        linkage::retain(file);
+                    }
                     self.pending_save = Some(linkage::PendingSave {
                         id,
                         target,
@@ -178,7 +184,8 @@ impl LiteTextApp {
                     });
                     return false;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {}
+                Err(error) if !same && error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     self.report_save_failure(id, target, error);
                     return false;

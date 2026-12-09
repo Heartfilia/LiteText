@@ -45,6 +45,9 @@ pub(crate) enum Preset {
 }
 
 impl Preset {
+    // Curate by all 15 Colors slots, not names or background alone: the fixed
+    // palettes are distinct. Auto intentionally follows Dark+/Light+ dynamically.
+    // Keep serialized enum variants stable if a future duplicate leaves this list.
     pub(crate) const ALL: [Self; 25] = [
         Self::Auto,
         Self::DarkPlus,
@@ -460,9 +463,17 @@ fn markdown_tokens(cache: &mut SyntaxCache, text: &str) -> Vec<Token> {
     // The caller bounds both bytes and physical lines before entering here.
     let lines: Vec<_> = text.split_inclusive('\n').collect();
     let old = std::mem::take(&mut cache.markdown_lines);
-    let prefix = lines.iter().zip(&old).take_while(|(a, b)| **a == b.text).count();
-    let suffix = lines[prefix..].iter().rev().zip(old[prefix..].iter().rev())
-        .take_while(|(a, b)| **a == b.text).count();
+    let prefix = lines
+        .iter()
+        .zip(&old)
+        .take_while(|(a, b)| **a == b.text)
+        .count();
+    let suffix = lines[prefix..]
+        .iter()
+        .rev()
+        .zip(old[prefix..].iter().rev())
+        .take_while(|(a, b)| **a == b.text)
+        .count();
     let old_len = old.len();
     let mut old: Vec<_> = old.into_iter().map(Some).collect();
     let mut state = Checkpoint {
@@ -477,7 +488,10 @@ fn markdown_tokens(cache: &mut SyntaxCache, text: &str) -> Vec<Token> {
             Some(index)
         } else if index >= lines.len() - suffix {
             let at = old_len - (lines.len() - index);
-            old[at].as_ref().filter(|entry| entry.before == state).map(|_| at)
+            old[at]
+                .as_ref()
+                .filter(|entry| entry.before == state)
+                .map(|_| at)
         } else {
             None
         };
@@ -491,13 +505,24 @@ fn markdown_tokens(cache: &mut SyntaxCache, text: &str) -> Vec<Token> {
             } else {
                 parse_line(&mut state, line, syntaxes(), &mut tokens, 0);
                 #[cfg(test)]
-                { cache.markdown_parsed_lines += 1; }
+                {
+                    cache.markdown_parsed_lines += 1;
+                }
             }
-            MarkdownLine { text: (*line).to_owned(), before, after: state.clone(), tokens }
+            MarkdownLine {
+                text: (*line).to_owned(),
+                before,
+                after: state.clone(),
+                tokens,
+            }
         };
         state = entry.after.clone();
         for token in &entry.tokens {
-            push_token(&mut output, offset + token.range.start..offset + token.range.end, token.kind);
+            push_token(
+                &mut output,
+                offset + token.range.start..offset + token.range.end,
+                token.kind,
+            );
         }
         offset += line.len();
         saved.push(entry);
@@ -885,7 +910,12 @@ impl Render {
         }
         if self.language == "Markdown" && offset == 0 {
             if text.len() <= 2 * 1024 * 1024
-                && text.bytes().filter(|byte| *byte == b'\n').take(20_001).count() < 20_000
+                && text
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .take(20_001)
+                    .count()
+                    < 20_000
             {
                 let tokens = Arc::new(markdown_tokens(&mut cache, text));
                 remember_tokens(&mut cache, offset, text, tokens.clone());
@@ -1126,8 +1156,12 @@ pub(crate) fn language_options() -> Vec<String> {
     names.dedup();
     // Friendly display aliases for noisy TextMate syntax names.
     for name in &mut names {
-        if name == "commands-builtin-shell-bash" { *name = "Bash".to_owned(); }
-        if name == "PHP Source" { *name = "PHP Source".to_owned(); }
+        if name == "commands-builtin-shell-bash" {
+            *name = "Bash".to_owned();
+        }
+        if name == "PHP Source" {
+            *name = "PHP Source".to_owned();
+        }
     }
     names.sort_unstable();
     names.dedup();
@@ -1265,7 +1299,15 @@ pub(crate) fn language_picker(
         "Auto detect (filename)"
     };
     let auto_display = if file.language_override.is_none() {
-        format!("{} {}", auto_label, if selected == "text" { "Text" } else { &selected })
+        format!(
+            "{} {}",
+            auto_label,
+            if selected == "text" {
+                "Text"
+            } else {
+                &selected
+            }
+        )
     } else {
         auto_label.to_owned()
     };
@@ -1293,9 +1335,9 @@ pub(crate) fn language_picker(
     };
     // Animate only the width; keep the popup anchored to the status control so
     // switching between the alphabet index and a language group feels natural.
-    let animated_width = ui.ctx().animate_value_with_time(
-        id.with("popup_width"), popup_width, 0.14,
-    );
+    let animated_width =
+        ui.ctx()
+            .animate_value_with_time(id.with("popup_width"), popup_width, 0.14);
     let popup = egui::Area::new(id.with(("popup", current_page)))
         .order(egui::Order::Foreground)
         .pivot(egui::Align2::LEFT_BOTTOM)
@@ -1339,9 +1381,15 @@ pub(crate) fn language_picker(
                         }
                     });
                     if page.is_none() {
-                        let auto = ui.selectable_label(file.language_override.is_none(), auto_display.as_str());
-                        ui.ctx().data_mut(|d| d.insert_temp(id.with("auto"), auto.rect));
-                        if auto.clicked() { picked = Some(None); }
+                        let auto = ui.selectable_label(
+                            file.language_override.is_none(),
+                            auto_display.as_str(),
+                        );
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(id.with("auto"), auto.rect));
+                        if auto.clicked() {
+                            picked = Some(None);
+                        }
                         ui.separator();
                     }
                     if let Some(initial) = page {
@@ -1357,7 +1405,11 @@ pub(crate) fn language_picker(
                                     .find(|(letter, _)| *letter == initial)
                                 {
                                     for name in names {
-                                        let display = if name == "text" { "Text" } else { name.as_str() };
+                                        let display = if name == "text" {
+                                            "Text"
+                                        } else {
+                                            name.as_str()
+                                        };
                                         let row = ui.selectable_label(
                                             selected == *name
                                                 || selected == "Plain Text" && name == "text",
@@ -1433,12 +1485,16 @@ pub(crate) fn language_picker(
 }
 
 fn color_card(ui: &mut egui::Ui, pal: &Palette, title: &str, entries: &mut [(&str, &mut Color32)]) {
-    egui::Frame::new()
-        .fill(pal.bg_elevated.gamma_multiply(0.45))
-        .corner_radius(8.0)
-        .inner_margin(12.0)
+    crate::ui_material::card(pal)
+        // Group the tools with a quiet surface rather than a heavy box outline.
+        .stroke(egui::Stroke::NONE)
+        .inner_margin(10)
         .show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 1.0).max(0.0));
+            // Swatches remain compact tools, not full-height form actions.
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.spacing_mut().button_padding.y = 2.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
             ui.label(egui::RichText::new(title).strong().size(14.0));
             ui.add_space(5.0);
             for (label, color) in entries {
@@ -1491,17 +1547,14 @@ fn theme_preview(
             (0, 0),
             Default::default(),
         );
-        let job = render.layout(
-            sample,
-            egui::FontId::monospace(12.5),
-            (ui.available_width() - 20.0).max(20.0),
-            0,
-        );
+        let preview_width = (ui.available_width() - 20.0).max(20.0);
+        let job = render.layout(sample, egui::FontId::monospace(12.5), preview_width, 0);
         egui::Frame::new()
             .fill(colors.background)
             .corner_radius(6.0)
             .inner_margin(10.0)
             .show(ui, |ui| {
+                ui.set_min_width(preview_width);
                 ui.label(job);
             });
         ui.add_space(8.0);
@@ -1533,26 +1586,79 @@ impl LiteTextApp {
 
     pub(crate) fn workspace_theme_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let zh = self.lang == Lang::ZhCn;
-        if ui
-            .button(if zh {
-                "‹ 返回系统设置"
-            } else {
-                "‹ Back to settings"
-            })
-            .clicked()
-        {
-            self.workspace_theme_page = false;
-        }
-        ui.heading(if zh { "全局主题" } else { "Global theme" });
-        ui.label(
-            egui::RichText::new(if zh {
-                "统一软件界面与编辑器配色 · 修改即时生效"
-            } else {
-                "Unified app and editor colors · Changes apply immediately"
-            })
-            .color(pal.text_faint),
-        );
-        ui.add_space(8.0);
+        // The settings window owns navigation and its single shared title bar.
+        let output = egui::ScrollArea::vertical()
+            .id_salt("workspace_theme_scroll")
+            .max_height(ui.available_height())
+            .show(ui, |ui| {
+                let width = ui.available_width();
+                if width > 700.0 {
+                    let gap = 16.0;
+                    let controls_width = (width * 0.60).clamp(420.0, 600.0);
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.horizontal_top(|ui| {
+                        let _controls = ui.allocate_ui_with_layout(
+                            egui::vec2(controls_width, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(controls_width);
+                                self.workspace_theme_controls(ui, pal, zh);
+                                let mut colors = self.workspace_theme.colors(pal.dark);
+                                let before = colors;
+                                theme_color_cards(ui, pal, zh, &mut colors);
+                                if colors != before {
+                                    self.workspace_theme.custom = Some(colors);
+                                }
+                            },
+                        );
+                        let preview_width = (width - controls_width - gap).max(0.0);
+                        let _preview = ui.allocate_ui_with_layout(
+                            egui::vec2(preview_width, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(preview_width);
+                                theme_preview(
+                                    ui,
+                                    &self.workspace_theme,
+                                    self.workspace_theme.colors(pal.dark),
+                                    pal,
+                                    zh,
+                                );
+                            },
+                        );
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new("workspace_theme_panes"),
+                                (_controls.response.rect, _preview.response.rect),
+                            );
+                        });
+                    });
+                } else {
+                    self.workspace_theme_controls(ui, pal, zh);
+                    let mut colors = self.workspace_theme.colors(pal.dark);
+                    let before = colors;
+                    theme_color_cards(ui, pal, zh, &mut colors);
+                    if colors != before {
+                        self.workspace_theme.custom = Some(colors);
+                    }
+                    ui.add_space(12.0);
+                    theme_preview(ui, &self.workspace_theme, colors, pal, zh);
+                }
+            });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("workspace_theme_scroll_geometry"),
+                (output.content_size, output.inner_rect),
+            )
+        });
+    }
+
+    fn workspace_theme_controls(&mut self, ui: &mut egui::Ui, pal: &Palette, zh: bool) {
+        // These are compact tools even when the parent uses taller settings rows.
+        ui.spacing_mut().interact_size.y = 26.0;
+        ui.spacing_mut().button_padding.y = 3.0;
+        ui.spacing_mut().item_spacing.y = 4.0;
         let texture_label = if zh {
             "工作区纹路"
         } else {
@@ -1613,15 +1719,16 @@ impl LiteTextApp {
                 self.workspace_theme.preset = preset;
                 self.workspace_theme.custom = None;
             }
-            if self.workspace_theme.custom.is_some() {
-                ui.label(
-                    egui::RichText::new(if zh { "自定义" } else { "Custom" }).color(pal.accent),
-                );
-            }
-            if ui
+            let reset = ui
                 .button(if zh { "恢复预设" } else { "Reset colors" })
-                .clicked()
-            {
+                .on_hover_text(if zh {
+                    "恢复当前风格的配色，不改变纹路或语法高亮开关。"
+                } else {
+                    "Restore this preset's colors; keep texture and syntax highlighting unchanged."
+                });
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("theme_reset_rect"), reset.rect));
+            if reset.clicked() {
                 self.workspace_theme.custom = None;
             }
         });
@@ -1629,115 +1736,124 @@ impl LiteTextApp {
         ui.checkbox(
             &mut self.workspace_theme.syntax,
             if zh {
-                "编程语言语法配色（语言在左下角切换）"
+                "语法高亮"
             } else {
-                "Syntax highlighting (choose language in the status bar)"
+                "Syntax highlighting"
             },
-        );
-        ui.add_space(10.0);
-        let mut colors = self.workspace_theme.colors(pal.dark);
-        let before = colors;
-        let wide = ui.available_width() >= 860.0;
-        let scroll = egui::ScrollArea::vertical()
-            .id_salt("workspace_theme_scroll")
-            .max_height((ui.ctx().screen_rect().height() - 315.0).max(80.0));
-        let output = scroll.show(ui, |ui| {
-            let columns = if wide { 3 } else { 2 };
-            ui.columns(columns, |uis| {
-                color_card(
-                    &mut uis[0],
-                    pal,
-                    if zh {
-                        "正文与结构"
-                    } else {
-                        "Text & structure"
-                    },
-                    &mut [
-                        (if zh { "正文" } else { "Text" }, &mut colors.text),
-                        (
-                            if zh { "背景" } else { "Background" },
-                            &mut colors.background,
-                        ),
-                        (if zh { "括号" } else { "Brackets" }, &mut colors.bracket),
-                        (if zh { "行号" } else { "Line numbers" }, &mut colors.gutter),
-                        (if zh { "光标" } else { "Cursor" }, &mut colors.cursor),
-                    ],
-                );
-                uis[0].add_space(10.0);
-                color_card(
-                    &mut uis[0],
-                    pal,
-                    if zh {
-                        "选中与搜索"
-                    } else {
-                        "Selection & search"
-                    },
-                    &mut [
-                        (
-                            if zh { "选区背景" } else { "Selection" },
-                            &mut colors.selection,
-                        ),
-                        (
-                            if zh { "选中文字" } else { "Selected text" },
-                            &mut colors.selected_text,
-                        ),
-                        (
-                            if zh { "搜索命中" } else { "Search result" },
-                            &mut colors.search,
-                        ),
-                    ],
-                );
-                color_card(
-                    &mut uis[1],
-                    pal,
-                    if zh {
-                        "语言语法"
-                    } else {
-                        "Language syntax"
-                    },
-                    &mut [
-                        (if zh { "关键字" } else { "Keywords" }, &mut colors.keyword),
-                        (if zh { "字符串" } else { "Strings" }, &mut colors.string),
-                        (if zh { "注释" } else { "Comments" }, &mut colors.comment),
-                        (if zh { "数字" } else { "Numbers" }, &mut colors.number),
-                        (if zh { "函数" } else { "Functions" }, &mut colors.function),
-                        (
-                            if zh {
-                                "类型 / 类"
-                            } else {
-                                "Types / classes"
-                            },
-                            &mut colors.type_name,
-                        ),
-                        (
-                            if zh {
-                                "属性 / 变量"
-                            } else {
-                                "Properties / variables"
-                            },
-                            &mut colors.property,
-                        ),
-                    ],
-                );
-                if wide {
-                    theme_preview(&mut uis[2], &self.workspace_theme, colors, pal, zh);
-                }
-            });
-            if !wide {
-                ui.add_space(10.0);
-                theme_preview(ui, &self.workspace_theme, colors, pal, zh);
-            }
+        )
+        .on_hover_text(if zh {
+            "在编辑器左下角切换语言。"
+        } else {
+            "Choose the language in the editor's status bar."
         });
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                egui::Id::new("workspace_theme_scroll_geometry"),
-                (output.content_size, output.inner_rect),
+        let status = ui.add(
+            egui::Label::new(
+                egui::RichText::new(if self.workspace_theme.custom.is_some() {
+                    if zh {
+                        "使用自定义配色 · 即时生效"
+                    } else {
+                        "Custom colors · applied live"
+                    }
+                } else if zh {
+                    "使用预设配色 · 即时生效"
+                } else {
+                    "Preset colors · applied live"
+                })
+                .small()
+                .color(pal.text_faint),
             )
-        });
-        if colors != before {
-            self.workspace_theme.custom = Some(colors);
-        }
+            .wrap(),
+        );
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("theme_status_rect"), status.rect));
+        ui.add_space(8.0);
     }
+}
+
+fn theme_color_cards(ui: &mut egui::Ui, pal: &Palette, zh: bool, colors: &mut Colors) {
+    // A phone-sized window needs full-width cards, not two crushed columns.
+    let columns = if ui.available_width() >= 400.0 { 2 } else { 1 };
+    ui.columns(columns, |uis| {
+        color_card(
+            &mut uis[0],
+            pal,
+            if zh {
+                "正文与结构"
+            } else {
+                "Text & structure"
+            },
+            &mut [
+                (if zh { "正文" } else { "Text" }, &mut colors.text),
+                (
+                    if zh { "背景" } else { "Background" },
+                    &mut colors.background,
+                ),
+                (if zh { "括号" } else { "Brackets" }, &mut colors.bracket),
+                (if zh { "行号" } else { "Line numbers" }, &mut colors.gutter),
+                (if zh { "光标" } else { "Cursor" }, &mut colors.cursor),
+            ],
+        );
+        uis[0].add_space(10.0);
+        color_card(
+            &mut uis[0],
+            pal,
+            if zh {
+                "选中与搜索"
+            } else {
+                "Selection & search"
+            },
+            &mut [
+                (
+                    if zh { "选区背景" } else { "Selection" },
+                    &mut colors.selection,
+                ),
+                (
+                    if zh { "选中文字" } else { "Selected text" },
+                    &mut colors.selected_text,
+                ),
+                (
+                    if zh { "搜索命中" } else { "Search result" },
+                    &mut colors.search,
+                ),
+            ],
+        );
+        let syntax_column = columns - 1;
+        if syntax_column == 0 {
+            uis[0].add_space(10.0);
+        }
+        color_card(
+            &mut uis[syntax_column],
+            pal,
+            if zh {
+                "语言语法"
+            } else {
+                "Language syntax"
+            },
+            &mut [
+                (if zh { "关键字" } else { "Keywords" }, &mut colors.keyword),
+                (if zh { "字符串" } else { "Strings" }, &mut colors.string),
+                (if zh { "注释" } else { "Comments" }, &mut colors.comment),
+                (if zh { "数字" } else { "Numbers" }, &mut colors.number),
+                (if zh { "函数" } else { "Functions" }, &mut colors.function),
+                (
+                    if zh {
+                        "类型 / 类"
+                    } else {
+                        "Types / classes"
+                    },
+                    &mut colors.type_name,
+                ),
+                (
+                    if zh {
+                        "属性 / 变量"
+                    } else {
+                        "Properties / variables"
+                    },
+                    &mut colors.property,
+                ),
+            ],
+        );
+    });
 }
 
 #[cfg(test)]
@@ -1879,6 +1995,124 @@ mod tests {
                 assert_eq!(app.workspace_theme.preset, before.preset);
                 assert_eq!(app.workspace_theme.custom, before.custom);
                 assert_eq!(app.workspace_theme.syntax, before.syntax);
+            }
+        }
+    }
+
+    #[test]
+    fn theme_content_is_responsive_without_duplicating_settings_navigation() {
+        for lang in [Lang::ZhCn, Lang::En] {
+            for size in [
+                egui::vec2(1080.0, 720.0),
+                egui::vec2(760.0, 600.0),
+                egui::vec2(640.0, 420.0),
+                egui::vec2(360.0, 420.0),
+            ] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let mut app = LiteTextApp {
+                    lang,
+                    ..Default::default()
+                };
+                let pal = app.workspace_theme.palette(None);
+                crate::apply_style(&ctx, &pal);
+                let mut output = None;
+                for _ in 0..4 {
+                    output = Some(ctx.run(raw(vec![], size), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.workspace_theme_ui(ui, &pal);
+                        });
+                    }));
+                }
+                let (content, viewport) = ctx
+                    .data(|d| {
+                        d.get_temp::<(egui::Vec2, egui::Rect)>(egui::Id::new(
+                            "workspace_theme_scroll_geometry",
+                        ))
+                    })
+                    .unwrap();
+                assert!(
+                    content.x <= viewport.width() + 1.0,
+                    "horizontal overflow {lang:?} {size:?}: {content:?} {viewport:?}"
+                );
+                let labels: Vec<_> = output
+                    .as_ref()
+                    .unwrap()
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text),
+                        _ => None,
+                    })
+                    .collect();
+                for removed in [
+                    "全局主题",
+                    "Global theme",
+                    "‹ 返回系统设置",
+                    "‹ Back to settings",
+                    "统一软件界面与编辑器配色 · 修改即时生效",
+                    "Unified app and editor colors · Changes apply immediately",
+                ] {
+                    assert!(!labels.iter().any(|text| text.galley.text() == removed));
+                }
+                if size.x >= 760.0 {
+                    let (controls, preview) = ctx
+                        .data(|d| {
+                            d.get_temp::<(egui::Rect, egui::Rect)>(egui::Id::new(
+                                "workspace_theme_panes",
+                            ))
+                        })
+                        .unwrap();
+                    assert!((controls.top() - preview.top()).abs() < 1.0);
+                    assert!(controls.right() < preview.left());
+                    assert!(controls.width() >= 420.0 && preview.width() >= 250.0);
+                    let title = if lang == Lang::ZhCn {
+                        "实时预览"
+                    } else {
+                        "Live preview"
+                    };
+                    let title = labels
+                        .iter()
+                        .find(|text| text.galley.text() == title)
+                        .unwrap();
+                    assert!((title.pos.y - controls.top()).abs() < 8.0);
+                } else {
+                    assert!(
+                        content.y > viewport.height(),
+                        "narrow content should scroll"
+                    );
+                    // Scrolling contains every control and the stacked preview.
+                    for _ in 0..12 {
+                        output = Some(ctx.run(
+                            raw(
+                                vec![
+                                    egui::Event::PointerMoved(viewport.center()),
+                                    egui::Event::MouseWheel {
+                                        unit: egui::MouseWheelUnit::Point,
+                                        delta: egui::vec2(0.0, -300.0),
+                                        modifiers: egui::Modifiers::NONE,
+                                    },
+                                ],
+                                size,
+                            ),
+                            |ctx| {
+                                egui::CentralPanel::default().show(ctx, |ui| {
+                                    app.workspace_theme_ui(ui, &pal);
+                                });
+                            },
+                        ));
+                    }
+                    let title = if lang == Lang::ZhCn {
+                        "实时预览"
+                    } else {
+                        "Live preview"
+                    };
+                    assert!(output.as_ref().unwrap().shapes.iter().any(|shape| matches!(
+                        &shape.shape,
+                        egui::Shape::Text(text) if text.galley.text() == title
+                            && viewport.intersects(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                    )));
+                }
             }
         }
     }
@@ -2026,7 +2260,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(labels.contains(&"全局主题    ›"));
+        assert!(labels.contains(&"全局主题"));
         for obsolete in ["主题", "黑夜", "白天", "工作区主题    ›"] {
             assert!(!labels.contains(&obsolete));
         }
@@ -2076,6 +2310,21 @@ mod tests {
             ("Mariana", Preset::Mariana),
             ("OneDark", Preset::OneDark),
             ("Nord", Preset::Nord),
+            ("Dracula", Preset::Dracula),
+            ("GitHubDark", Preset::GitHubDark),
+            ("GitHubLight", Preset::GitHubLight),
+            ("TokyoNight", Preset::TokyoNight),
+            ("CatppuccinMocha", Preset::CatppuccinMocha),
+            ("CatppuccinLatte", Preset::CatppuccinLatte),
+            ("GruvboxDark", Preset::GruvboxDark),
+            ("GruvboxLight", Preset::GruvboxLight),
+            ("SolarizedDark", Preset::SolarizedDark),
+            ("SolarizedLight", Preset::SolarizedLight),
+            ("NightOwl", Preset::NightOwl),
+            ("AyuDark", Preset::AyuDark),
+            ("AyuLight", Preset::AyuLight),
+            ("EverforestDark", Preset::EverforestDark),
+            ("RosePine", Preset::RosePine),
             ("RosePineDawn", Preset::RosePineDawn),
         ] {
             assert_eq!(
@@ -2083,7 +2332,120 @@ mod tests {
                 preset
             );
             assert!(Preset::ALL.contains(&preset));
+            // Load explicit historical names, rather than generating input from
+            // the current enum; retain every custom slot without canonicalization.
+            let custom = Colors {
+                text: Color32::from_rgb(12, 34, 56),
+                background: Color32::from_rgb(65, 43, 21),
+                ..preset.colors(true)
+            };
+            let mut theme: WorkspaceTheme = serde_json::from_value(serde_json::json!({
+                "preset": name,
+                "texture": "Notebook",
+                "syntax": false,
+                "custom": custom,
+            }))
+            .unwrap();
+            assert_eq!(theme.preset, preset);
+            assert_eq!(theme.texture, Texture::Notebook);
+            assert!(!theme.syntax);
+            assert_eq!(theme.custom, Some(custom));
+            for dark in [false, true] {
+                assert_eq!(theme.colors(dark), custom);
+            }
+            let restored: WorkspaceTheme =
+                serde_json::from_str(&serde_json::to_string(&theme).unwrap()).unwrap();
+            assert_eq!(restored.preset, preset);
+            assert_eq!(restored.custom, Some(custom));
+            theme.custom = None;
+            for dark in [false, true] {
+                assert_eq!(theme.colors(dark), preset.colors(dark));
+            }
         }
+    }
+
+    fn palette_slots(colors: Colors) -> [Color32; 15] {
+        [
+            colors.text,
+            colors.background,
+            colors.bracket,
+            colors.selection,
+            colors.selected_text,
+            colors.search,
+            colors.cursor,
+            colors.gutter,
+            colors.keyword,
+            colors.string,
+            colors.comment,
+            colors.number,
+            colors.function,
+            colors.type_name,
+            colors.property,
+        ]
+    }
+
+    #[test]
+    fn builtin_palette_deduplication_compares_all_slots_in_both_system_modes() {
+        for dark in [false, true] {
+            for (index, left) in Preset::ALL.iter().copied().enumerate() {
+                let left_colors = palette_slots(left.colors(dark));
+                for right in Preset::ALL[index + 1..].iter().copied() {
+                    let equal_slots = left_colors
+                        .iter()
+                        .zip(palette_slots(right.colors(dark)))
+                        .filter(|(a, b)| **a == *b)
+                        .count();
+                    let system_alias = left == Preset::Auto
+                        && right
+                            == if dark {
+                                Preset::DarkPlus
+                            } else {
+                                Preset::LightPlus
+                            };
+                    assert_eq!(
+                        equal_slots == 15,
+                        system_alias,
+                        "{left:?}/{right:?}: {equal_slots}/15 identical slots, dark={dark}"
+                    );
+                }
+            }
+        }
+        // Auto is not an unconditional alias: it must retain the user's system choice.
+        assert_ne!(Preset::Auto.colors(false), Preset::Auto.colors(true));
+    }
+
+    #[test]
+    fn builtin_palette_similar_backgrounds_or_names_are_not_duplicate_highlighting() {
+        for (left, right, equal_slots) in [
+            (Preset::LightPlus, Preset::IntelliJLight, 1),
+            (Preset::LightPlus, Preset::GitHubLight, 1),
+            (Preset::IntelliJLight, Preset::GitHubLight, 1),
+            (Preset::Darcula, Preset::Dracula, 0),
+            (Preset::OneDark, Preset::CatppuccinMocha, 0),
+            (Preset::OneDark, Preset::NightOwl, 1),
+            (Preset::Monokai, Preset::Dracula, 1),
+        ] {
+            let a = palette_slots(left.colors(true));
+            let b = palette_slots(right.colors(true));
+            assert_eq!(
+                a.iter().zip(b).filter(|(a, b)| **a == *b).count(),
+                equal_slots,
+                "{left:?}/{right:?}"
+            );
+            // The final seven slots are the actual language syntax colors.
+            // Similar backgrounds and spelling must not erase distinct highlighting.
+            for (index, (a, b)) in a[8..].iter().zip(&b[8..]).enumerate() {
+                assert_ne!(a, b, "{left:?}/{right:?}: shared syntax slot {index}");
+            }
+            assert!(Preset::ALL.contains(&left));
+            assert!(Preset::ALL.contains(&right));
+        }
+        assert_eq!(Preset::LightPlus.colors(true).background, Color32::WHITE);
+        assert_eq!(
+            Preset::IntelliJLight.colors(true).background,
+            Color32::WHITE
+        );
+        assert_eq!(Preset::GitHubLight.colors(true).background, Color32::WHITE);
     }
 
     #[test]
@@ -2191,14 +2553,14 @@ mod tests {
                             d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect"))
                         })
                         .unwrap();
-                    for _ in 0..4 {
+                    for _ in 0..20 {
                         output = Some(ctx.run(
                             raw(
                                 vec![
                                     egui::Event::PointerMoved(home.center()),
                                     egui::Event::MouseWheel {
                                         unit: egui::MouseWheelUnit::Point,
-                                        delta: egui::vec2(0.0, -300.0),
+                                        delta: egui::vec2(0.0, -50.0),
                                         modifiers: egui::Modifiers::NONE,
                                     },
                                 ],
@@ -2206,6 +2568,26 @@ mod tests {
                             ),
                             |ctx| app.settings_window(ctx, pal),
                         ));
+                        let entry = ctx
+                            .data(|d| {
+                                d.get_temp::<egui::Rect>(egui::Id::new(
+                                    "settings_workspace_theme_rect",
+                                ))
+                            })
+                            .unwrap();
+                        let shortcuts = ctx
+                            .data(|d| {
+                                d.get_temp::<egui::Rect>(egui::Id::new("settings_shortcuts_rect"))
+                            })
+                            .unwrap();
+                        if home.shrink(8.0).contains_rect(entry.union(shortcuts)) {
+                            break;
+                        }
+                    }
+                    for _ in 0..12 {
+                        output = Some(ctx.run(raw(vec![], egui::vec2(1080.0, 720.0)), |ctx| {
+                            app.settings_window(ctx, pal)
+                        }));
                     }
                 }
                 let labels: Vec<_> = output
@@ -2219,9 +2601,9 @@ mod tests {
                     })
                     .collect();
                 let expected = if page {
-                    vec!["‹ 返回系统设置", "恢复预设", "正文与结构", "语言语法"]
+                    vec!["恢复预设", "正文与结构", "语言语法"]
                 } else {
-                    vec!["全局主题    ›", "快捷键    ›"]
+                    vec!["全局主题", "快捷键"]
                 };
                 for label in expected {
                     let text = labels
@@ -2468,7 +2850,10 @@ mod tests {
         let updated = Render::prepare(&theme, true, "Markdown".into(), (2, 0), cache.clone());
         let actual = updated.tokens(&edited, 0);
         let parsed = cache.lock().unwrap().markdown_parsed_lines;
-        eprintln!("Markdown edit: parsed {parsed}/{} lines", edited.lines().count());
+        eprintln!(
+            "Markdown edit: parsed {parsed}/{} lines",
+            edited.lines().count()
+        );
         assert!(parsed < 5);
         let fresh = Render::prepare(&theme, true, "Markdown".into(), (2, 0), Default::default());
         assert_eq!(*actual, *fresh.tokens(&edited, 0));
@@ -2789,7 +3174,9 @@ mod tests {
         run(&mut app, vec![]);
         run(&mut app, vec![]);
         click(&mut app, get_rect("back"));
-        for _ in 0..3 { run(&mut app, vec![]); }
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
         click(&mut app, get_rect("auto"));
         assert_eq!(effective_language(app.active().unwrap()), "Python");
         assert_eq!(app.active().unwrap().editor_state.folds.width(), 0.0);

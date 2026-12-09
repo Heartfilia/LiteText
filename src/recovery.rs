@@ -380,6 +380,11 @@ pub(crate) struct Capture {
     field: usize,
 }
 
+fn preserve_binary_copy(file: &LoadedFile) -> bool {
+    file.is_binary
+        && (file.path.as_os_str().is_empty() || file.disk.retained || file.disk.pending.is_some())
+}
+
 fn included_indices(files: &[LoadedFile]) -> Vec<usize> {
     (0..files.len()).collect()
 }
@@ -411,7 +416,7 @@ impl Capture {
                         && file.draft_text.is_some())
                     .then(String::new),
                     baseline: (inline && modified).then(Vec::new),
-                    raw: (file.is_binary && file.path.as_os_str().is_empty()).then(Vec::new),
+                    raw: preserve_binary_copy(file).then(Vec::new),
                     line_ending: file.line_ending,
                     markdown_mode: Some(file.markdown_mode),
                     mirror,
@@ -565,8 +570,7 @@ impl Session {
                             .then(|| f.draft_text.clone())
                             .flatten(),
                         baseline: (inline && f.is_modified()).then(|| f.saved_bytes.clone()),
-                        raw: (f.is_binary && f.path.as_os_str().is_empty())
-                            .then(|| f.bytes.clone()),
+                        raw: preserve_binary_copy(f).then(|| f.bytes.clone()),
                         line_ending: f.line_ending,
                         markdown_mode: Some(f.markdown_mode),
                         mirror,
@@ -647,7 +651,7 @@ impl Session {
             .iter()
             .filter_map(|record| {
                 if let Some(bytes) = &record.raw {
-                    return Some(LoadedFile {
+                    let mut file = LoadedFile {
                         pinned: record.pinned,
                         id: record.id,
                         path: record.path.clone(),
@@ -673,7 +677,14 @@ impl Session {
                         markdown: crate::markdown::State::default(),
                         scratch_path: record.mirror.clone(),
                         saved_generation: 0,
-                    });
+                    };
+                    // Raw data is the deliberately preserved working copy,
+                    // not evidence that the associated source still has it.
+                    crate::linkage::check(&mut file, true);
+                    if file.disk.pending.is_some() {
+                        file.disk.retained = true;
+                    }
+                    return Some(file);
                 }
                 // The scratch mirror is authoritative for unsaved text. Read
                 // it with the document encoding so Save writes identical bytes.
@@ -727,6 +738,13 @@ impl Session {
                         saved_generation: 0,
                     };
                     file.sync_draft();
+                    // Inline text is the saved working copy, even when it was
+                    // clean when its source disappeared or changed. Restore
+                    // its conflict before automatic reload can replace it.
+                    crate::linkage::check(&mut file, true);
+                    if file.disk.pending.is_some() {
+                        file.disk.retained = true;
+                    }
                     return Some(file);
                 }
                 if record.path.as_os_str().is_empty() {
@@ -1104,7 +1122,7 @@ fn store_buffers_inner(
                         None
                     },
                     baseline: (inline && dirty).then_some(f.saved_bytes.as_slice()),
-                    raw: (f.is_binary && (f.path.as_os_str().is_empty() || archive))
+                    raw: (preserve_binary_copy(f) || (f.is_binary && archive))
                         .then_some(f.bytes.as_slice()),
                     line_ending: f.line_ending,
                     markdown_mode: Some(f.markdown_mode),
@@ -1191,8 +1209,9 @@ pub(crate) fn save_document_checked(
     let same_target = !file.path.as_os_str().is_empty()
         && crate::linkage::resolved(&file.path) == crate::linkage::resolved(target);
     if same_target {
+        let approved = expected_target.unwrap_or(&file.saved_bytes);
         match std::fs::read(target) {
-            Ok(bytes) if bytes != file.saved_bytes => {
+            Ok(bytes) if bytes != approved => {
                 return Err(io::Error::other(
                     "File changed on disk; original file was not overwritten",
                 ));
@@ -1227,7 +1246,7 @@ pub(crate) fn save_document_checked(
     // Recheck immediately before replacement; atomic write prevents partial output, not
     // simultaneous writes by uncooperative applications during this final small window.
     if same_target {
-        if std::fs::read(&destination)? != file.saved_bytes {
+        if std::fs::read(&destination)? != expected_target.unwrap_or(&file.saved_bytes) {
             return Err(io::Error::other("File changed while saving"));
         }
     } else if let Some(expected) = expected_target {

@@ -21,8 +21,6 @@ impl State {
 impl crate::LiteTextApp {
     pub(crate) fn update_diagnostics_ui(&mut self,ui:&mut egui::Ui,pal:&crate::Palette){
         let zh=self.lang==crate::Lang::ZhCn;
-        if ui.button(if zh {"‹ 返回设置"}else{"‹ Back to settings"}).clicked(){self.updater.diagnostics.open=false;}
-        ui.heading(if zh {"更新与发布诊断"}else{"Update & release diagnostics"});
         ui.label(egui::RichText::new(if zh {"仅记录更新流程，不发起下载或安装。"}else{"Inspection only; opening this page does not download or install."}).color(pal.text_faint));
         let d=&self.updater.diagnostics;
         egui::Grid::new("update_diagnostic_summary").spacing([16.0,9.0]).show(ui,|ui|{

@@ -358,7 +358,7 @@ impl LiteTextApp {
         } else {
             if zh { "系统默认" } else { "System default" }.to_owned()
         };
-        ui.horizontal(|ui| {
+        crate::settings_row(ui, |ui| {
             ui.label(if zh {
                 "默认终端"
             } else {
@@ -680,33 +680,78 @@ mod tests {
                 .unwrap();
             assert!(find.right() < terminal.left());
             app.show_settings = true;
-            let mut output = None;
-            for _ in 0..3 {
-                output = Some(ctx.run(raw(), |ctx| app.settings_window(ctx, &crate::DARK)));
+            let run = |app: &mut LiteTextApp, events| {
+                let mut input = raw();
+                input.events = events;
+                ctx.run(input, |ctx| app.settings_window(ctx, &crate::DARK))
+            };
+            for _ in 0..8 {
+                run(&mut app, vec![]);
             }
-            let text = output
-                .as_ref()
-                .unwrap()
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t)
-                        if t.galley.text()
-                            == if lang == Lang::ZhCn {
-                                "默认终端"
-                            } else {
-                                "Default terminal"
-                            } =>
-                    {
-                        Some(t)
-                    }
-                    _ => None,
+            let label = if lang == Lang::ZhCn {
+                "默认终端"
+            } else {
+                "Default terminal"
+            };
+            let mut visible = None;
+            for _ in 0..80 {
+                let mut output = run(&mut app, vec![]);
+                for _ in 0..12 {
+                    output = run(&mut app, vec![]);
+                }
+                let view = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
+                    .unwrap();
+                let toggle = ctx.data(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new("show_terminal_toolbar_rect"))
                 });
+                let text_visible = output.shapes.iter().any(|s| {
+                    matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == label
+                        && view.contains_rect(egui::Rect::from_min_size(t.pos, t.galley.size())))
+                });
+                if text_visible && toggle.is_some_and(|rect| view.contains_rect(rect)) {
+                    visible = Some(output);
+                    break;
+                }
+                let delta = if toggle.is_some_and(|rect| rect.top() < view.top()) {
+                    100.0
+                } else {
+                    -100.0
+                };
+                run(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(view.center()),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, delta),
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            let output =
+                visible.expect("terminal label and toolbar toggle must be visibly reachable");
+            let text = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text()
+                        == if lang == Lang::ZhCn {
+                            "默认终端"
+                        } else {
+                            "Default terminal"
+                        } =>
+                {
+                    Some(t)
+                }
+                _ => None,
+            });
             assert!(text.is_some());
             let toggle = ctx
                 .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("show_terminal_toolbar_rect")))
                 .unwrap();
             assert!(toggle.bottom() < text.unwrap().pos.y);
+            run(&mut app, vec![egui::Event::PointerMoved(toggle.center())]);
             for pressed in [true, false] {
                 let mut input = raw();
                 input.events = vec![
@@ -729,7 +774,7 @@ mod tests {
             let entry = ctx
                 .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_workspace_theme_rect")))
                 .unwrap();
-            assert!(entry.width() <= 461.0);
+            assert!(entry.width() <= 541.0);
             app.terminal.custom = true;
             for _ in 0..3 {
                 let _ = ctx.run(raw(), |ctx| app.settings_window(ctx, &crate::DARK));

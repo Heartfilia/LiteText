@@ -353,6 +353,22 @@ fn about_entry_shows_build_info_and_returns_without_breaking_version_unlock() {
 }
 
 #[test]
+fn developer_tools_hide_until_unlock_and_cannot_be_opened_while_locked() {
+    let ctx=egui::Context::default();crate::setup_fonts(&ctx);
+    let mut app=LiteTextApp{show_settings:true,cache_center_page:true,..Default::default()};
+    app.updater.diagnostics.open=true;
+    for _ in 0..3 {draw(&ctx,&mut app,vec![]);}
+    assert!(!app.cache_center_page && !app.updater.diagnostics.open);
+    assert!(ctx.data(|d|d.get_temp::<egui::Rect>(egui::Id::new("settings_cache_center_rect"))).is_none());
+    assert!(ctx.data(|d|d.get_temp::<egui::Rect>(egui::Id::new("settings_update_diagnostics_rect"))).is_none());
+    app.diagnostics_settings.unlocked=true;
+    // Call settings sections directly so visibility is independent of scrolling.
+    let _=ctx.run(input_for_developer_tools(),|ctx|{egui::CentralPanel::default().show(ctx,|ui|app.update_settings_ui(ui,&crate::DARK));});
+    assert!(ctx.data(|d|d.get_temp::<egui::Rect>(egui::Id::new("settings_update_diagnostics_rect"))).is_some());
+}
+fn input_for_developer_tools()->egui::RawInput {egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,800.0))),..Default::default()}}
+
+#[test]
 fn real_settings_version_unlock_toggle_copy_clear_and_back() {
     for lang in [Lang::ZhCn, Lang::En] {
         let ctx = egui::Context::default();

@@ -426,8 +426,10 @@ fn disk_check_results_cannot_apply_after_edit_save_or_detach() {
     );
     app.open_paths(vec![source.clone()]);
     std::fs::write(&source, "external two").unwrap();
+    let before = app.active().unwrap().content_revision;
     app.start_disk_checks(true);
     drain(&mut app, &egui::Context::default());
+    assert!(app.active().unwrap().content_revision > before);
     assert_eq!(
         app.active().unwrap().disk.pending,
         Some(linkage::External::Changed)
