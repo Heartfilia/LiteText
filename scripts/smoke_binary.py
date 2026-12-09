@@ -58,7 +58,7 @@ def main():
             subprocess.run([str(pathlib.Path(args.binary).resolve()), "--litetext-ci-smoke", str(report)],
                            stdout=stdout, stderr=stderr, timeout=90, check=True)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        for name in ("stderr.log", "stdout.log", "report.json"):
+        for name in ("stderr.log", "stdout.log", "progress.json", "report.json"):
             path = output / name
             if path.is_file():
                 print(f"--- {name} ---", flush=True)
