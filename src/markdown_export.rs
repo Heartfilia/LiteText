@@ -3,7 +3,8 @@
 //! [`to_html`] renders the buffer as one self-contained page: the stylesheet is
 //! embedded, no external asset is referenced, and every piece of source text is
 //! escaped, so raw HTML in the document is displayed instead of executed.
-use std::collections::HashMap;
+use pulldown_cmark::{Event, LinkType, Tag, TagEnd};
+use std::collections::{HashMap, HashSet};
 
 /// Stylesheet embedded in every exported document. It follows the reader's
 /// light / dark preference through `prefers-color-scheme`.
@@ -79,16 +80,17 @@ th { background: var(--code-bg); }
 img { max-width: 100%; }
 ";
 
-/// Opening tags of the six ATX heading levels, indexed by nesting depth.
-const HEADING_TAGS: [&str; 7] = ["", "1", "2", "3", "4", "5", "6"];
-
 /// URL prefixes that must never become a link or image target. Leading
 /// whitespace and control characters are removed before matching, so
 /// `java\nscript:` cannot slip through.
 const BLOCKED_SCHEMES: [&str; 3] = ["javascript:", "data:", "vbscript:"];
 
-/// Anchor names already handed out, mapped to the next numeric suffix.
-type Slugs = HashMap<String, usize>;
+/// Heading anchors are unique even when a generated suffix matches another title.
+#[derive(Default)]
+struct Slugs {
+    next: HashMap<String, usize>,
+    used: HashSet<String>,
+}
 
 /// Renders `markdown` as a self-contained HTML document titled `title`.
 ///
@@ -98,7 +100,7 @@ type Slugs = HashMap<String, usize>;
 /// titled document.
 pub(crate) fn to_html(markdown: &str, title: &str) -> String {
     let mut body = String::new();
-    render_blocks(&parse_blocks(markdown), &mut body, &mut Slugs::new());
+    pulldown_cmark::html::push_html(&mut body, safe_events(markdown).into_iter());
     let mut html = String::with_capacity(body.len() + STYLE.len() + 512);
     html.push_str("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n");
     html.push_str(
@@ -134,735 +136,82 @@ fn push_char_escaped(out: &mut String, ch: char) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Block structure
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, PartialEq, Eq)]
-enum Block {
-    Heading { level: usize, text: String },
-    Paragraph(String),
-    Code { language: String, body: String },
-    List(List),
-    Quote(Vec<Block>),
-    Rule,
-    Table(Table),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct List {
-    ordered: bool,
-    start: u64,
-    items: Vec<String>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Table {
-    align: Vec<Align>,
-    head: Vec<String>,
-    rows: Vec<Vec<String>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Align {
-    Left,
-    Center,
-    Right,
-    Unset,
-}
-
-/// Start of a list item: the marker kind, its number and the byte offset where
-/// the item text begins.
-#[derive(Clone, Copy)]
-struct ItemStart {
-    ordered: bool,
-    number: u64,
-    text_at: usize,
-}
-
-/// Maximum nesting parsed for quotes. Deeper markers degrade to plain text so
-/// crafted input cannot exhaust the stack.
-const MAX_NESTING: usize = 16;
-
-fn parse_blocks(source: &str) -> Vec<Block> {
-    let lines: Vec<&str> = source.lines().collect();
-    parse_lines(&lines, 0)
-}
-
-fn parse_lines(lines: &[&str], depth: usize) -> Vec<Block> {
-    let mut blocks = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index];
-        if line.trim().is_empty() {
-            index += 1;
-            continue;
-        }
-        if let Some(fence) = open_fence(line) {
-            let (language, body, next) = consume_fence(lines, index, fence);
-            blocks.push(Block::Code { language, body });
-            index = next;
-            continue;
-        }
-        if let Some((level, text)) = heading(line) {
-            blocks.push(Block::Heading { level, text });
-            index += 1;
-            continue;
-        }
-        if is_rule(line) {
-            blocks.push(Block::Rule);
-            index += 1;
-            continue;
-        }
-        if quote_prefix(line).is_some() {
-            if depth >= MAX_NESTING {
-                blocks.push(Block::Paragraph(line.to_string()));
-                index += 1;
-                continue;
+/// Adapts the shared CommonMark event stream, not the Markdown syntax itself.
+/// Only HTML generated here may pass through the HTML writer unescaped. Source
+/// HTML becomes text, unsafe links lose their wrapper, and images become their
+/// alt text: without a resource resolver no image can be embedded self-contained.
+fn safe_events(source: &str) -> Vec<Event<'_>> {
+    let events = crate::markdown_parser::events(source);
+    let mut out = Vec::with_capacity(events.len());
+    let mut slugs = Slugs::default();
+    let mut links = Vec::new();
+    let mut image_depth = 0usize;
+    for (index, (event, _)) in events.iter().enumerate() {
+        if image_depth > 0 {
+            match event {
+                Event::Start(Tag::Image { .. }) => image_depth += 1,
+                Event::End(TagEnd::Image) => image_depth -= 1,
+                Event::Text(text) | Event::Code(text) => out.push(Event::Text(text.clone())),
+                Event::SoftBreak | Event::HardBreak => out.push(Event::Text(" ".into())),
+                _ => {}
             }
-            let (inner, next) = consume_quote(lines, index);
-            blocks.push(Block::Quote(parse_lines(&inner, depth + 1)));
-            index = next;
             continue;
         }
-        if let Some(item) = item_start(line) {
-            let (list, next) = consume_list(lines, index, item);
-            blocks.push(Block::List(list));
-            index = next;
-            continue;
-        }
-        if let Some((table, next)) = table_at(lines, index) {
-            blocks.push(Block::Table(table));
-            index = next;
-            continue;
-        }
-        let (text, next) = consume_paragraph(lines, index);
-        blocks.push(Block::Paragraph(text));
-        index = next;
-    }
-    blocks
-}
-
-fn open_fence(line: &str) -> Option<&'static str> {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("```") {
-        Some("```")
-    } else if trimmed.starts_with("~~~") {
-        Some("~~~")
-    } else {
-        None
-    }
-}
-
-/// Consumes a fenced block. An unterminated fence runs to the end of the
-/// document, which keeps the remaining text inside a `<pre>` instead of
-/// inventing markup for it.
-fn consume_fence(lines: &[&str], start: usize, fence: &str) -> (String, String, usize) {
-    let opening = lines[start].trim_start();
-    let language = fence_language(&opening[fence.len()..]);
-    let mut body = String::new();
-    let mut index = start + 1;
-    while index < lines.len() {
-        let line = lines[index];
-        if line.trim_start().starts_with(fence) {
-            index += 1;
-            break;
-        }
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str(line);
-        index += 1;
-    }
-    (language, body, index)
-}
-
-/// Keeps only the characters a `language-*` class may safely contain.
-fn fence_language(info: &str) -> String {
-    let token = info
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .next()
-        .unwrap_or("");
-    token
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#'))
-        .collect()
-}
-
-fn heading(line: &str) -> Option<(usize, String)> {
-    let trimmed = line.trim_start();
-    if line.len() - trimmed.len() > 3 {
-        return None;
-    }
-    let level = trimmed.bytes().take_while(|b| *b == b'#').count();
-    if level == 0 || level > HEADING_TAGS.len() - 1 {
-        return None;
-    }
-    let rest = &trimmed[level..];
-    if rest.is_empty() {
-        return Some((level, String::new()));
-    }
-    if !rest.starts_with(' ') && !rest.starts_with('\t') {
-        return None;
-    }
-    Some((level, strip_closing_hashes(rest).to_string()))
-}
-
-/// Drops an optional CommonMark closing sequence such as `# Title ###`.
-fn strip_closing_hashes(text: &str) -> &str {
-    let trimmed = text.trim();
-    let stripped = trimmed.trim_end_matches('#');
-    if stripped.len() == trimmed.len()
-        || !(stripped.is_empty() || stripped.ends_with(' ') || stripped.ends_with('\t'))
-    {
-        return trimmed;
-    }
-    stripped.trim_end()
-}
-
-fn is_rule(line: &str) -> bool {
-    let compact: String = line.chars().filter(|c| *c != ' ' && *c != '\t').collect();
-    if compact.len() < 3 {
-        return false;
-    }
-    let mut chars = compact.chars();
-    let first = chars.next().unwrap_or_default();
-    matches!(first, '-' | '*' | '_') && chars.all(|c| c == first)
-}
-
-fn quote_prefix(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix('>')?;
-    Some(rest.strip_prefix(' ').unwrap_or(rest))
-}
-
-fn consume_quote<'a>(lines: &[&'a str], start: usize) -> (Vec<&'a str>, usize) {
-    let mut inner = Vec::new();
-    let mut index = start;
-    while let Some(line) = lines.get(index) {
-        match quote_prefix(line) {
-            Some(rest) => {
-                inner.push(rest);
-                index += 1;
-            }
-            None => break,
-        }
-    }
-    (inner, index)
-}
-
-fn item_start(line: &str) -> Option<ItemStart> {
-    let trimmed = line.trim_start();
-    let indent = line.len() - trimmed.len();
-    let bytes = trimmed.as_bytes();
-    let (ordered, number, marker_len) = match bytes.first()? {
-        b'-' | b'*' | b'+' => (false, 1, 1),
-        b'0'..=b'9' => {
-            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-            let delimiter = *bytes.get(digits)?;
-            if delimiter != b'.' && delimiter != b')' {
-                return None;
-            }
-            let number = trimmed.get(..digits)?.parse().ok()?;
-            (true, number, digits + 1)
-        }
-        _ => return None,
-    };
-    let after = trimmed.get(marker_len..)?;
-    let spaces = after.len() - after.trim_start_matches([' ', '\t']).len();
-    if spaces == 0 {
-        return None;
-    }
-    Some(ItemStart {
-        ordered,
-        number,
-        text_at: indent + marker_len + spaces,
-    })
-}
-
-fn consume_list(lines: &[&str], start: usize, first: ItemStart) -> (List, usize) {
-    let mut items: Vec<String> = Vec::new();
-    let mut number = first.number;
-    let mut index = start;
-    while let Some(line) = lines.get(index) {
-        if line.trim().is_empty() {
-            break;
-        }
-        match item_start(line) {
-            Some(item) if item.ordered == first.ordered => {
-                if items.is_empty() {
-                    number = item.number;
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                let mut text = String::new();
+                for (inner, _) in &events[index + 1..] {
+                    match inner {
+                        Event::End(TagEnd::Heading(_)) => break,
+                        Event::Text(value) | Event::Code(value) => text.push_str(value),
+                        Event::SoftBreak | Event::HardBreak => text.push(' '),
+                        _ => {}
+                    }
                 }
-                items.push(line[item.text_at..].to_string());
-                index += 1;
+                out.push(Event::Start(Tag::Heading {
+                    level: *level,
+                    id: Some(slug(&text, &mut slugs).into()),
+                    classes: Vec::new(),
+                    attrs: Vec::new(),
+                }));
             }
-            _ if !items.is_empty() && line.starts_with([' ', '\t']) && !starts_block(line) => {
-                if let Some(last) = items.last_mut() {
-                    last.push('\n');
-                    last.push_str(line.trim());
-                }
-                index += 1;
-            }
-            _ => break,
-        }
-    }
-    (
-        List {
-            ordered: first.ordered,
-            start: number,
-            items,
-        },
-        index,
-    )
-}
-
-fn starts_block(line: &str) -> bool {
-    open_fence(line).is_some()
-        || heading(line).is_some()
-        || is_rule(line)
-        || quote_prefix(line).is_some()
-        || item_start(line).is_some()
-}
-
-fn consume_paragraph(lines: &[&str], start: usize) -> (String, usize) {
-    let mut text = String::new();
-    let mut index = start;
-    while let Some(line) = lines.get(index) {
-        if line.trim().is_empty() {
-            break;
-        }
-        if !text.is_empty() && (starts_block(line) || table_at(lines, index).is_some()) {
-            break;
-        }
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(line);
-        index += 1;
-    }
-    (text, index)
-}
-
-// ---------------------------------------------------------------------------
-// Tables
-// ---------------------------------------------------------------------------
-
-fn table_at(lines: &[&str], index: usize) -> Option<(Table, usize)> {
-    let header = lines.get(index)?;
-    if !header.contains('|') {
-        return None;
-    }
-    let align = parse_alignments(lines.get(index + 1)?)?;
-    let head = split_row(header);
-    if head.len() != align.len() {
-        return None;
-    }
-    let mut rows = Vec::new();
-    let mut next = index + 2;
-    while let Some(line) = lines.get(next) {
-        if line.trim().is_empty() || !line.contains('|') {
-            break;
-        }
-        let mut cells = split_row(line);
-        cells.resize(align.len(), String::new());
-        cells.truncate(align.len());
-        rows.push(cells);
-        next += 1;
-    }
-    Some((Table { align, head, rows }, next))
-}
-
-fn parse_alignments(line: &str) -> Option<Vec<Align>> {
-    if !line.contains('|') {
-        return None;
-    }
-    let mut align = Vec::new();
-    for cell in split_row(line) {
-        let cell = cell.trim();
-        let left = cell.starts_with(':');
-        let right = cell.ends_with(':');
-        let dashes = cell.trim_start_matches(':').trim_end_matches(':');
-        if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
-            return None;
-        }
-        align.push(match (left, right) {
-            (true, true) => Align::Center,
-            (true, false) => Align::Left,
-            (false, true) => Align::Right,
-            (false, false) => Align::Unset,
-        });
-    }
-    if align.is_empty() { None } else { Some(align) }
-}
-
-/// Splits one table row on unescaped pipes that are outside inline code.
-fn split_row(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let mut cells = Vec::new();
-    let mut cell = String::new();
-    let mut in_code = false;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            if ch != '|' && ch != '\\' {
-                cell.push('\\');
-            }
-            cell.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '`' => {
-                in_code = !in_code;
-                cell.push(ch);
-            }
-            '|' if !in_code => {
-                cells.push(cell.trim().to_string());
-                cell.clear();
-            }
-            _ => cell.push(ch),
-        }
-    }
-    if escaped {
-        cell.push('\\');
-    }
-    cells.push(cell.trim().to_string());
-    if trimmed.ends_with('|') && cells.len() > 1 && cells.last().is_some_and(String::is_empty) {
-        cells.pop();
-    }
-    cells
-}
-
-// ---------------------------------------------------------------------------
-// Block rendering
-// ---------------------------------------------------------------------------
-
-fn render_blocks(blocks: &[Block], out: &mut String, slugs: &mut Slugs) {
-    for block in blocks {
-        match block {
-            Block::Heading { level, text } => {
-                let id = slug(text, slugs);
-                let tag = HEADING_TAGS[*level];
-                out.push_str("<h");
-                out.push_str(tag);
-                out.push_str(" id=\"");
-                push_escaped(out, &id);
-                out.push_str("\">");
-                inline(out, text, true);
-                out.push_str("</h");
-                out.push_str(tag);
-                out.push_str(">\n");
-            }
-            Block::Paragraph(text) => render_paragraph(out, text),
-            Block::Code { language, body } => {
-                out.push_str("<pre><code");
-                if !language.is_empty() {
-                    out.push_str(" class=\"language-");
-                    push_escaped(out, language);
-                    out.push('"');
-                }
-                out.push('>');
-                push_escaped(out, body);
-                out.push_str("\n</code></pre>\n");
-            }
-            Block::List(list) => {
-                let tag = if list.ordered { "ol" } else { "ul" };
-                out.push('<');
-                out.push_str(tag);
-                if list.ordered && list.start != 1 {
-                    out.push_str(" start=\"");
-                    out.push_str(&list.start.to_string());
-                    out.push('"');
-                }
-                out.push_str(">\n");
-                for item in &list.items {
-                    out.push_str("<li>");
-                    inline(out, item, true);
-                    out.push_str("</li>\n");
-                }
-                out.push_str("</");
-                out.push_str(tag);
-                out.push_str(">\n");
-            }
-            Block::Quote(inner) => {
-                out.push_str("<blockquote>\n");
-                render_blocks(inner, out, slugs);
-                out.push_str("</blockquote>\n");
-            }
-            Block::Rule => out.push_str("<hr>\n"),
-            Block::Table(table) => render_table(out, table),
-        }
-    }
-}
-
-fn render_paragraph(out: &mut String, text: &str) {
-    out.push_str("<p>");
-    let lines: Vec<&str> = text.split('\n').collect();
-    let last = lines.len().saturating_sub(1);
-    for (index, line) in lines.iter().enumerate() {
-        let trailing = line.len() - line.trim_end_matches(' ').len();
-        if index > 0 {
-            out.push('\n');
-        }
-        inline(out, line.trim_end_matches(' '), true);
-        if trailing >= 2 && index < last {
-            out.push_str("<br>");
-        }
-    }
-    out.push_str("</p>\n");
-}
-
-fn render_table(out: &mut String, table: &Table) {
-    out.push_str("<table>\n<thead>\n<tr>");
-    for (index, cell) in table.head.iter().enumerate() {
-        out.push_str("<th");
-        push_align(out, table.align.get(index).copied().unwrap_or(Align::Unset));
-        out.push('>');
-        inline(out, cell, true);
-        out.push_str("</th>");
-    }
-    out.push_str("</tr>\n</thead>\n");
-    if !table.rows.is_empty() {
-        out.push_str("<tbody>\n");
-        for row in &table.rows {
-            out.push_str("<tr>");
-            for (index, cell) in row.iter().enumerate() {
-                out.push_str("<td");
-                push_align(out, table.align.get(index).copied().unwrap_or(Align::Unset));
-                out.push('>');
-                inline(out, cell, true);
-                out.push_str("</td>");
-            }
-            out.push_str("</tr>\n");
-        }
-        out.push_str("</tbody>\n");
-    }
-    out.push_str("</table>\n");
-}
-
-fn push_align(out: &mut String, align: Align) {
-    let style = match align {
-        Align::Left => " style=\"text-align:left\"",
-        Align::Center => " style=\"text-align:center\"",
-        Align::Right => " style=\"text-align:right\"",
-        Align::Unset => "",
-    };
-    out.push_str(style);
-}
-
-// ---------------------------------------------------------------------------
-// Inline rendering
-// ---------------------------------------------------------------------------
-
-fn inline(out: &mut String, text: &str, allow_links: bool) {
-    let mut index = 0;
-    while index < text.len() {
-        let rest = &text[index..];
-        let ch = rest.chars().next().unwrap_or_default();
-        match ch {
-            '\\' => index += escape_literal(out, rest),
-            '`' => index += code_span(out, rest),
-            '!' if rest.starts_with("![") => index += image(out, rest),
-            '[' if allow_links => index += link(out, rest),
-            '~' if rest.starts_with("~~") => index += emphasis(out, rest, "~~", "del", allow_links),
-            '*' if rest.starts_with("**") => {
-                index += emphasis(out, rest, "**", "strong", allow_links)
-            }
-            '*' => index += emphasis(out, rest, "*", "em", allow_links),
-            _ => {
-                push_char_escaped(out, ch);
-                index += ch.len_utf8();
-            }
-        }
-    }
-}
-
-/// Renders a backslash-escaped punctuation character and returns how many
-/// bytes of `rest` were consumed.
-fn escape_literal(out: &mut String, rest: &str) -> usize {
-    let mut chars = rest.chars();
-    chars.next();
-    match chars.next() {
-        Some(next) if next.is_ascii_punctuation() => {
-            push_char_escaped(out, next);
-            1 + next.len_utf8()
-        }
-        _ => {
-            out.push('\\');
-            1
-        }
-    }
-}
-
-fn backtick_run(text: &str) -> usize {
-    text.bytes().take_while(|byte| *byte == b'`').count()
-}
-
-/// Finds a backtick run of exactly `width` backticks, returning its byte offset.
-fn find_backticks(text: &str, width: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'`' {
-            let run = backtick_run(&text[index..]);
-            if run == width {
-                return Some(index);
-            }
-            index += run;
-        } else {
-            index += 1;
-        }
-    }
-    None
-}
-
-fn code_span(out: &mut String, rest: &str) -> usize {
-    let width = backtick_run(rest);
-    let after = &rest[width..];
-    let Some(close) = find_backticks(after, width) else {
-        for _ in 0..width {
-            out.push('`');
-        }
-        return width;
-    };
-    let mut code = after[..close].replace('\n', " ");
-    if code.len() > 1 && code.starts_with(' ') && code.ends_with(' ') && !code.trim().is_empty() {
-        code = code[1..code.len() - 1].to_string();
-    }
-    out.push_str("<code>");
-    push_escaped(out, &code);
-    out.push_str("</code>");
-    width + close + width
-}
-
-/// Finds the byte offset of the first single `*` in `text`, ignoring runs of
-/// several asterisks (those belong to `**` emphasis).
-fn find_single_star(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'*' {
-            let run = bytes[index..]
-                .iter()
-                .take_while(|byte| **byte == b'*')
-                .count();
-            if run == 1 {
-                return Some(index);
-            }
-            index += run;
-        } else {
-            index += 1;
-        }
-    }
-    None
-}
-
-fn emphasis(out: &mut String, rest: &str, marker: &str, tag: &str, allow_links: bool) -> usize {
-    let width = marker.len();
-    let inner = &rest[width..];
-    let close = if marker == "*" {
-        find_single_star(inner)
-    } else {
-        inner.find(marker)
-    };
-    let Some(close) = close else {
-        out.push_str(marker);
-        return width;
-    };
-    let content = &inner[..close];
-    if !valid_emphasis(content) {
-        out.push_str(marker);
-        return width;
-    }
-    out.push('<');
-    out.push_str(tag);
-    out.push('>');
-    inline(out, content, allow_links);
-    out.push_str("</");
-    out.push_str(tag);
-    out.push('>');
-    2 * width + close
-}
-
-fn valid_emphasis(content: &str) -> bool {
-    !content.is_empty()
-        && !content.starts_with(char::is_whitespace)
-        && !content.ends_with(char::is_whitespace)
-}
-
-/// Finds the closing `]` of a link or image label. Nested brackets and code
-/// spans inside the label are skipped.
-fn label_end(text: &str) -> Option<usize> {
-    let mut depth = 1usize;
-    let mut in_code = false;
-    let mut escaped = false;
-    for (index, ch) in text.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '`' => in_code = !in_code,
-            '[' if !in_code => depth += 1,
-            ']' if !in_code => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                ..
+            }) => {
+                let safe = if *link_type == LinkType::Email {
+                    sanitize_url(&format!("mailto:{dest_url}"))
+                } else {
+                    sanitize_url(dest_url)
+                };
+                links.push(safe.is_some());
+                if let Some(href) = safe {
+                    let mut tag = String::from("<a href=\"");
+                    push_escaped(&mut tag, &href);
+                    tag.push_str("\" rel=\"noopener noreferrer\"");
+                    if !title.is_empty() {
+                        tag.push_str(" title=\"");
+                        push_escaped(&mut tag, title);
+                        tag.push('"');
+                    }
+                    tag.push('>');
+                    out.push(Event::InlineHtml(tag.into()));
                 }
             }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Parses `(destination)` and returns the destination plus the bytes consumed,
-/// including both parentheses.
-fn parse_destination(text: &str) -> Option<(String, usize)> {
-    let mut depth = 0usize;
-    let mut end = None;
-    for (index, ch) in text.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    end = Some(index);
-                    break;
+            Event::End(TagEnd::Link) => {
+                if links.pop().unwrap_or(false) {
+                    out.push(Event::InlineHtml("</a>".into()));
                 }
             }
-            _ => {}
+            Event::Start(Tag::Image { .. }) => image_depth = 1,
+            Event::Html(text) | Event::InlineHtml(text) => out.push(Event::Text(text.clone())),
+            Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => {}
+            _ => out.push(event.clone()),
         }
     }
-    let end = end?;
-    let inner = text.get(1..end)?.trim();
-    let destination = if let Some(rest) = inner.strip_prefix('<') {
-        rest.split_once('>').map_or(inner, |(inner, _)| inner)
-    } else {
-        inner.split_whitespace().next().unwrap_or("")
-    };
-    Some((destination.to_string(), end + 1))
-}
-
-/// Splits `[label](destination)` into its parts and reports how many bytes were
-/// consumed from `rest`.
-fn link_parts(rest: &str, opener: &str) -> Option<(String, String, usize)> {
-    let after = rest.get(opener.len()..)?;
-    let close = label_end(after)?;
-    let label = &after[..close];
-    let tail = after.get(close + 1..)?;
-    if !tail.starts_with('(') {
-        return None;
-    }
-    let (destination, consumed) = parse_destination(tail)?;
-    Some((
-        label.to_string(),
-        destination,
-        opener.len() + close + 1 + consumed,
-    ))
+    out
 }
 
 /// Returns `Some` for targets that are safe to keep. Relative paths, anchors
@@ -883,43 +232,6 @@ fn sanitize_url(raw: &str) -> Option<String> {
         return None;
     }
     Some(url.to_string())
-}
-
-fn image(out: &mut String, rest: &str) -> usize {
-    let Some((label, destination, consumed)) = link_parts(rest, "![") else {
-        out.push('!');
-        return 1;
-    };
-    let alt = label.replace(['*', '~', '`'], "");
-    match sanitize_url(&destination) {
-        Some(source) => {
-            out.push_str("<img src=\"");
-            push_escaped(out, &source);
-            out.push_str("\" alt=\"");
-            push_escaped(out, &alt);
-            out.push_str("\" loading=\"lazy\">");
-        }
-        None => push_escaped(out, &alt),
-    }
-    consumed
-}
-
-fn link(out: &mut String, rest: &str) -> usize {
-    let Some((label, destination, consumed)) = link_parts(rest, "[") else {
-        out.push('[');
-        return 1;
-    };
-    match sanitize_url(&destination) {
-        Some(href) => {
-            out.push_str("<a href=\"");
-            push_escaped(out, &href);
-            out.push_str("\" rel=\"noopener noreferrer\">");
-            inline(out, &label, false);
-            out.push_str("</a>");
-        }
-        None => inline(out, &label, false),
-    }
-    consumed
 }
 
 /// Derives the outline anchor for a heading and keeps duplicates unique.
@@ -944,14 +256,18 @@ fn slug(text: &str, slugs: &mut Slugs) -> String {
     if base.is_empty() {
         base.push_str("section");
     }
-    let entry = slugs.entry(base.clone()).or_insert(0);
-    let slug = if *entry == 0 {
-        base
-    } else {
-        format!("{base}-{entry}")
-    };
-    *entry += 1;
-    slug
+    let next = slugs.next.entry(base.clone()).or_insert(0);
+    loop {
+        let candidate = if *next == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{next}")
+        };
+        *next += 1;
+        if slugs.used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -994,10 +310,7 @@ mod tests {
             html.contains("<pre><code class=\"language-rust\">"),
             "{html}"
         );
-        assert!(
-            html.contains("println!(&quot;&lt;b&gt;&amp;&quot;);"),
-            "{html}"
-        );
+        assert!(html.contains("println!(\"&lt;b&gt;&amp;\");"), "{html}");
         assert!(!html.contains("<b>"), "{html}");
         assert!(
             body("```\nplain & <text>\n```")
@@ -1029,10 +342,7 @@ mod tests {
             ),
             "{html}"
         );
-        assert!(
-            html.contains("<img src=\"images/logo.png#v2\" alt=\"logo\" loading=\"lazy\">"),
-            "{html}"
-        );
+        assert!(html.contains("logo") && !html.contains("<img "), "{html}");
         assert!(html.contains("<a href=\"#top\""), "{html}");
         assert!(html.contains("<a href=\"./guide.md\""), "{html}");
         assert!(
@@ -1045,31 +355,31 @@ mod tests {
     #[test]
     fn table_alignment_and_cells() {
         let html = body(
-            "| Left | Center | Right |\n| :--- | :---: | ---: |\n| a | **b** | `c|d` |\n| <x> | 2 | 3 |",
+            "| Left | Center | Right |\n| :--- | :---: | ---: |\n| a | **b** | `c\\|d` |\n| <x> | 2 | 3 |",
         );
         assert!(html.contains("<table>"), "{html}");
         assert!(
-            html.contains("<th style=\"text-align:left\">Left</th>"),
+            html.contains("<th style=\"text-align: left\">Left</th>"),
             "{html}"
         );
         assert!(
-            html.contains("<th style=\"text-align:center\">Center</th>"),
+            html.contains("<th style=\"text-align: center\">Center</th>"),
             "{html}"
         );
         assert!(
-            html.contains("<th style=\"text-align:right\">Right</th>"),
+            html.contains("<th style=\"text-align: right\">Right</th>"),
             "{html}"
         );
         assert!(
-            html.contains("<td style=\"text-align:left\">a</td>"),
+            html.contains("<td style=\"text-align: left\">a</td>"),
             "{html}"
         );
         assert!(
-            html.contains("<td style=\"text-align:center\"><strong>b</strong></td>"),
+            html.contains("<td style=\"text-align: center\"><strong>b</strong></td>"),
             "{html}"
         );
         assert!(
-            html.contains("<td style=\"text-align:right\"><code>c|d</code></td>"),
+            html.contains("<td style=\"text-align: right\"><code>c|d</code></td>"),
             "{html}"
         );
         assert!(html.contains("&lt;x&gt;"), "{html}");
@@ -1097,24 +407,25 @@ mod tests {
             html.contains("<blockquote>\n<p>quoted <strong>text</strong></p>\n</blockquote>"),
             "{html}"
         );
-        assert_eq!(html.matches("<hr>").count(), 2, "{html}");
+        assert_eq!(html.matches("<hr />").count(), 2, "{html}");
         assert!(!html.contains("<em>"), "{html}");
     }
 
     #[test]
-    fn pathological_quote_nesting_degrades_instead_of_overflowing() {
+    fn pathological_quote_nesting_is_balanced_without_recursive_export() {
         let html = body(&format!("{} deep", "> ".repeat(4_000)));
         assert!(html.contains("deep"), "{html}");
-        assert!(
-            html.matches("<blockquote>").count() <= MAX_NESTING,
-            "{html}"
+        assert!(html.matches("<blockquote>").count() > 0, "{html}");
+        assert_eq!(
+            html.matches("<blockquote>").count(),
+            html.matches("</blockquote>").count()
         );
     }
 
     #[test]
     fn paragraphs_hard_breaks_and_literal_br() {
         let html = body("a  \nb\n\nc <br> d");
-        assert!(html.contains("<p>a<br>\nb</p>"), "{html}");
+        assert!(html.contains("<p>a<br />\nb</p>"), "{html}");
         assert!(html.contains("c &lt;br&gt; d"), "{html}");
         assert!(!html.contains("<br> d"), "{html}");
     }
@@ -1127,7 +438,7 @@ mod tests {
                         <img src=x onerror=alert(1)>";
         let html = body(markdown);
         assert!(!html.contains("<script>"), "{html}");
-        assert!(!html.contains("javascript:"), "{html}");
+        assert!(!html.contains("href=\"javascript:"), "{html}");
         assert!(!html.contains("data:text"), "{html}");
         assert!(!html.contains("<img src=x"), "{html}");
         assert!(
@@ -1143,6 +454,123 @@ mod tests {
         );
         assert_eq!(html.matches("<a ").count(), 0, "{html}");
         assert_eq!(html.matches("<img ").count(), 0, "{html}");
+    }
+
+    #[test]
+    fn shared_commonmark_handles_nested_containers_and_reference_links() {
+        let html = body(
+            "> outer\n>\n> > inner **bold**\n\n- parent\n  - child\n\n[reference][docs]\n\n[docs]: https://example.com \"Documentation\"\n",
+        );
+        assert_eq!(html.matches("<blockquote>").count(), 2, "{html}");
+        assert!(html.contains("<strong>bold</strong>"), "{html}");
+        assert_eq!(html.matches("<ul>").count(), 2, "{html}");
+        assert!(html.contains("<li>child</li>"), "{html}");
+        assert!(html.contains("href=\"https://example.com\" rel=\"noopener noreferrer\" title=\"Documentation\">reference</a>"), "{html}");
+    }
+
+    #[test]
+    fn commonmark_setext_emphasis_and_fence_lengths() {
+        let html = body(
+            "Setext title\n===\n\n_under_ foo_bar_baz &amp; &#65;\n\n````txt\n```\n<strong>literal</strong>\n````\n",
+        );
+        assert!(
+            html.contains("<h1 id=\"setext-title\">Setext title</h1>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<em>under</em> foo_bar_baz &amp; A"),
+            "{html}"
+        );
+        assert!(
+            html.contains("```\n&lt;strong&gt;literal&lt;/strong&gt;"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn heading_anchors_use_visible_text_and_never_collide() {
+        let html = body(
+            "# **Hello** [world](#target) `code`\n\n# Intro\n\n# Intro\n\n# Intro-1\n\n# !!!\n\n# ???",
+        );
+        for id in [
+            "hello-world-code",
+            "intro",
+            "intro-1",
+            "intro-1-1",
+            "section",
+            "section-1",
+        ] {
+            assert_eq!(html.matches(&format!("id=\"{id}\"")).count(), 1, "{html}");
+        }
+    }
+
+    #[test]
+    fn image_alt_is_retained_without_any_external_resource() {
+        let html = body(
+            "![remote **logo**](https://example.com/a.png) ![local](./a.png) ![inline](data:image/png;base64,AAAA) ![nested [link](https://example.com)](//example.com/x.png)",
+        );
+        for alt in ["remote logo", "local", "inline", "nested link"] {
+            assert!(html.contains(alt), "{html}");
+        }
+        assert!(!html.contains("<img"), "{html}");
+        assert!(!html.contains("src="), "{html}");
+        assert!(!html.contains("<a "), "{html}");
+        assert!(!html.contains("example.com"), "{html}");
+    }
+
+    #[test]
+    fn entity_encoded_dangerous_links_are_unwrapped_and_attributes_escaped() {
+        let html = body(
+            "[bad](jav&#x61;script:alert(1)) [vb](vbscript:msgbox(1)) [good](https://example.com \"&quot; onmouseover=&quot;alert(1)\")\n\n<iframe src=\"https://example.com\"></iframe>",
+        );
+        assert!(!html.contains("href=\"javascript:"), "{html}");
+        assert!(!html.contains("href=\"vbscript:"), "{html}");
+        assert!(html.contains("bad vb"), "{html}");
+        assert!(
+            html.contains("title=\"&quot; onmouseover=&quot;alert(1)\""),
+            "{html}"
+        );
+        assert!(!html.contains("<iframe"), "{html}");
+        assert!(html.contains("&lt;iframe"), "{html}");
+    }
+
+    #[test]
+    fn autolinks_keep_email_semantics_and_control_obfuscation_is_rejected() {
+        let html = body(
+            "<user@example.com> <https://example.com> [tab](java&#9;script:alert(1)) [cr](java&#13;script:alert(1))",
+        );
+        assert!(html.contains("href=\"mailto:user@example.com\""), "{html}");
+        assert!(html.contains("href=\"https://example.com\""), "{html}");
+        assert_eq!(html.matches("<a ").count(), 2, "{html}");
+        assert!(html.contains("tab cr"), "{html}");
+    }
+
+    #[test]
+    fn raw_html_containers_never_create_active_elements_or_attributes() {
+        let html = body(
+            "<style>body{background:url(https://example.com)}</style>\n\n<svg onload=alert(1)><a href=\"javascript:alert(1)\">x</a></svg>\n\n<span onclick=\"alert(1)\">text</span>\n\n<!-- <script>alert(1)</script> -->",
+        );
+        for tag in ["<svg", "<span", "<script", "<a ", "<!--"] {
+            assert!(!html.contains(tag), "{html}");
+        }
+        assert_eq!(
+            html.matches("<style>").count(),
+            1,
+            "only the trusted document stylesheet may be active: {html}"
+        );
+        assert!(html.contains("&lt;style&gt;"), "{html}");
+        assert!(html.contains("&lt;svg"), "{html}");
+        assert!(html.contains("&lt;!--"), "{html}");
+    }
+
+    #[test]
+    fn task_lists_are_disabled_controls_and_math_remains_literal() {
+        let html = body("- [x] done\n- [ ] pending\n\n$x+y$\n\n$$z$$");
+        assert!(html.contains("type=\"checkbox\""), "{html}");
+        assert!(html.contains("disabled=\"\""), "{html}");
+        assert!(html.contains("$x+y$"), "{html}");
+        assert!(html.contains("$$z$$"), "{html}");
+        assert!(!html.contains("class=\"math"), "{html}");
     }
 
     #[test]

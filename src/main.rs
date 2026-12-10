@@ -42,6 +42,9 @@ mod line_endings;
 mod linkage;
 mod markdown;
 mod markdown_export;
+mod markdown_parser;
+#[cfg(test)]
+mod markdown_spec_tests;
 #[cfg(test)]
 mod menu_selection_tests;
 mod minimap;
