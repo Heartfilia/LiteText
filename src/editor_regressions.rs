@@ -82,6 +82,101 @@ fn document(text: &str) -> LiteTextApp {
 }
 
 #[test]
+fn select_all_keeps_same_frame_edit_order_and_copy_and_replace_semantics() {
+    for (events, expected) in [
+        (vec![egui::Event::Text("X".into()), key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Copy], "aXbc"),
+        (vec![key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Text("X".into()), key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Copy], "X"),
+    ] {
+        let ctx = egui::Context::default();
+        let mut app = document("abc");
+        select(&ctx, &mut app, 1, 1);
+        let output = draw(&ctx, &mut app, events);
+        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(expected));
+        assert!(output.platform_output.commands.iter().any(|command|
+            matches!(command, egui::OutputCommand::CopyText(text) if text == expected)));
+    }
+}
+
+#[test]
+fn select_all_preserves_viewport_in_regular_and_large_editors() {
+    for lines in [300, 20_000] {
+        let source = format!("{}\n", "alpha beta gamma ".repeat(10)).repeat(lines);
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut app = document(&source);
+        select(&ctx, &mut app, 3, 3);
+        let file_id = app.active().unwrap().id;
+        let geometry = egui::Id::new(("editor_scroll_geometry", file_id));
+        for y in [0.0, 1200.0] {
+            select(&ctx, &mut app, 3, 3);
+            let (scroll_id, _, _) = ctx.data(|data| data.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(geometry)).unwrap();
+            let mut scroll = egui::scroll_area::State::load(&ctx, scroll_id).unwrap();
+            scroll.offset = egui::vec2(100.0, y);
+            scroll.store(&ctx, scroll_id);
+            for _ in 0..5 { draw(&ctx, &mut app, vec![]); }
+            let before = egui::scroll_area::State::load(&ctx, scroll_id).unwrap().offset;
+            draw(&ctx, &mut app, vec![key(egui::Key::A, egui::Modifiers::COMMAND)]);
+            for _ in 0..10 { draw(&ctx, &mut app, vec![]); }
+            let after = egui::scroll_area::State::load(&ctx, scroll_id).unwrap().offset;
+            assert!((before - after).length() < 0.5,
+                "select-all must not reveal its end: lines={lines}, before={before:?}, after={after:?}");
+            let cursor = app.active().unwrap().editor_state.cursor.unwrap();
+            assert_eq!(cursor.primary.index.min(cursor.secondary.index), 0);
+            assert_eq!(cursor.primary.index.max(cursor.secondary.index), source.chars().count());
+            let copied = draw(&ctx, &mut app, vec![egui::Event::Copy]);
+            assert!(copied.platform_output.commands.iter().any(|command|
+                matches!(command, egui::OutputCommand::CopyText(text) if text == &source)));
+            let after_copy = egui::scroll_area::State::load(&ctx, scroll_id).unwrap().offset;
+            assert!((before - after_copy).length() < 0.5, "copy must also preserve viewport");
+            // A subsequent navigation command must still reveal the caret.
+            draw(&ctx, &mut app, vec![key(egui::Key::ArrowLeft, egui::Modifiers::NONE)]);
+            for _ in 0..30 { draw(&ctx, &mut app, vec![]); }
+            let navigated = egui::scroll_area::State::load(&ctx, scroll_id).unwrap().offset;
+            assert!(navigated.y <= 24.0, "navigation after all-selection must still reveal document start: {navigated:?}");
+        }
+    }
+}
+
+#[test]
+fn ime_candidate_anchor_tracks_caret_in_regular_and_scrolled_large_editors() {
+    for lines in [30, 20_000] {
+        let source = "alpha beta gamma\n".repeat(lines);
+        let ctx = egui::Context::default();
+        crate::ime::install(&ctx);
+        let mut app = document(&source);
+        let at = if lines > 100 {
+            source.chars().count() - 5
+        } else {
+            3
+        };
+        select(&ctx, &mut app, at, at);
+        for _ in 0..5 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        let output = draw(&ctx, &mut app, vec![egui::Event::Ime(egui::ImeEvent::Enabled)]);
+        let ime = output.platform_output.ime.expect("focused editor must publish an IME caret");
+        assert_eq!(ime.rect, ime.cursor_rect);
+        assert!(ime.rect.height() < 50.0, "candidate anchor is a caret row, not the text widget");
+        assert!(
+            ime.rect.top() >= 0.0 && ime.rect.bottom() <= 600.0,
+            "scrolled caret must use screen coordinates: {:?}", ime.rect
+        );
+        assert_eq!(app.active().unwrap().editor_state.large.active, lines > 100);
+        let first_anchor = ime.rect;
+        draw(&ctx, &mut app, vec![egui::Event::Ime(egui::ImeEvent::Disabled)]);
+        let moved = if lines > 100 { at - 18 } else { at + 17 };
+        select(&ctx, &mut app, moved, moved);
+        let output = draw(&ctx, &mut app, vec![]);
+        let moved_ime = output.platform_output.ime.unwrap();
+        assert_eq!(moved_ime.rect, moved_ime.cursor_rect);
+        // The virtual editor may recenter the viewport on a requested line;
+        // also change the column so a stationary native anchor cannot pass.
+        assert!(moved_ime.rect.min.distance(first_anchor.min) > 1.0,
+            "native anchor must follow caret changes: lines={lines}, first={first_anchor:?}, moved={:?}", moved_ime.rect);
+    }
+}
+
+#[test]
 fn very_long_line_layout_is_bounded_and_tail_edit_copy_and_undo_keep_full_text() {
     let source = "中文🙂abcdef".repeat(80_000);
     let ctx = egui::Context::default();
@@ -997,4 +1092,72 @@ fn newline_rendering_marks_fragment_boundary_but_not_soft_wrapping() {
         })
         .collect();
     assert_eq!(hints, ["↵", "CR"]);
+}
+
+
+#[test]
+fn typing_effects_preserve_text_selection_undo_scroll_and_ime_in_both_editors() {
+    for (lines, whitespace) in [(30, false), (20_000, false), (30, true), (20_000, true)] {
+        let source = "alpha beta gamma\n".repeat(lines);
+        let mut results = Vec::new();
+        for enabled in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("typing_effects_enabled"), enabled));
+            crate::ime::install(&ctx);
+            let mut app = document(&source);
+            app.active_mut().unwrap().editor_state.tools.whitespace = whitespace;
+            let at = if lines > 100 { source.chars().count() - 5 } else { 3 };
+            select(&ctx, &mut app, at, at);
+            for _ in 0..5 { draw(&ctx, &mut app, vec![]); }
+            let sequence = vec![
+                vec![egui::Event::Text("中🙂".into())],
+                vec![key(egui::Key::Backspace, egui::Modifiers::NONE)],
+                vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+                vec![egui::Event::Ime(egui::ImeEvent::Enabled)],
+                vec![egui::Event::Ime(egui::ImeEvent::Preedit("zhong".into()))],
+                vec![egui::Event::Ime(egui::ImeEvent::Preedit("中".into()))],
+                vec![egui::Event::Ime(egui::ImeEvent::Commit("中".into())),
+                     egui::Event::Ime(egui::ImeEvent::Disabled)],
+                vec![key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Copy],
+                vec![egui::Event::Text("replacement".into())],
+                vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+            ];
+            let mut snapshots = Vec::new();
+            for (step, events) in sequence.into_iter().enumerate() {
+                // Let a virtualized window settle after insertion before testing
+                // the deletion effect; changing window origins cancels overlays.
+                if step == 1 { for _ in 0..8 { draw(&ctx, &mut app, vec![]); } }
+                let output = draw(&ctx, &mut app, events);
+                let file = app.active().unwrap();
+                if step == 0 {
+                    assert!(!file.editor_state.typing_effects.is_active(), "insertion must remain normal, lines={lines}");
+                }
+                if enabled && step == 1 {
+                    assert!(file.editor_state.typing_effects.is_active(), "source path must play deletion wipe, lines={lines}");
+                }
+                if (3..=5).contains(&step) {
+                    assert!(!file.editor_state.typing_effects.is_active(), "IME preedit must stay static");
+                }
+                let (_, offset, _) = ctx.data(|d| d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(
+                    egui::Id::new(("editor_scroll_geometry", file.id)))).unwrap();
+                let ime = output.platform_output.ime.map(|ime| (ime.rect, ime.cursor_rect));
+                if let Some((rect, cursor)) = ime { assert_eq!(rect, cursor); }
+                let copied: Vec<_> = output.platform_output.commands.iter().filter_map(|command| {
+                    if let egui::OutputCommand::CopyText(text) = command { Some(text.clone()) } else { None }
+                }).collect();
+                let whitespace_shapes: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape
+                        && matches!(text.galley.job.text.as_str(), "·" | "→" | "↵" | "␍" | "CR") {
+                        Some((text.galley.job.text.clone(), text.pos))
+                    } else { None }
+                }).collect();
+                if whitespace && step <= 1 { assert!(!whitespace_shapes.is_empty()); }
+                snapshots.push((file.draft_text.clone(), file.editor_state.cursor,
+                    file.content_revision, offset, ime, copied, whitespace_shapes));
+                assert!(file.editor_state.large.laid_out_bytes <= 64 * 1024);
+            }
+            results.push(snapshots);
+        }
+        assert_eq!(results[0], results[1], "effects must be paint-only, lines={lines}");
+    }
 }

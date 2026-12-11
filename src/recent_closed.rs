@@ -59,6 +59,7 @@ impl LiteTextApp {
             character_count: file.character_count,
             saved_large_revision: None,
             bytes_dirty: file.bytes_dirty,
+            hex_preview_error: file.hex_preview_error.clone(),
             content_revision: file.content_revision,
             saved_encoding: file.saved_encoding,
             source_path: file.source_path.clone(),

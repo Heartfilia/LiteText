@@ -694,6 +694,7 @@ fn general_rows_share_one_uniform_gap() {
         "启动时恢复上次会话",
         "本地文件改动自动保存",
         "撤销步数",
+        "文字删除特效",
     ];
     let mut ys: Vec<f32> = labels
         .iter()
@@ -745,6 +746,87 @@ fn general_page_toggles_preview_persistence_and_startup_restore() {
             _ => app.restore_session_on_startup,
         };
         assert_eq!(actual, next, "{id} must switch to the picked value");
+    }
+}
+
+#[test]
+fn general_page_typing_effects_dropdown_toggles_both_ways() {
+    for pal in [&DARK, &LIGHT] {
+        for lang in [Lang::ZhCn, Lang::En] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut app = LiteTextApp {
+                lang,
+                show_settings: true,
+                terminal_installed: Some(vec![]),
+                ..Default::default()
+            };
+            app.font_scan.seed(vec![]);
+            assert!(!app.typing_effects);
+            for _ in 0..4 {
+                draw(&ctx, &mut app, pal, vec![]);
+            }
+            let id = egui::Id::new("settings_typing_effects");
+            let home = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
+                .unwrap();
+            // Keep this extra row's scrolling separate from the existing general
+            // toggle smoke test, whose early controls should remain stationary.
+            for _ in 0..20 {
+                let chip = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(id.with("button_rect")))
+                    .unwrap();
+                if home.shrink(12.0).contains_rect(chip) {
+                    break;
+                }
+                draw(
+                    &ctx,
+                    &mut app,
+                    pal,
+                    vec![
+                        egui::Event::PointerMoved(home.center()),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -50.0),
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            for _ in 0..8 {
+                draw(&ctx, &mut app, pal, vec![]);
+            }
+            let output = draw(&ctx, &mut app, pal, vec![]);
+            option_text(&output, if lang == Lang::ZhCn { "文字删除特效" } else { "Text deletion effects" });
+            for enabled in [true, false] {
+                let chip = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(id.with("button_rect")))
+                    .unwrap();
+                assert!(home.shrink(8.0).contains_rect(chip), "typing effects must be reachable: {chip:?}");
+                assert_eq!(chip.width(), crate::SETTINGS_SELECT_WIDTH);
+                assert_eq!(chip.height(), crate::SETTINGS_ROW_HEIGHT);
+                click(&ctx, &mut app, pal, chip.center());
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, pal, vec![]);
+                }
+                let wanted = match (lang == Lang::ZhCn, enabled) {
+                    (true, true) => "是",
+                    (true, false) => "否",
+                    (false, true) => "Yes",
+                    (false, false) => "No",
+                };
+                let option = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(id.with(("option_rect", wanted))))
+                    .expect("typing effects must use the shared yes/no dropdown");
+                click(&ctx, &mut app, pal, option.center());
+                assert_eq!(app.typing_effects, enabled, "{lang:?}, dark {}", pal.dark);
+                assert!(!ctx.memory(|m| m.is_popup_open(id)));
+                assert!(!app.minimap_persistent);
+                assert!(app.restore_session_on_startup);
+                assert_eq!(app.auto_save_seconds, 0);
+                assert_eq!(app.undo_limit, 50);
+            }
+        }
     }
 }
 

@@ -33,6 +33,7 @@ mod file_actions;
 mod file_open;
 mod fonts;
 mod i18n;
+mod ime;
 mod indentation;
 mod insert_time;
 mod json_plugin;
@@ -80,6 +81,7 @@ mod text_conversion;
 mod text_diff;
 mod text_tools;
 mod timing;
+mod typing_effects;
 mod ui_material;
 mod undo_settings;
 mod update_diagnostics;
@@ -158,6 +160,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+            ime::install(&cc.egui_ctx);
             #[cfg(target_os = "macos")]
             file_open::macos::bind(&cc.egui_ctx);
             {
@@ -665,6 +668,9 @@ struct LiteTextApp {
     auto_save_seconds: u32,
     #[serde(skip)]
     auto_save_state: std::collections::HashMap<u64, (u64, std::time::Instant)>,
+    /// Optional visual feedback in source editors; legacy configurations stay off.
+    #[serde(default)]
+    typing_effects: bool,
     #[serde(skip)]
     command_palette: command_palette::State,
     terminal: terminal::Settings,
@@ -857,6 +863,7 @@ impl Default for LiteTextApp {
             restore_session_on_startup: true,
             auto_save_seconds: 0,
             auto_save_state: Default::default(),
+            typing_effects: false,
             command_palette: Default::default(),
             terminal: Default::default(),
             updates: Default::default(),
@@ -975,6 +982,9 @@ struct LoadedFile {
     saved_large_revision: Option<u64>,
     #[serde(skip)]
     bytes_dirty: bool,
+    /// A failed encoding has no valid HEX preview; never substitute another encoding.
+    #[serde(skip)]
+    pub(crate) hex_preview_error: Option<String>,
     #[serde(skip)]
     content_revision: u64,
     #[serde(skip)]
@@ -1054,10 +1064,16 @@ impl LoadedFile {
 
     fn sync_draft(&mut self) {
         if let Some(text) = &self.draft_text {
-            self.bytes = self
-                .encoding
-                .encode(text)
-                .unwrap_or_else(|_| text.as_bytes().to_vec());
+            match self.encoding.encode(text) {
+                Ok(bytes) => {
+                    self.bytes = bytes;
+                    self.hex_preview_error = None;
+                }
+                Err(error) => {
+                    self.bytes.clear();
+                    self.hex_preview_error = Some(error.to_string());
+                }
+            }
             self.lines = if text.len() < large_editor::THRESHOLD {
                 text.split('\n').map(str::to_owned).collect()
             } else {
@@ -1091,6 +1107,7 @@ impl LoadedFile {
                     Some(linkage::External::Missing | linkage::External::Unreadable(_))
                 )
                 || self.encoding != self.saved_encoding
+                || (!self.editor_state.large.active && self.hex_preview_error.is_some())
                 || if self.editor_state.large.active {
                     self.saved_large_revision != Some(self.editor_state.large.revision)
                 } else {
@@ -1109,6 +1126,11 @@ impl LoadedFile {
     }
 
     fn byte_len(&self) -> usize {
+        if self.hex_preview_error.is_some() {
+            // Buffer accounting still needs a size for recovery/performance limits.
+            // This is not a preview or an assertion about the encoded output size.
+            return self.draft_text.as_ref().map_or(0, String::len);
+        }
         if !self.bytes_dirty {
             return self.bytes.len();
         }
@@ -1128,10 +1150,16 @@ impl LoadedFile {
     fn ensure_bytes(&mut self) {
         if self.bytes_dirty {
             let text = self.draft_text.as_ref().expect("text buffer");
-            self.bytes = self
-                .encoding
-                .encode(text)
-                .unwrap_or_else(|_| text.as_bytes().to_vec());
+            match self.encoding.encode(text) {
+                Ok(bytes) => {
+                    self.bytes = bytes;
+                    self.hex_preview_error = None;
+                }
+                Err(error) => {
+                    self.bytes.clear();
+                    self.hex_preview_error = Some(error.to_string());
+                }
+            }
             self.bytes_dirty = false;
         }
     }
@@ -1169,6 +1197,7 @@ impl LoadedFile {
         self.encoding = encoding;
         self.bytes = bytes;
         self.bytes_dirty = false;
+        self.hex_preview_error = None;
         self.content_revision += 1;
         Ok(())
     }
@@ -1656,6 +1685,7 @@ impl LiteTextApp {
             character_count: 0,
             saved_large_revision: None,
             bytes_dirty: false,
+            hex_preview_error: None,
             content_revision: 0,
             saved_encoding: recovery::Encoding::default(),
             source_path: None,
@@ -1747,6 +1777,7 @@ impl LiteTextApp {
                     character_count,
                     saved_large_revision: None,
                     bytes_dirty: false,
+                    hex_preview_error: None,
                     content_revision: 0,
                     saved_encoding: encoding,
                     source_path: None,
@@ -2319,6 +2350,9 @@ impl eframe::App for LiteTextApp {
                 self.minimap_persistent,
             )
         });
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("typing_effects_enabled"), self.typing_effects)
+        });
         self.poll_terminal();
         self.poll_updates();
         #[cfg(not(test))]
@@ -2396,7 +2430,9 @@ impl eframe::App for LiteTextApp {
         }
         let in_hex = self
             .active()
-            .is_some_and(|f| f.view == ViewMode::Hex && !f.bytes.is_empty());
+            .is_some_and(|f| {
+                f.view == ViewMode::Hex && f.hex_preview_error.is_none() && !f.bytes.is_empty()
+            });
         let active_id = self.active_id;
         let shortcuts_blocked = self.shortcuts_blocked();
         for file in &mut self.files {
@@ -2461,6 +2497,7 @@ impl eframe::App for LiteTextApp {
                                 show_ascii: self.show_ascii,
                                 show_invisible: self.show_invisible,
                             },
+                            self.lang,
                         ),
                     },
                 }
@@ -3610,7 +3647,15 @@ impl LiteTextApp {
             t.characters_info
                 .replace("{n}", &file.character_count.to_string())
         };
-        let size_label = format_size(file.byte_len() as u64);
+        let size_label = if file.hex_preview_error.is_some() && !file.bytes_dirty {
+            if self.lang == Lang::ZhCn {
+                "字节大小不可用".to_owned()
+            } else {
+                "Byte size unavailable".to_owned()
+            }
+        } else {
+            format_size(file.byte_len() as u64)
+        };
         let indicator = self.recovery_indicator(file);
         let path = if !file.path.as_os_str().is_empty() {
             std::path::absolute(&file.path)
@@ -4052,6 +4097,22 @@ impl LiteTextApp {
                                 if let Some(error) = &self.undo_limit_error {
                                     ui.label(RichText::new(error).size(11.0).color(pal.danger));
                                 }
+                                settings_row(ui, |ui| {
+                                    let zh = self.lang == Lang::ZhCn;
+                                    ui.label(RichText::new(if zh { "文字删除特效" } else { "Text deletion effects" }).size(13.0))
+                                        .on_hover_text(if zh {
+                                            "删除文字时从右向左擦除；输入保持正常，编辑立即生效。仅源文本编辑区。"
+                                        } else {
+                                            "Wipe deleted text from right to left; normal typing and immediate editing. Source editors only."
+                                        });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let options = vec![(if zh { "否" } else { "No" }.to_owned(), false), (if zh { "是" } else { "Yes" }.to_owned(), true)];
+                                        if let Some(value) = dropdown(ui, pal, egui::Id::new("settings_typing_effects"),
+                                            if self.typing_effects { options[1].0.clone() } else { options[0].0.clone() }, options, SETTINGS_SELECT_WIDTH) {
+                                            self.typing_effects = value; ui.ctx().request_repaint();
+                                        }
+                                    });
+                                });
                             });
                             ui.add_space(8.0);
                             settings_card(ui, pal, |ui| {
@@ -5848,7 +5909,30 @@ fn hex_view(
     selection: &mut Option<(usize, usize)>,
     drag_anchor: &mut Option<usize>,
     opts: &HexViewOpts,
+    lang: Lang,
 ) {
+    if file.hex_preview_error.is_some() {
+        *selection = None;
+        *drag_anchor = None;
+        let zh = lang == Lang::ZhCn;
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                RichText::new(if zh {
+                    format!(
+                        "HEX 预览不可用\n无法按当前编码 {} 生成字节；未改用 UTF-8。\n请返回文本视图修正内容，或显式选择可表示这些字符的编码。\n原文件未因此写入。",
+                        file.encoding.name()
+                    )
+                } else {
+                    format!(
+                        "HEX preview unavailable\nCannot generate bytes using the current encoding ({}); no UTF-8 fallback was used.\nReturn to Text view to correct the content, or explicitly choose an encoding that supports it.\nThis has not written to the original file.",
+                        file.encoding.name()
+                    )
+                })
+                .color(pal.text_faint),
+            );
+        });
+        return;
+    }
     if file.bytes.is_empty() {
         ui.centered_and_justified(|ui| {
             ui.label(RichText::new(tr(Lang::default()).empty_file).color(pal.text_faint));
@@ -6944,6 +7028,7 @@ mod tests {
                                 show_ascii: true,
                                 show_invisible: false,
                             },
+                            Lang::En,
                         );
                     });
                 },
@@ -7772,3 +7857,6 @@ mod tests {
         assert_eq!(r_circle, egui::pos2(200.0 + r, 38.0 - r));
     }
 }
+
+#[cfg(test)]
+mod hex_encoding_tests;

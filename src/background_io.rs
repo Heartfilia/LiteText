@@ -198,6 +198,7 @@ fn load_inner(
         saved_encoding: encoding,
         saved_large_revision: None,
         bytes_dirty: false,
+        hex_preview_error: None,
         content_revision: 0,
         source_path: None,
         markdown_mode: crate::markdown::Mode::Source,

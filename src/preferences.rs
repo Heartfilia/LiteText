@@ -35,6 +35,8 @@ struct Preferences {
     restore_session_on_startup: bool,
     #[serde(default)]
     auto_save_seconds: u32,
+    #[serde(default)]
+    typing_effects: bool,
     workspace_font: Option<crate::fonts::Choice>,
     terminal: crate::terminal::Settings,
     updates: crate::updater::Settings,
@@ -73,6 +75,7 @@ impl Preferences {
             minimap_persistent: app.minimap_persistent,
             restore_session_on_startup: app.restore_session_on_startup,
             auto_save_seconds: app.auto_save_seconds,
+            typing_effects: app.typing_effects,
             workspace_font: app.workspace_font.clone(),
             terminal: app.terminal.clone(),
             updates: app.updates.clone(),
@@ -103,6 +106,7 @@ impl Preferences {
         app.restore_session_on_startup = self.restore_session_on_startup;
         app.auto_save_seconds = self.auto_save_seconds;
         app.auto_save_state.clear();
+        app.typing_effects = self.typing_effects;
         app.undo_limit_input = None;
         app.undo_limit_error = None;
         app.workspace_font = self.workspace_font;
@@ -368,6 +372,44 @@ mod tests {
             let mut restored = LiteTextApp::default();
             prefs.apply(&mut restored);
             assert_eq!(restored.minimap_persistent, enabled);
+        }
+    }
+
+    #[test]
+    fn typing_effects_defaults_off_for_legacy_configs_and_round_trips() {
+        assert!(!LiteTextApp::default().typing_effects);
+        let legacy_app: LiteTextApp = serde_json::from_str("{}").unwrap();
+        assert!(!legacy_app.typing_effects);
+        let mut app = LiteTextApp {
+            typing_effects: true,
+            ..Default::default()
+        };
+        serde_json::from_str::<Preferences>(r#"{"lang":"en"}"#)
+            .unwrap()
+            .apply(&mut app);
+        assert!(!app.typing_effects, "old preferences must turn effects off");
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("preferences.json");
+        app.preferences.path_override = Some(path.clone());
+        for enabled in [true, false] {
+            app.typing_effects = enabled;
+            app.save_preferences(true).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved["typing_effects"], enabled);
+
+            let mut restored = LiteTextApp {
+                typing_effects: !enabled,
+                ..Default::default()
+            };
+            restored.preferences.path_override = Some(path.clone());
+            restored.load_preferences().unwrap();
+            assert_eq!(restored.typing_effects, enabled);
+
+            let saved_app = serde_json::to_vec(&app).unwrap();
+            let restored_app: LiteTextApp = serde_json::from_slice(&saved_app).unwrap();
+            assert_eq!(restored_app.typing_effects, enabled);
         }
     }
 

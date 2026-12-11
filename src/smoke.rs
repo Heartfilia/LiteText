@@ -550,6 +550,7 @@ pub(crate) fn run(report: &Path) -> eframe::Result {
             ..Default::default()
         },
         Box::new(move |cc| {
+            crate::ime::install(&cc.egui_ctx);
             crate::setup_fonts(&cc.egui_ctx);
             Ok(Box::new(NativeSmoke {
                 frames: 0,

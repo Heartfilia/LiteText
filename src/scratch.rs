@@ -1016,6 +1016,7 @@ impl LiteTextApp {
                 character_count,
                 saved_large_revision: None,
                 bytes_dirty: false,
+                hex_preview_error: None,
                 content_revision: 0,
                 saved_encoding: recovery::Encoding::default(),
                 source_path: None,

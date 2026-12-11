@@ -273,6 +273,7 @@ impl LiteTextApp {
                                 file.encoding = task.encoding;
                                 file.bytes = bytes;
                                 file.bytes_dirty = false;
+                                file.hex_preview_error = None;
                                 file.editor_state
                                     .large
                                     .install_encoding_metrics(task.encoding, metrics);

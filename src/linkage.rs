@@ -232,6 +232,7 @@ pub(crate) fn reload(file: &mut LoadedFile) -> io::Result<()> {
     file.saved_bytes = bytes;
     file.saved_generation += 1;
     file.bytes_dirty = false;
+    file.hex_preview_error = None;
     file.saved_large_revision = None;
     file.editor_state = editor::EditorState::default();
     file.editor_state.tools = tools;

@@ -32,7 +32,7 @@ fn frame(
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 id = ui.make_persistent_id(("hex_minimap", file.id));
-                hex_view(ui, file, &DARK, selection, anchor, &opts());
+                hex_view(ui, file, &DARK, selection, anchor, &opts(), Lang::En);
             });
         },
     );

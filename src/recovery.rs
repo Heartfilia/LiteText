@@ -670,6 +670,7 @@ impl Session {
                         character_count: 0,
                         saved_large_revision: None,
                         bytes_dirty: false,
+                        hex_preview_error: None,
                         content_revision: 0,
                         disk: crate::linkage::DiskState::default(),
                         line_ending: record.line_ending,
@@ -727,6 +728,7 @@ impl Session {
                         character_count: 0,
                         saved_large_revision: None,
                         bytes_dirty: false,
+                        hex_preview_error: None,
                         content_revision: 0,
                         saved_encoding: record.saved_encoding.unwrap_or(record.encoding),
                         source_path: record.source_path.clone(),
@@ -766,6 +768,7 @@ impl Session {
                         character_count: 0,
                         saved_large_revision: None,
                         bytes_dirty: false,
+                        hex_preview_error: None,
                         content_revision: 0,
                         saved_encoding: record.saved_encoding.unwrap_or(record.encoding),
                         source_path: record.source_path.clone(),
@@ -815,6 +818,7 @@ impl Session {
                     character_count,
                     saved_large_revision: None,
                     bytes_dirty: false,
+                    hex_preview_error: None,
                     content_revision: 0,
                     saved_encoding: encoding,
                     source_path: record.source_path.clone(),
@@ -1271,6 +1275,7 @@ pub(crate) fn save_document_checked(
     file.saved_bytes = bytes;
     file.saved_generation += 1;
     file.bytes_dirty = false;
+    file.hex_preview_error = None;
     file.saved_large_revision = Some(file.editor_state.large.revision);
     file.saved_encoding = file.encoding;
     file.content_revision += 1;

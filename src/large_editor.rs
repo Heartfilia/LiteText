@@ -305,8 +305,9 @@ impl State {
         )
     }
 
-    fn global_selection_input(&mut self, text: &mut String, ctx: &egui::Context) -> bool {
+    fn global_selection_input(&mut self, text: &mut String, ctx: &egui::Context) -> (bool, bool) {
         let mut changed = false;
+        let mut navigated = false;
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
         let mut retained = Vec::new();
         for event in events {
@@ -319,6 +320,7 @@ impl State {
                     egui::text::CCursor::new(0),
                     egui::text::CCursor::new(self.characters),
                 ));
+                navigated = false;
                 continue;
             }
             if matches!(&event, egui::Event::Ime(egui::ImeEvent::Commit(_)))
@@ -359,6 +361,7 @@ impl State {
                     primary,
                 ));
                 self.invalidate_window();
+                navigated = true;
                 continue;
             }
             // A bounded local selection remains native. Wider selections are
@@ -494,6 +497,7 @@ impl State {
                         egui::text::CCursor::new(primary),
                     ));
                     self.invalidate_window();
+                    navigated = true;
                     continue;
                 }
                 _ => None,
@@ -510,7 +514,7 @@ impl State {
             }
         }
         ctx.input_mut(|i| i.events = retained);
-        changed
+        (changed, navigated)
     }
 
     /// Rescan touched logical lines only; shift the compact suffix metadata, not its text.
@@ -865,6 +869,7 @@ pub(crate) fn show(
         state.large.redo.drain(..excess);
     }
     let id = egui::Id::new("large_editor").with(file_id);
+    let typing_input = crate::typing_effects::input(ui.ctx(), id, state.composing);
     if ui.is_enabled() {
         state
             .line_ending
@@ -1010,7 +1015,14 @@ pub(crate) fn show(
     }
     let folds = state.folds.clone();
     if ui.is_enabled() && ui.memory(|m| m.has_focus(id)) {
-        changed |= state.large.global_selection_input(text, ui.ctx());
+        let (edited, navigated) = state.large.global_selection_input(text, ui.ctx());
+        changed |= edited;
+        if navigated && let Some(cursor) = state.large.cursor {
+            // A navigation key moving a whole-document selection is a
+            // real caret move. Unlike select-all itself it must reveal its
+            // destination, even if that key was consumed by the global handler.
+            state.pending_selection = Some(cursor.secondary.index..cursor.primary.index);
+        }
         state
             .large
             .visual_index(ui, text, &font, pal, wrap_width, tools.wrap);
@@ -1137,6 +1149,23 @@ pub(crate) fn show(
                 if end == caret && caret > start {
                     start = end.saturating_sub(LAYOUT_BYTES);
                     while !text.is_char_boundary(start) { start += 1; }
+                }
+                // Select-all moves the logical primary endpoint to EOF, but
+                // must not move the displayed chunk there. Keep the exact
+                // cached chunk on selection/copy/idle frames. Edits and real
+                // navigation still choose their new caret-based chunk above.
+                let all_selected = state.large.cursor.is_some_and(|cursor| {
+                    cursor.primary.index.min(cursor.secondary.index) == 0
+                        && cursor.primary.index.max(cursor.secondary.index) == state.large.characters
+                });
+                let cached = &state.large.window_bytes;
+                if all_selected && !reveal && !changed && !keyboard_input && !pointer_down
+                    && !cached.is_empty()
+                    && cached.start >= state.large.ranges[window.start].start
+                    && cached.end <= state.large.ranges[window.end - 1].end
+                {
+                    start = cached.start;
+                    end = cached.end;
                 }
                 window.start = state.large.ranges.partition_point(|range| range.start <= start).saturating_sub(1);
                 window.end = (state.large.ranges.partition_point(|range| range.start < end)).max(window.start + 1);
@@ -1479,6 +1508,9 @@ pub(crate) fn show(
                 }
             }
             editor::paint_unfocused_selection(ui, &mut output);
+            state.typing_effects.paint(ui, &output, &typing_input,
+                state.block.is_none() && !state.caret_active && !state.large.layout_limited,
+                rule_viewport.intersect(ui.clip_rect()));
             if let Some(render) = &tools.workspace {
                 render.paint_selected_text(ui, &output);
             } else {
@@ -2509,6 +2541,59 @@ mod tests {
             );
             assert_eq!(state.characters, text.chars().count());
             assert_eq!(state.ranges, editor::line_ranges(&text));
+        }
+    }
+
+    #[test]
+    fn select_all_and_copy_keep_long_line_layout_chunk_and_viewport() {
+        let original = "abcde".repeat(80_000);
+        let mut text = original.clone();
+        let mut state = editor::EditorState {
+            pending_selection: Some(100_000..100_000),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut baseline = None;
+        for frame in 0..9 {
+            let events = match frame {
+                3 => vec![egui::Event::Key {
+                    key: egui::Key::A, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::COMMAND,
+                }],
+                4 => vec![egui::Event::Copy],
+                8 => vec![egui::Event::Key {
+                    key: egui::Key::End, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::SHIFT,
+                }],
+                _ => vec![],
+            };
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    editor::show(ui, &mut text, &mut state, 1, &crate::DARK,
+                        frame == 0, crate::tr(crate::Lang::En));
+                });
+            });
+            let geometry = ctx.data(|data| data.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(
+                egui::Id::new(("editor_scroll_geometry", 1u64)))).unwrap();
+            if frame == 2 { baseline = Some((state.large.window_bytes.clone(), geometry.1)); }
+            if (3..8).contains(&frame) {
+                let (bytes, offset) = baseline.as_ref().unwrap();
+                assert_eq!(&state.large.window_bytes, bytes,
+                    "select-all/copy must not replace the visible long-line chunk with the document tail");
+                assert!((geometry.1 - *offset).length() < 0.5,
+                    "select-all/copy must preserve the long-line viewport");
+            }
+            if frame == 8 {
+                assert_eq!(state.large.window_bytes.end, original.len(),
+                    "explicit Shift+End must reveal EOF even when the all-selection stays unchanged");
+            }
+            if frame == 4 {
+                assert!(output.platform_output.commands.iter().any(|command|
+                    matches!(command, egui::OutputCommand::CopyText(value) if value == &original)));
+            }
         }
     }
 

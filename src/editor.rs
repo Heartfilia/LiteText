@@ -202,6 +202,44 @@ pub(crate) fn minimap_pointer(
     })
 }
 
+/// Apply select-all before TextEdit processes input. egui otherwise treats it
+/// as caret navigation and automatically reveals the document's final row.
+fn select_all_input(ui: &egui::Ui, id: egui::Id, text: &str) {
+    if ui.is_enabled() && ui.memory(|memory| memory.has_focus(id))
+        && ui.input_mut(|input| {
+            // TextEdit applies pointer interaction before keyboard events.
+            // Let it own combined click/drag + key frames in their native order.
+            if input.pointer.any_down() || input.pointer.any_pressed() {
+                return false;
+            }
+            let mut selected = false;
+            loop {
+                let first = input.events.iter().position(|event| matches!(event,
+                    egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy
+                    | egui::Event::Cut | egui::Event::Ime(_)
+                    | egui::Event::Key { pressed: true, .. }
+                    | egui::Event::PointerButton { pressed: true, .. }));
+                let Some(first) = first else { break };
+                if !matches!(&input.events[first], egui::Event::Key {
+                    key: egui::Key::A, pressed: true, modifiers, ..
+                } if modifiers.command) { break; }
+                input.events.remove(first);
+                selected = true;
+            }
+            // Do not reorder select-all ahead of earlier edits in the same
+            // frame; those mixed batches stay with TextEdit's ordered handler.
+            selected
+        })
+    {
+        let mut edit = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(text.chars().count()),
+        )));
+        edit.store(ui.ctx(), id);
+    }
+}
+
 /// ScrollArea includes the frozen gutter in its viewport, but TextEdit does not
 /// know that it is covered. Reserve that width on the left of its reveal target.
 /// Only reveal on cursor/edit changes, so manual scrolling can leave it offscreen.
@@ -258,6 +296,7 @@ pub(crate) struct EditorState {
     pub(crate) syntax_cache: std::sync::Arc<std::sync::Mutex<crate::workspace_theme::SyntaxCache>>,
     pub(crate) line_ending: crate::line_endings::LineEnding,
     pub(crate) composing: bool,
+    pub(crate) typing_effects: crate::typing_effects::State,
     pub(crate) context_plugin: Option<crate::plugin_menu::Action>,
     pub(crate) block: Option<crate::block_select::Block>,
     pub(crate) block_action: Option<crate::block_select::Command>,
@@ -511,6 +550,7 @@ fn show_impl(
     }
     let bounds = ui.available_rect_before_wrap();
     let editor_id = egui::Id::new("draft_editor").with(file_id);
+    let typing_input = crate::typing_effects::input(ui.ctx(), editor_id, state.composing);
     // Block selection is only meaningful where one galley row is one document
     // line; soft-wrapped and Markdown-synchronised editors keep normal selection.
     let block_allowed = !state.tools.wrap && line_layout.is_none();
@@ -707,6 +747,7 @@ fn show_impl(
                     )));
                 edit.store(ui.ctx(), editor_id);
             }
+            select_all_input(ui, editor_id, text);
             crate::undo_settings::configure(ui.ctx(), editor_id, text);
             let previous = egui::TextEdit::load_state(ui.ctx(), editor_id)
                 .and_then(|edit| edit.cursor.char_range());
@@ -777,6 +818,8 @@ fn show_impl(
                 }
             }
             paint_unfocused_selection(ui, &mut output);
+            state.typing_effects.paint(ui, &output, &typing_input,
+                state.block.is_none() && !state.caret_active, rule_viewport.intersect(ui.clip_rect()));
             if let Some(render) = &tools.workspace {
                 render.paint_selected_text(ui, &output);
             } else {
@@ -1639,6 +1682,34 @@ mod tests {
         assert!(horizontal.bottom() < fitting.bottom());
         assert!((horizontal.right() - fitting.right()).abs() < 1.0);
         assert!(both.right() < fitting.right() && both.bottom() < fitting.bottom());
+    }
+
+    #[test]
+    fn menu_select_all_keeps_scrolled_viewport_for_regular_and_large_documents() {
+        for large in [false, true] {
+            for gutter_menu in [false, true] {
+                let source = "alpha beta gamma\n".repeat(if large { 20_000 } else { 300 });
+                let mut h = Harness::new(&source);
+                h.run(vec![]);
+                let geometry = egui::Id::new(("editor_scroll_geometry", 1u64));
+                let (id, _, _) = h.ctx.data(|d| d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(geometry)).unwrap();
+                let mut scroll = egui::scroll_area::State::load(&h.ctx, id).unwrap();
+                scroll.offset.y = 1200.0;
+                scroll.store(&h.ctx, id);
+                for _ in 0..10 { h.run(vec![]); }
+                let menu = if gutter_menu { h.open_menu(75) }
+                    else { h.open_body(egui::pos2(150.0, 150.0)) };
+                let before = egui::scroll_area::State::load(&h.ctx, id).unwrap().offset;
+                h.click_menu(menu, crate::tr(h.lang).select_all);
+                for _ in 0..10 { h.run(vec![]); }
+                let after = egui::scroll_area::State::load(&h.ctx, id).unwrap().offset;
+                assert!((after - before).length() < 0.5,
+                    "menu select-all moved viewport: large={large}, gutter={gutter_menu}, before={before:?}, after={after:?}");
+                let cursor = h.state.cursor.unwrap_or_default();
+                assert_eq!(cursor.primary.index.max(cursor.secondary.index), source.chars().count());
+                assert_eq!(cursor.primary.index.min(cursor.secondary.index), 0);
+            }
+        }
     }
 
     #[test]
