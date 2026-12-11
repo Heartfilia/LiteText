@@ -690,7 +690,7 @@ fn general_rows_share_one_uniform_gap() {
         "界面语言",
         "标签栏排布",
         "草稿首行作为标签标题",
-        "预览视图常驻",
+        "编辑器预览视图",
         "启动时恢复上次会话",
         "本地文件改动自动保存",
         "撤销步数",
@@ -712,7 +712,7 @@ fn general_rows_share_one_uniform_gap() {
 }
 
 #[test]
-fn general_page_toggles_preview_persistence_and_startup_restore() {
+fn general_page_toggles_draft_titles_and_startup_restore() {
     let ctx = egui::Context::default();
     crate::setup_fonts(&ctx);
     let mut app = LiteTextApp {
@@ -725,7 +725,6 @@ fn general_page_toggles_preview_persistence_and_startup_restore() {
     }
     for (id, next) in [
         ("settings_draft_first_line_titles", true),
-        ("settings_minimap_persistent", true),
         ("settings_restore_session", false),
     ] {
         let chip = ctx
@@ -742,10 +741,36 @@ fn general_page_toggles_preview_persistence_and_startup_restore() {
         click(&ctx, &mut app, &DARK, option.center());
         let actual = match id {
             "settings_draft_first_line_titles" => app.draft_first_line_titles,
-            "settings_minimap_persistent" => app.minimap_persistent,
             _ => app.restore_session_on_startup,
         };
         assert_eq!(actual, next, "{id} must switch to the picked value");
+    }
+}
+
+#[test]
+fn editor_preview_dropdown_selects_all_three_modes() {
+    for pal in [&DARK, &LIGHT] {
+        for lang in [Lang::ZhCn, Lang::En] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut app = LiteTextApp { lang, show_settings: true, ..Default::default() };
+            for _ in 0..3 { draw(&ctx, &mut app, pal, vec![]); }
+            let id = egui::Id::new("settings_minimap_mode");
+            for (mode, zh, en) in [
+                (crate::minimap::Mode::Persistent, "常驻", "Persistent"),
+                (crate::minimap::Mode::Off, "关闭", "Off"),
+                (crate::minimap::Mode::Dynamic, "动态", "Dynamic"),
+            ] {
+                let chip = ctx.data(|d| d.get_temp::<egui::Rect>(id.with("button_rect"))).unwrap();
+                click(&ctx, &mut app, pal, chip.center());
+                for _ in 0..3 { draw(&ctx, &mut app, pal, vec![]); }
+                let wanted = if lang == Lang::ZhCn { zh } else { en };
+                let option = ctx.data(|d| d.get_temp::<egui::Rect>(id.with(("option_rect", wanted)))).unwrap();
+                click(&ctx, &mut app, pal, option.center());
+                assert_eq!(app.minimap_mode, mode);
+                assert!(!ctx.memory(|m| m.is_popup_open(id)));
+            }
+        }
     }
 }
 
@@ -821,7 +846,7 @@ fn general_page_typing_effects_dropdown_toggles_both_ways() {
                 click(&ctx, &mut app, pal, option.center());
                 assert_eq!(app.typing_effects, enabled, "{lang:?}, dark {}", pal.dark);
                 assert!(!ctx.memory(|m| m.is_popup_open(id)));
-                assert!(!app.minimap_persistent);
+                assert_eq!(app.minimap_mode, crate::minimap::Mode::Dynamic);
                 assert!(app.restore_session_on_startup);
                 assert_eq!(app.auto_save_seconds, 0);
                 assert_eq!(app.undo_limit, 50);

@@ -29,8 +29,8 @@ struct Preferences {
     #[serde(default)]
     draft_first_line_titles: bool,
     undo_limit: usize,
-    #[serde(default)]
-    minimap_persistent: bool,
+    #[serde(default, alias = "minimap_persistent")]
+    minimap_mode: crate::minimap::Mode,
     #[serde(default = "restore_default")]
     restore_session_on_startup: bool,
     #[serde(default)]
@@ -72,7 +72,7 @@ impl Preferences {
             multiline_tabs: app.multiline_tabs,
             draft_first_line_titles: app.draft_first_line_titles,
             undo_limit: app.undo_limit.clamp(20, 500),
-            minimap_persistent: app.minimap_persistent,
+            minimap_mode: app.minimap_mode,
             restore_session_on_startup: app.restore_session_on_startup,
             auto_save_seconds: app.auto_save_seconds,
             typing_effects: app.typing_effects,
@@ -102,7 +102,7 @@ impl Preferences {
         app.multiline_tabs = self.multiline_tabs;
         app.draft_first_line_titles = self.draft_first_line_titles;
         app.undo_limit = self.undo_limit.clamp(20, 500);
-        app.minimap_persistent = self.minimap_persistent;
+        app.minimap_mode = self.minimap_mode;
         app.restore_session_on_startup = self.restore_session_on_startup;
         app.auto_save_seconds = self.auto_save_seconds;
         app.auto_save_state.clear();
@@ -360,18 +360,84 @@ mod tests {
     }
 
     #[test]
-    fn preview_persistence_defaults_to_auto_hide_and_round_trips() {
-        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+    fn preview_mode_migrates_legacy_booleans_and_missing_fields() {
+        use crate::minimap::Mode;
+
+        assert_eq!(LiteTextApp::default().minimap_mode, Mode::Dynamic);
+        for (source, expected) in [
+            (r#"{"minimap_persistent":true}"#, Mode::Persistent),
+            (r#"{"minimap_persistent":false}"#, Mode::Dynamic),
+            ("{}", Mode::Dynamic),
+        ] {
+            let prefs: Preferences = serde_json::from_str(source).unwrap();
+            let mut app = LiteTextApp {
+                minimap_mode: Mode::Off,
+                ..Default::default()
+            };
+            prefs.apply(&mut app);
+            assert_eq!(app.minimap_mode, expected, "preferences: {source}");
+
+            let restored: LiteTextApp = serde_json::from_str(source).unwrap();
+            assert_eq!(restored.minimap_mode, expected, "app state: {source}");
+        }
+    }
+
+    #[test]
+    fn preview_modes_save_and_restore_preferences_and_app_state() {
+        use crate::minimap::Mode;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("preferences.json");
         let mut app = LiteTextApp::default();
-        legacy.apply(&mut app);
-        assert!(!app.minimap_persistent);
-        for enabled in [true, false] {
-            app.minimap_persistent = enabled;
-            let bytes = serde_json::to_vec(&Preferences::capture(&app)).unwrap();
-            let prefs: Preferences = serde_json::from_slice(&bytes).unwrap();
-            let mut restored = LiteTextApp::default();
-            prefs.apply(&mut restored);
-            assert_eq!(restored.minimap_persistent, enabled);
+        app.preferences.path_override = Some(path.clone());
+        for (mode, name) in [
+            (Mode::Dynamic, "dynamic"),
+            (Mode::Persistent, "persistent"),
+            (Mode::Off, "off"),
+        ] {
+            app.minimap_mode = mode;
+            app.save_preferences(true).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved["minimap_mode"], name);
+            assert!(saved.get("minimap_persistent").is_none());
+
+            let mut restored = LiteTextApp {
+                minimap_mode: if mode == Mode::Off {
+                    Mode::Dynamic
+                } else {
+                    Mode::Off
+                },
+                ..Default::default()
+            };
+            restored.preferences.path_override = Some(path.clone());
+            restored.load_preferences().unwrap();
+            assert_eq!(restored.minimap_mode, mode);
+
+            let saved_app = serde_json::to_vec(&app).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&saved_app).unwrap();
+            assert_eq!(saved["minimap_mode"], name);
+            assert!(saved.get("minimap_persistent").is_none());
+            let restored: LiteTextApp = serde_json::from_slice(&saved_app).unwrap();
+            assert_eq!(restored.minimap_mode, mode);
+        }
+    }
+
+    #[test]
+    fn preview_mode_rejects_unknown_names_and_non_boolean_legacy_values() {
+        for source in [
+            r#"{"minimap_mode":"hidden"}"#,
+            r#"{"minimap_mode":1}"#,
+            r#"{"minimap_persistent":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Preferences>(source).is_err(),
+                "{source}"
+            );
+            assert!(
+                serde_json::from_str::<LiteTextApp>(source).is_err(),
+                "{source}"
+            );
         }
     }
 

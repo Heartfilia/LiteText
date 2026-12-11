@@ -1959,7 +1959,7 @@ pub(crate) fn show(
             .copied()
             .unwrap_or(0)
             .max(1);
-        state.minimap.narrow_trigger = tools.wrap;
+        state.minimap.scrollbar = crate::minimap::vertical_scrollbar(ui, &scroll_output);
         ui.ctx().data_mut(|d| {
             d.insert_temp(
                 egui::Id::new(("text_minimap", file_id)).with("persistent"),
@@ -2011,7 +2011,6 @@ pub(crate) fn show(
             },
         ) {
             let x = scroll_output.state.offset.x;
-            scroll_output.state = egui::scroll_area::State::default();
             scroll_output.state.offset = egui::vec2(x, y);
             scroll_output.state.store(ui.ctx(), scroll_output.id);
             ui.ctx().request_repaint();

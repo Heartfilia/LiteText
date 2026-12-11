@@ -181,6 +181,12 @@ pub(crate) fn minimap_pointer(
     file: u64,
     find_open: bool,
 ) -> bool {
+    let id = egui::Id::new(("text_minimap", file));
+    let visible = ui.ctx().data(|d| {
+        d.get_temp::<bool>(id.with("persistent")).unwrap_or(false)
+            || d.get_temp::<f32>(id.with("minimap_visibility")).unwrap_or(0.0) > 0.001
+    });
+    if !visible { return false; }
     let mut rect = egui::Rect::from_min_max(
         egui::pos2(viewport.right() - crate::minimap::WIDTH, viewport.top()),
         viewport.max,
@@ -1437,7 +1443,7 @@ fn show_impl(
                 .collect();
             state.minimap_rows_key = Some(rows_key);
         }
-        state.minimap.narrow_trigger = tools.wrap;
+        state.minimap.scrollbar = crate::minimap::vertical_scrollbar(ui, &scroll_output);
         ui.ctx().data_mut(|d| {
             d.insert_temp(
                 egui::Id::new(("text_minimap", file_id)).with("persistent"),
@@ -1458,7 +1464,8 @@ fn show_impl(
                 crate::minimap::MiniLine::from_glyphs(row, &galley.job, pal.text_main)
             },
         ) {
-            scroll_output.state = egui::scroll_area::State::default();
+            // Preserve scrollbar visibility/interaction while navigating: a
+            // fresh State makes the actual bar disappear during a held drag.
             scroll_output.state.offset = egui::vec2(viewport_offset.x, y);
             scroll_output.state.store(ui.ctx(), scroll_output.id);
             ui.ctx().request_repaint();

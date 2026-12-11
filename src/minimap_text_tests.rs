@@ -7,7 +7,11 @@ fn persistent_preview_reserves_the_wrap_width() {
         let ctx = egui::Context::default();
         setup_fonts(&ctx);
         let mut app = LiteTextApp {
-            minimap_persistent: persistent,
+            minimap_mode: if persistent {
+                minimap::Mode::Persistent
+            } else {
+                minimap::Mode::Dynamic
+            },
             ..Default::default()
         };
         app.new_document();
@@ -27,7 +31,7 @@ fn persistent_preview_reserves_the_wrap_width() {
                 },
                 |ctx| {
                     ctx.data_mut(|d| {
-                        d.insert_temp(egui::Id::new("preview_view_persistent"), persistent)
+                        d.insert_temp(egui::Id::new("editor_preview_mode"), app.minimap_mode)
                     });
                     egui::CentralPanel::default().show(ctx, |ui| {
                         draft_editor(ui, app.active_mut().unwrap(), &DARK, false, Lang::En);
@@ -60,7 +64,7 @@ fn persistent_preview_is_visible_without_pointer_and_setting_is_selectable() {
     let ctx = egui::Context::default();
     setup_fonts(&ctx);
     let mut app = LiteTextApp {
-        minimap_persistent: true,
+        minimap_mode: minimap::Mode::Persistent,
         ..Default::default()
     };
     app.new_document();
@@ -79,10 +83,7 @@ fn persistent_preview_is_visible_without_pointer_and_setting_is_selectable() {
             },
             |ctx| {
                 ctx.data_mut(|d| {
-                    d.insert_temp(
-                        egui::Id::new("preview_view_persistent"),
-                        app.minimap_persistent,
-                    )
+                    d.insert_temp(egui::Id::new("editor_preview_mode"), app.minimap_mode)
                 });
                 egui::CentralPanel::default().show(ctx, |ui| {
                     draft_editor(ui, app.active_mut().unwrap(), &DARK, false, Lang::ZhCn)
@@ -110,11 +111,190 @@ fn persistent_preview_is_visible_without_pointer_and_setting_is_selectable() {
         );
     }
     assert!(
-        ctx.data(|d| d.get_temp::<egui::Rect>(
-            egui::Id::new("settings_minimap_persistent").with("button_rect")
-        ))
-        .is_some()
+        ctx.data(|d| d
+            .get_temp::<egui::Rect>(egui::Id::new("settings_minimap_mode").with("button_rect")))
+            .is_some()
     );
+}
+
+#[test]
+fn off_preview_disables_hover_and_releases_wrap_space_in_both_editors() {
+    for large in [false, true] {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut app = LiteTextApp::default();
+        app.new_document();
+        let source = "wrapped content repeated across the line ".repeat(8) + "\n";
+        let source = source.repeat(if large { 5000 } else { 100 });
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some(source.clone());
+        file.editor_state.tools.wrap = true;
+        file.sync_draft();
+        let id = file.id;
+        let map = egui::Id::new(("text_minimap", id));
+        let mut frame = 0;
+        let mut draw = |app: &mut LiteTextApp, mode, events| {
+            frame += 1;
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("editor_preview_mode"), mode));
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 700.0),
+                    )),
+                    time: Some(frame as f64 * 0.1),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draft_editor(ui, app.active_mut().unwrap(), &DARK, false, Lang::En);
+                    });
+                },
+            )
+        };
+        for _ in 0..8 {
+            draw(&mut app, minimap::Mode::Persistent, vec![]);
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(1.0)
+        );
+        let rect = ctx
+            .data(|d| d.get_temp::<egui::Rect>(map.with("minimap_rect")))
+            .unwrap();
+        for _ in 0..8 {
+            draw(
+                &mut app,
+                minimap::Mode::Off,
+                vec![egui::Event::PointerMoved(
+                    rect.right_center() - egui::vec2(2.0, 0.0),
+                )],
+            );
+        }
+        assert!(!app.active().unwrap().editor_state.minimap_enabled);
+        assert!(!app.active().unwrap().editor_state.minimap_persistent);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(0.0)
+        );
+        assert!(
+            ctx.data(|d| d.get_temp::<egui::Rect>(map.with("minimap_rect")))
+                .is_none()
+        );
+        assert!(
+            ctx.data(|d| d.get_temp::<std::ops::Range<usize>>(map.with("minimap_sample_range")))
+                .is_none()
+        );
+        let geometry_key = egui::Id::new(("editor_content_geometry", id));
+        let off_size = ctx
+            .data(|d| d.get_temp::<(egui::Rect, egui::Vec2)>(geometry_key))
+            .unwrap()
+            .1;
+        for _ in 0..8 {
+            draw(
+                &mut app,
+                minimap::Mode::Dynamic,
+                vec![egui::Event::PointerGone],
+            );
+        }
+        let dynamic_size = ctx
+            .data(|d| d.get_temp::<(egui::Rect, egui::Vec2)>(geometry_key))
+            .unwrap()
+            .1;
+        assert_eq!(
+            off_size, dynamic_size,
+            "disabled preview must not reserve wrap space, large={large}"
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(0.0)
+        );
+        for _ in 0..8 {
+            draw(&mut app, minimap::Mode::Persistent, vec![]);
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(1.0)
+        );
+        assert_eq!(app.active().unwrap().editor_state.large.active, large);
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some(source.as_str())
+        );
+    }
+}
+
+#[test]
+fn dynamic_text_minimap_does_not_reveal_without_a_vertical_scrollbar() {
+    for large in [false, true] {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut app = LiteTextApp::default();
+        app.new_document();
+        // A horizontal scrollbar alone is not a dynamic-reveal trigger.
+        let original = "wide content ".repeat(150);
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some(original.clone());
+        file.sync_draft();
+        if large {
+            file.activate_large(&ctx);
+        }
+        let map = egui::Id::new(("text_minimap", file.id));
+        let mut frame = 0;
+        let mut draw = |app: &mut LiteTextApp, events| {
+            frame += 1;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    time: Some(frame as f64 * 0.05),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draft_editor(ui, app.active_mut().unwrap(), &DARK, false, Lang::En);
+                    });
+                },
+            );
+        };
+        for _ in 0..12 {
+            draw(&mut app, vec![]);
+        }
+        let rect = ctx
+            .data(|d| d.get_temp::<egui::Rect>(map.with("minimap_rect")))
+            .unwrap();
+        assert!(
+            ctx.data(|d| d.get_temp::<egui::Rect>(map.with("minimap_scrollbar")))
+                .is_none()
+        );
+        for pos in [
+            rect.center(),
+            rect.right_center(),
+            egui::pos2(790.0, rect.center().y),
+        ] {
+            for _ in 0..20 {
+                draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            }
+            assert_eq!(
+                ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+                Some(0.0),
+                "no vertical scrollbar means no reveal at {pos:?}, large={large}"
+            );
+            assert!(
+                ctx.data(|d| d.get_temp::<egui::Rect>(map.with("minimap_scrollbar")))
+                    .is_none()
+            );
+        }
+        assert_eq!(app.active().unwrap().editor_state.large.active, large);
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some(original.as_str())
+        );
+    }
 }
 
 #[test]
@@ -186,12 +366,48 @@ fn text_minimap_navigates_both_editors_without_touching_content_and_skips_markdo
             content_geometry.1.x > scroll_geometry.2.width(),
             "exercise a real horizontal scroll range, large={large}"
         );
+        let scrollbar = ctx
+            .data(|d| d.get_temp::<egui::Rect>(map.with("minimap_scrollbar")))
+            .expect("overflowing text has an actual vertical scrollbar");
+        for pos in [rect.center(), rect.right_center() - egui::vec2(2.0, 0.0)] {
+            assert!(!scrollbar.contains(pos));
+            for _ in 0..16 {
+                draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            }
+            assert_eq!(
+                ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+                Some(0.0),
+                "the old minimap hover region must not reveal the preview at {pos:?}, large={large}"
+            );
+        }
+        for _ in 0..5 {
+            draw(
+                &mut app,
+                vec![egui::Event::PointerMoved(scrollbar.center())],
+            );
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(0.0),
+            "scrollbar hover must dwell before revealing, large={large}"
+        );
+        for _ in 0..12 {
+            draw(
+                &mut app,
+                vec![egui::Event::PointerMoved(scrollbar.center())],
+            );
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(1.0)
+        );
         for _ in 0..16 {
             draw(&mut app, vec![egui::Event::PointerMoved(rect.center())]);
         }
         assert_eq!(
             ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
-            Some(1.0)
+            Some(1.0),
+            "an open minimap stays visible after leaving the scrollbar for its interior, large={large}"
         );
         assert_eq!(
             ctx.data(|d| d.get_temp::<egui::Rect>(map.with("minimap_rect"))),
@@ -273,6 +489,53 @@ fn text_minimap_navigates_both_editors_without_touching_content_and_skips_markdo
             app.active().unwrap().draft_text.as_deref(),
             Some(original.as_str())
         );
+        // Keep the primary button held much longer than the close delay,
+        // including outside the preview. Navigation must retain its capture.
+        let press = thumb.center();
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(press),
+                egui::Event::PointerButton {
+                    pos: press,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        for pos in [
+            rect.center(),
+            egui::pos2(rect.left() - 30.0, rect.top() - 20.0),
+        ] {
+            for _ in 0..24 {
+                draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+                assert_eq!(
+                    ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+                    Some(1.0),
+                    "held minimap drag must not expire, large={large}"
+                );
+            }
+        }
+        let release = egui::pos2(rect.left() - 30.0, rect.top() - 20.0);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: release,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        for _ in 0..8 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(1.0),
+            "close delay starts at release, not when drag leaves the preview"
+        );
+        draw(&mut app, vec![egui::Event::PointerMoved(rect.center())]);
         let before_leave_scroll = ctx
             .data(|d| {
                 d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(egui::Id::new((
@@ -282,12 +545,64 @@ fn text_minimap_navigates_both_editors_without_touching_content_and_skips_markdo
             })
             .unwrap();
         draw(&mut app, vec![egui::Event::PointerGone]);
+        for _ in 0..8 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(1.0),
+            "leaving both regions must keep the minimap open for the first 0.4s, large={large}"
+        );
+        // Re-entry near the deadline cancels closing, including the old deadline.
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(scrollbar.center())],
+        );
         for _ in 0..12 {
             draw(&mut app, vec![]);
         }
         assert_eq!(
             ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
-            Some(0.0)
+            Some(1.0),
+            "returning to the scrollbar cancels pending close, large={large}"
+        );
+        draw(&mut app, vec![egui::Event::PointerGone]);
+        for _ in 0..8 {
+            draw(&mut app, vec![]);
+        }
+        draw(&mut app, vec![egui::Event::PointerMoved(rect.center())]);
+        for _ in 0..12 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(1.0),
+            "returning to the open minimap also cancels pending close, large={large}"
+        );
+        draw(&mut app, vec![egui::Event::PointerGone]);
+        for _ in 0..8 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(1.0)
+        );
+        for _ in 0..4 {
+            draw(&mut app, vec![]);
+        }
+        assert!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility")))
+                .unwrap()
+                < 1.0,
+            "closing must have started by 0.6s outside both regions, large={large}"
+        );
+        for _ in 0..8 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<f32>(map.with("minimap_visibility"))),
+            Some(0.0),
+            "minimap closes after 0.5s outside both regions plus its fade, large={large}"
         );
         assert_eq!(
             ctx.data(

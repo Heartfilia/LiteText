@@ -655,9 +655,9 @@ struct LiteTextApp {
     undo_limit_input: Option<String>,
     #[serde(skip)]
     undo_limit_error: Option<String>,
-    /// Preview minimap behavior: false reveals on hover, true stays visible.
-    #[serde(default)]
-    minimap_persistent: bool,
+    /// Editor preview: hover-triggered, persistent, or completely disabled.
+    #[serde(default, alias = "minimap_persistent")]
+    minimap_mode: minimap::Mode,
     /// Restore the tabs of the previous session on launch. Disabling it opens a
     /// blank page and leaves the previous snapshot untouched.
     #[serde(default = "restore_session_default")]
@@ -859,7 +859,7 @@ impl Default for LiteTextApp {
             undo_limit: 50,
             undo_limit_input: None,
             undo_limit_error: None,
-            minimap_persistent: false,
+            minimap_mode: minimap::Mode::default(),
             restore_session_on_startup: true,
             auto_save_seconds: 0,
             auto_save_state: Default::default(),
@@ -2346,8 +2346,8 @@ impl eframe::App for LiteTextApp {
         });
         ctx.data_mut(|d| {
             d.insert_temp(
-                egui::Id::new("preview_view_persistent"),
-                self.minimap_persistent,
+                egui::Id::new("editor_preview_mode"),
+                self.minimap_mode,
             )
         });
         ctx.data_mut(|d| {
@@ -3978,12 +3978,17 @@ impl LiteTextApp {
                                 });
                                 settings_row(ui, |ui| {
                                     let zh = self.lang == Lang::ZhCn;
-                                    ui.label(RichText::new(if zh { "预览视图常驻" } else { "Persistent preview" }).size(13.0));
+                                    ui.label(RichText::new(if zh { "编辑器预览视图" } else { "Editor preview" }).size(13.0));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let options = vec![(if zh { "否" } else { "No" }.to_owned(), false), (if zh { "是" } else { "Yes" }.to_owned(), true)];
-                                        if let Some(value) = dropdown(ui, pal, egui::Id::new("settings_minimap_persistent"),
-                                            if self.minimap_persistent { options[1].0.clone() } else { options[0].0.clone() }, options, SETTINGS_SELECT_WIDTH) {
-                                            self.minimap_persistent = value; ui.ctx().request_repaint();
+                                        let options = vec![
+                                            (if zh { "动态" } else { "Dynamic" }.to_owned(), minimap::Mode::Dynamic),
+                                            (if zh { "常驻" } else { "Persistent" }.to_owned(), minimap::Mode::Persistent),
+                                            (if zh { "关闭" } else { "Off" }.to_owned(), minimap::Mode::Off),
+                                        ];
+                                        let selected = options.iter().find(|(_, mode)| *mode == self.minimap_mode).unwrap().0.clone();
+                                        if let Some(value) = dropdown(ui, pal, egui::Id::new("settings_minimap_mode"),
+                                            selected, options, SETTINGS_SELECT_WIDTH) {
+                                            self.minimap_mode = value; ui.ctx().request_repaint();
                                         }
                                     });
                                 });
@@ -5644,12 +5649,16 @@ fn welcome_screen(ui: &mut egui::Ui, app: &mut LiteTextApp, pal: &Palette) {
 }
 
 fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: bool, lang: Lang) {
-    file.editor_state.minimap_persistent = ui
+    let preview_mode = ui
         .ctx()
-        .data(|d| d.get_temp::<bool>(egui::Id::new("preview_view_persistent")))
-        .unwrap_or(false);
-    file.editor_state.minimap_enabled =
-        !markdown::is_markdown(file) || file.markdown_mode == markdown::Mode::Source;
+        .data(|d| d.get_temp::<minimap::Mode>(egui::Id::new("editor_preview_mode")))
+        .unwrap_or_default();
+    file.editor_state.minimap_persistent = preview_mode == minimap::Mode::Persistent;
+    file.editor_state.minimap_enabled = preview_mode != minimap::Mode::Off
+        && (!markdown::is_markdown(file) || file.markdown_mode == markdown::Mode::Source);
+    if !file.editor_state.minimap_enabled {
+        file.editor_state.minimap.hide(ui.ctx(), egui::Id::new(("text_minimap", file.id)));
+    }
     if let Some(render) = &file.editor_state.tools.workspace {
         ui.painter().rect_filled(
             ui.available_rect_before_wrap(),
@@ -5989,9 +5998,19 @@ fn hex_view(
     );
 
     let total_rows = file.bytes.len().div_ceil(HEX_BYTES_PER_ROW);
-    let minimap_enabled =
-        !markdown::is_markdown(file) || file.markdown_mode == markdown::Mode::Source;
+    let preview_mode = ui.ctx()
+        .data(|d| d.get_temp::<minimap::Mode>(egui::Id::new("editor_preview_mode")))
+        .unwrap_or_default();
+    let minimap_enabled = preview_mode != minimap::Mode::Off
+        && (!markdown::is_markdown(file) || file.markdown_mode == markdown::Mode::Source);
     let minimap_id = ui.make_persistent_id(("hex_minimap", file.id));
+    if !minimap_enabled {
+        let cache_id = minimap_id.with("cache");
+        if let Some(mut preview) = ui.ctx().data_mut(|d| d.remove_temp::<minimap::Preview>(cache_id)) {
+            preview.hide(ui.ctx(), minimap_id);
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, preview));
+        }
+    }
     // The overview is navigation only: even its first-frame press must not
     // accidentally select a byte in the rows painted underneath its Area.
     let selection_before = *selection;
@@ -6250,10 +6269,8 @@ fn hex_view(
                 if previous_revision != Some(revision) {
                     preview.invalidate();
                 }
-                let persistent = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<bool>(egui::Id::new("preview_view_persistent")))
-                    .unwrap_or(false);
+                preview.scrollbar = minimap::vertical_scrollbar(ui, &scroll_output);
+                let persistent = preview_mode == minimap::Mode::Persistent;
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(minimap_id.with("persistent"), persistent));
                 let requested_y = preview.show(
@@ -6293,13 +6310,14 @@ fn hex_view(
                         && (input.pointer.primary_down()
                             || input.pointer.button_released(egui::PointerButton::Primary))
                 });
-                if overlay_press {
+                let overlay_visible = ui.ctx().data(|d| d.get_temp::<f32>(minimap_id.with("minimap_visibility"))).unwrap_or(0.0) > 0.001;
+                if overlay_press && overlay_visible {
                     *selection = selection_before;
                     *drag_anchor = None;
                 }
                 if let Some(offset) = requested_y {
-                    let mut state = egui::scroll_area::State::default();
-                    state.offset = egui::vec2(scroll_output.state.offset.x, offset);
+                    let mut state = scroll_output.state;
+                    state.offset = egui::vec2(state.offset.x, offset);
                     state.store(ui.ctx(), scroll_output.id);
                     ui.ctx().request_repaint();
                 }

@@ -3,6 +3,54 @@
 use crate::Palette;
 use eframe::egui::{self, Color32, Id, Pos2, Rect, Sense, Stroke, Vec2};
 
+/// Preview visibility, including compatibility with the former persistent flag.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Dynamic,
+    Persistent,
+    Off,
+}
+
+impl<'de> serde::Deserialize<'de> for Mode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ModeVisitor;
+
+        impl serde::de::Visitor<'_> for ModeVisitor {
+            type Value = Mode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("dynamic, persistent, off, or a legacy boolean")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(if value { Mode::Persistent } else { Mode::Dynamic })
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "dynamic" => Ok(Mode::Dynamic),
+                    "persistent" => Ok(Mode::Persistent),
+                    "off" => Ok(Mode::Off),
+                    _ => Err(E::unknown_variant(value, &["dynamic", "persistent", "off"])),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(ModeVisitor)
+    }
+}
+
 pub const WIDTH: f32 = 84.0;
 const MAX_ROWS: usize = 140;
 const MINI_FONT_SIZE: f32 = 4.0;
@@ -78,14 +126,43 @@ impl MiniLine {
 #[derive(Clone, Default)]
 pub struct Preview {
     cache: Vec<MiniLine>,
-    /// Soft-wrapped editors only reveal from the outermost strip so text near
-    /// the wrap edge stays clickable.
-    pub(crate) narrow_trigger: bool,
+    /// Actual vertical scrollbar hit rectangle from the owning ScrollArea.
+    pub(crate) scrollbar: Option<Rect>,
+    dynamic_open: bool,
     cache_key: Option<(Id, usize, usize, usize)>,
     grab_offset: Option<f32>,
 }
 
+/// Read egui's actual scrollbar widget instead of guessing a strip near the
+/// editor edge. Checking overflow also rejects the previous frame's stale bar.
+pub(crate) fn vertical_scrollbar<R>(
+    ui: &egui::Ui,
+    output: &egui::scroll_area::ScrollAreaOutput<R>,
+) -> Option<Rect> {
+    (output.content_size.y > output.inner_rect.height() + 1.0)
+        .then(|| ui.ctx().read_response(output.id.with(1_usize)))
+        .flatten()
+        .map(|response| response.rect.intersect(ui.clip_rect()))
+        .filter(|rect| rect.is_positive())
+}
+
 impl Preview {
+    /// Disable immediately, including any previous drag, hover dwell and reveal.
+    pub(crate) fn hide(&mut self, ctx: &egui::Context, id: Id) {
+        self.grab_offset = None;
+        self.dynamic_open = false;
+        ctx.animate_bool_with_time(id.with("minimap_reveal"), false, 0.0);
+        ctx.data_mut(|data| {
+            data.insert_temp(id.with("minimap_visibility"), 0.0_f32);
+            data.remove::<f64>(id.with("minimap_dwell"));
+            data.remove::<f64>(id.with("minimap_leave"));
+            data.remove::<Rect>(id.with("minimap_scrollbar"));
+            data.remove::<Rect>(id.with("minimap_rect"));
+            data.remove::<Rect>(id.with("minimap_thumb"));
+            data.remove::<std::ops::Range<usize>>(id.with("minimap_sample_range"));
+        });
+    }
+
     /// Call after source text changes (including same-line-count edits).
     pub fn invalidate(&mut self) {
         self.cache_key = None;
@@ -149,53 +226,70 @@ impl Preview {
             .ctx()
             .data(|d| d.get_temp::<bool>(id.with("persistent")))
             .unwrap_or(false);
-        let (trigger_left, trigger_right) = if self.narrow_trigger {
-            (rect.right() - 10.0, rect.right() + 12.0)
-        } else {
-            (rect.left() - 18.0, rect.right() + 18.0)
-        };
-        let hover_in = ui.input(|input| {
-            input.pointer.hover_pos().is_some_and(|pos| {
-                pos.x >= trigger_left
-                    && pos.x <= trigger_right
-                    && pos.y >= rect.top()
-                    && pos.y <= rect.bottom()
-            })
+        let scrollbar = self.scrollbar.filter(|_| content_height > viewport_height + 1.0);
+        ui.ctx().data_mut(|data| {
+            data.remove::<Rect>(id.with("minimap_scrollbar"));
+            if let Some(bar) = scrollbar {
+                data.insert_temp(id.with("minimap_scrollbar"), bar);
+            }
         });
+        let pointer = ui.input(|input| input.pointer.hover_pos());
+        let on_bar = pointer.is_some_and(|pos| scrollbar.is_some_and(|bar| bar.contains(pos)))
+            && scrollbar.is_some_and(|bar| ui.rect_contains_pointer(bar));
+        let in_preview = pointer.is_some_and(|pos| rect.contains(pos));
         let now = ui.input(|input| input.time);
         let dwell_key = id.with("minimap_dwell");
-        let dwell_ok = if !hover_in || persistent {
-            if !hover_in {
-                ui.ctx().data_mut(|data| data.remove::<f64>(dwell_key));
-            }
-            persistent
-        } else {
-            let start = ui.ctx().data(|data| data.get_temp::<f64>(dwell_key));
-            match start {
-                Some(start) if now - start >= 0.35 => true,
-                Some(start) => {
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_secs_f64(
-                            (0.35 - (now - start)).max(0.01),
-                        ));
-                    false
-                }
-                None => {
-                    ui.ctx().data_mut(|data| data.insert_temp(dwell_key, now));
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(350));
-                    false
-                }
-            }
-        };
-        // Dragging a selection or clicking text must never raise the overlay.
+        let leave_key = id.with("minimap_leave");
+        // A selection or a scrollbar drag must not raise a previously hidden
+        // overlay. Once open, minimap drags retain capture outside its bounds.
         let selecting = ui.input(|input| input.pointer.any_down());
         let dragging = self.grab_offset.is_some() && ui.input(|input| input.pointer.primary_down());
-        let pointer_near = persistent || (dwell_ok && !selecting) || dragging;
+        if dragging && !persistent {
+            // Capture wins over temporary scrollbar/layout changes. Only a
+            // primary-button release may start the leave timer again.
+            self.dynamic_open = true;
+            ui.ctx().data_mut(|data| {
+                data.remove::<f64>(dwell_key);
+                data.remove::<f64>(leave_key);
+            });
+        } else if persistent || scrollbar.is_none() {
+            self.dynamic_open = false;
+            ui.ctx().data_mut(|data| {
+                data.remove::<f64>(dwell_key);
+                data.remove::<f64>(leave_key);
+            });
+            if !persistent { self.grab_offset = None; }
+        } else if self.dynamic_open {
+            if on_bar || in_preview || dragging {
+                ui.ctx().data_mut(|data| data.remove::<f64>(leave_key));
+            } else {
+                let left_at = ui.ctx().data(|data| data.get_temp::<f64>(leave_key)).unwrap_or(now);
+                ui.ctx().data_mut(|data| data.insert_temp(leave_key, left_at));
+                if now - left_at >= 0.5 {
+                    self.dynamic_open = false;
+                    ui.ctx().data_mut(|data| data.remove::<f64>(dwell_key));
+                } else {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+                        (0.5 - (now - left_at)).max(0.001),
+                    ));
+                }
+            }
+        } else if on_bar && !selecting {
+            let start = ui.ctx().data(|data| data.get_temp::<f64>(dwell_key)).unwrap_or(now);
+            ui.ctx().data_mut(|data| data.insert_temp(dwell_key, start));
+            if now - start >= 0.35 {
+                self.dynamic_open = true;
+                ui.ctx().data_mut(|data| data.remove::<f64>(leave_key));
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+                    (0.35 - (now - start)).max(0.001),
+                ));
+            }
+        } else {
+            ui.ctx().data_mut(|data| data.remove::<f64>(dwell_key));
+        }
         let progress = ui.ctx().animate_bool_with_time(
-            id.with("minimap_reveal"),
-            pointer_near || dragging,
-            0.18,
+            id.with("minimap_reveal"), persistent || self.dynamic_open, 0.18,
         );
         ui.ctx()
             .data_mut(|data| data.insert_temp(id.with("minimap_visibility"), progress));
@@ -674,6 +768,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    preview.scrollbar = Some(scrollbar_rect());
                     result = preview.show(
                         ui,
                         Id::new("test"),
@@ -705,12 +800,16 @@ mod tests {
                 ctx,
                 preview,
                 400.0,
-                vec![egui::Event::PointerMoved(rect().center())],
+                vec![egui::Event::PointerMoved(scrollbar_rect().center())],
                 count,
                 samples,
             );
         }
         assert_eq!(visibility(ctx), 1.0);
+    }
+
+    fn scrollbar_rect() -> Rect {
+        Rect::from_min_max(Pos2::new(rect().right(), rect().top()), Pos2::new(rect().right() + 10.0, rect().bottom()))
     }
 
     fn visibility(ctx: &egui::Context) -> f32 {
@@ -838,6 +937,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
+                        preview.scrollbar = Some(scrollbar_rect());
                         target = preview.show(
                             ui,
                             id,
@@ -879,7 +979,7 @@ mod tests {
         // Real egui pointer capture: retain the grab offset and map the whole
         // track, including positions beyond its boundaries, to global scroll.
         for _ in 0..16 {
-            run(0.0, vec![egui::Event::PointerMoved(rect().center())]);
+            run(0.0, vec![egui::Event::PointerMoved(scrollbar_rect().center())]);
         }
         let pos = Pos2::new(240.0, rect().top() + 7.0);
         assert_eq!(run(0.0, button(pos, true)).0, Some(0.0));
@@ -943,7 +1043,7 @@ mod tests {
                 &ctx,
                 &mut preview,
                 400.0,
-                vec![egui::Event::PointerMoved(rect().center())],
+                vec![egui::Event::PointerMoved(scrollbar_rect().center())],
                 1000,
                 &mut samples,
             );
@@ -958,7 +1058,7 @@ mod tests {
                 &ctx,
                 &mut preview,
                 400.0,
-                vec![egui::Event::PointerMoved(rect().center())],
+                vec![egui::Event::PointerMoved(scrollbar_rect().center())],
                 1000,
                 &mut samples,
             );
@@ -1026,8 +1126,8 @@ mod tests {
             &mut samples,
         );
         frame(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples);
-        assert!(visibility(&ctx) > 0.0 && visibility(&ctx) < 1.0);
-        for _ in 0..8 {
+        assert_eq!(visibility(&ctx), 1.0, "leaving keeps preview open for 0.5 seconds");
+        for _ in 0..16 {
             frame(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples);
         }
         let (_, hidden) = frame_output(&ctx, &mut preview, 400.0, vec![], 1000, &mut samples);
@@ -1070,7 +1170,7 @@ mod tests {
             4000,
             &mut samples,
         );
-        for _ in 0..8 {
+        for _ in 0..16 {
             frame(&ctx, &mut preview, 400.0, vec![], 4000, &mut samples);
         }
         assert_eq!(visibility(&ctx), 0.0);
@@ -1103,7 +1203,7 @@ mod tests {
             4000,
             &mut samples,
         );
-        for _ in 0..8 {
+        for _ in 0..16 {
             frame(&ctx, &mut preview, 400.0, vec![], 4000, &mut samples);
         }
         assert_eq!(visibility(&ctx), 0.0);
