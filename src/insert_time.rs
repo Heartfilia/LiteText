@@ -43,8 +43,7 @@ pub(crate) struct Parts {
     pub second: u32,
 }
 
-pub(crate) fn now() -> Parts {
-    let now = chrono::Local::now();
+fn parts(now: chrono::DateTime<chrono::FixedOffset>) -> Parts {
     Parts {
         year: now.year(),
         month: now.month(),
@@ -80,12 +79,14 @@ impl Template {
 
     /// The stamp for this template at the current local time.
     fn stamp(self) -> String {
+        self.stamp_at(chrono::Local::now().fixed_offset())
+    }
+
+    fn stamp_at(self, now: chrono::DateTime<chrono::FixedOffset>) -> String {
         match self {
-            Template::Pattern(pattern) => expand(pattern, &now()),
-            Template::Iso => {
-                chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            }
-            Template::Unix => chrono::Local::now().timestamp().to_string(),
+            Template::Pattern(pattern) => expand(pattern, &parts(now)),
+            Template::Iso => now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            Template::Unix => now.timestamp().to_string(),
         }
     }
 }
@@ -157,31 +158,27 @@ mod tests {
 
     #[test]
     fn iso_stamps_use_the_local_offset_at_second_precision() {
-        let stamp = Template::Iso.stamp();
-        let shape: String = stamp
-            .chars()
-            .map(|c| if c.is_ascii_digit() { '0' } else { c })
-            .collect();
-        // `to_rfc3339_opts(.., use_z = true)` prints `Z` in UTC, an explicit
-        // `+hh:mm`/`-hh:mm` offset anywhere else.
-        if stamp.ends_with('Z') {
-            assert_eq!(shape, "0000-00-00T00:00:00Z");
-        } else {
-            assert_eq!(shape, "0000-00-00T00:00:00+00:00");
+        for offset in ["Z", "+08:00", "-08:00", "-03:30", "+05:45"] {
+            let input = format!("2026-12-31T23:59:59.999{offset}");
+            let now = chrono::DateTime::parse_from_rfc3339(&input).unwrap();
+            assert_eq!(
+                Template::Iso.stamp_at(now),
+                format!("2026-12-31T23:59:59{offset}")
+            );
         }
+        // Check the actual menu path against the local offset at that instant.
+        let stamp = Template::Iso.stamp();
+        let parsed = chrono::DateTime::parse_from_rfc3339(&stamp).unwrap();
+        assert_eq!(
+            parsed.offset(),
+            parsed.with_timezone(&chrono::Local).offset()
+        );
     }
 
     #[test]
     fn unix_stamps_are_whole_seconds() {
-        let stamp = Template::Unix.stamp();
-        let expected = chrono::Local::now().timestamp().to_string();
-        assert_eq!(stamp, expected);
-        assert!(stamp.chars().all(|c| c.is_ascii_digit()));
-        assert_eq!(
-            stamp.len(),
-            10,
-            "seconds since the epoch are 10 digits until 2286"
-        );
+        let now = chrono::DateTime::parse_from_rfc3339("2024-01-01T08:00:00.999+08:00").unwrap();
+        assert_eq!(Template::Unix.stamp_at(now), "1704067200");
     }
 
     #[test]
@@ -192,7 +189,7 @@ mod tests {
                 // Computed stamps have their own shape tests.
                 Template::Iso | Template::Unix => continue,
             };
-            let stamp = expand(pattern, &now());
+            let stamp = template.stamp();
             let shape: String = stamp
                 .chars()
                 .map(|c| if c.is_ascii_digit() { '0' } else { c })

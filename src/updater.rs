@@ -2579,6 +2579,7 @@ mod tests {
     #[test]
     fn package_formats_match_release_artifacts_and_legacy_zips_are_accepted() {
         assert_eq!(package_name("macos", "arm64"), "LiteText-macos-arm64.dmg");
+        assert_eq!(package_name("macos", "x64"), "LiteText-macos-x64.dmg");
         assert_eq!(package_name("windows", "x64"), "LiteText-windows-x64.exe");
         assert_eq!(package_name("linux", "x64"), "LiteText-linux-x64.zip");
         let preferred = asset_name().unwrap();
@@ -2659,7 +2660,12 @@ mod tests {
         );
         let stage = temp.path().join("stage");
         fs::create_dir(&stage).unwrap();
-        let staged = stage_package(&package, "LiteText-macos-arm64.dmg", &stage).unwrap();
+        let name = asset_name().unwrap();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(name, "LiteText-macos-x64.dmg");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(name, "LiteText-macos-arm64.dmg");
+        let staged = stage_package(&package, &name, &stage).unwrap();
         assert!(binary_in(&staged).is_file());
         assert!(!stage.join("Applications").exists());
         assert!(!stage.join("安装后打开失败查看.txt").exists());

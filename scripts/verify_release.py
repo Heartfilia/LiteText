@@ -8,6 +8,7 @@ import pathlib
 
 EXPECTED_PLATFORMS = {
     ("macos", "arm64"): ("aarch64-apple-darwin", "dmg"),
+    ("macos", "x64"): ("x86_64-apple-darwin", "dmg"),
     ("linux", "x64"): ("x86_64-unknown-linux-gnu", "zip"),
     ("windows", "x64"): ("x86_64-pc-windows-msvc", "exe"),
     ("windows", "arm64"): ("aarch64-pc-windows-msvc", "exe"),

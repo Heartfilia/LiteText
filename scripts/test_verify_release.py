@@ -35,10 +35,19 @@ class VerifyReleaseTest(unittest.TestCase):
 
     def test_matching_release_passes(self):
         self.assertEqual({p.name for p in self.verify()}, {
-            "LiteText-macos-arm64.dmg", "LiteText-linux-x64.zip",
+            "LiteText-macos-arm64.dmg", "LiteText-macos-x64.dmg", "LiteText-linux-x64.zip",
             "LiteText-windows-x64.exe", "LiteText-windows-arm64.exe",
             "LiteText-Setup-x64.exe", "LiteText-Setup-arm64.exe",
         })
+
+    def test_intel_mac_metadata_cannot_use_apple_silicon_target(self):
+        info = self.directory / "build-info-macos-x64.json"
+        metadata = json.loads(info.read_text(encoding="utf-8"))
+        self.assertEqual(metadata["target"], "x86_64-apple-darwin")
+        metadata["target"] = "aarch64-apple-darwin"
+        info.write_text(json.dumps(metadata), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "build-info-macos-x64.json: target mismatch"):
+            self.verify()
 
     def test_installer_hash_mismatch_rejected(self):
         (self.directory / "LiteText-Setup-arm64.exe").write_bytes(b"different setup")

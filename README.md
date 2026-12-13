@@ -36,18 +36,19 @@ LiteText 使用 Rust + egui 构建，不依赖 WebView，面向日志查看、�
 | 平台 | 产物 | 安装方式 |
 | --- | --- | --- |
 | macOS Apple Silicon（M 系列） | `LiteText-macos-arm64.dmg` | 将 App 拖入 Applications |
+| macOS Intel（x64） | `LiteText-macos-x64.dmg` | 将 App 拖入 Applications |
 | Windows x64 | `LiteText-Setup-x64.exe`（推荐）或 `LiteText-windows-x64.exe` | 当前用户安装版或单文件便携版 |
 | Windows ARM64 | `LiteText-Setup-arm64.exe`（推荐）或 `LiteText-windows-arm64.exe` | 当前用户安装版或单文件便携版 |
 | Linux x64 | `LiteText-linux-x64.zip` | 解压后运行，需要图形桌面 |
 
-较早的 Windows Release 只有 x64 便携版，请以实际附件为准。目前不提供 macOS Intel／x64、Linux ARM、deb／rpm／AppImage 安装包。名称带 `beta`／`rc` 的版本属于预发布版本。
+较早的 Release 可能没有 Intel Mac 版，Windows 也可能只有 x64 便携版，请以实际附件为准。目前不提供 Linux ARM、deb／rpm／AppImage 安装包。名称带 `beta`／`rc` 的版本属于预发布版本。
 
 ### 校验下载文件
 
 每个 Release 附带 `SHA256SUMS`。下载后计算 SHA-256，与**同一版本**清单中的对应项比较：
 
 ```sh
-# macOS
+# macOS（Intel 版将 arm64 换为 x64）
 shasum -a 256 LiteText-macos-arm64.dmg
 
 # Linux
@@ -62,7 +63,9 @@ Get-FileHash .\LiteText-Setup-x64.exe -Algorithm SHA256
 
 哈希校验用于检查完整性，**不等于独立的发布者签名**。请确认文件和清单均来自可信的本项目 Release；校验不一致时重新下载，不要继续安装。
 
-### macOS（Apple Silicon）
+### macOS（Apple Silicon 和 Intel）
+
+在苹果菜单 →「关于本机」中查看：芯片为 Apple M 系列选 `arm64`，处理器为 Intel 选 `x64`。应用内更新会自动匹配当前程序的架构。
 
 1. 打开下载的 DMG。
 2. 将 **LiteText.app** 拖到 **Applications（应用程序）** 文件夹。

@@ -18,10 +18,11 @@ class PackageReleaseTest(unittest.TestCase):
 
     def test_only_platform_artifact_is_generated(self):
         script = pathlib.Path(__file__).with_name("package_release.py").resolve()
-        for platform, arch, extension in [("macos", "arm64", "dmg"), ("windows", "x64", "exe"),
-                                          ("windows", "arm64", "exe"), ("linux", "x64", "zip")]:
+        for platform, arch, extension in [("macos", "arm64", "dmg"), ("macos", "x64", "dmg"),
+                                          ("windows", "x64", "exe"), ("windows", "arm64", "exe"),
+                                          ("linux", "x64", "zip")]:
             tag = "v1.2.3-beta.1+Build.42"
-            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(platform=platform, arch=arch), tempfile.TemporaryDirectory() as directory:
                 previous = pathlib.Path.cwd()
                 try:
                     os.chdir(directory)
