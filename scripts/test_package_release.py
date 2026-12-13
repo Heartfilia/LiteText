@@ -18,7 +18,9 @@ class PackageReleaseTest(unittest.TestCase):
 
     def test_only_platform_artifact_is_generated(self):
         script = pathlib.Path(__file__).with_name("package_release.py").resolve()
-        for platform, arch, extension in [("macos", "arm64", "dmg"), ("windows", "x64", "exe"), ("linux", "x64", "zip")]:
+        for platform, arch, extension in [("macos", "arm64", "dmg"), ("windows", "x64", "exe"),
+                                          ("windows", "arm64", "exe"), ("linux", "x64", "zip")]:
+            tag = "v1.2.3-beta.1+Build.42"
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
                 previous = pathlib.Path.cwd()
                 try:
@@ -30,6 +32,19 @@ class PackageReleaseTest(unittest.TestCase):
                     pathlib.Path("assets/app-icon.icns").write_bytes(b"icon")
 
                     def command(args, **kwargs):
+                        self.assertTrue(kwargs["check"])
+                        if args[0] == "rustc":
+                            self.assertEqual(args[1:8], ["--edition", "2024", "-O", "--target", "test-target", "windows/launcher.rs", "-o"])
+                            pathlib.Path(args[8]).write_bytes(b"launcher")
+                        if args[-1] == "scripts/windows_setup.iss":
+                            self.assertIn(f"/DReleaseTag={tag}", args)
+                            self.assertIn("/DCoreVersion=1.2.3", args)
+                            self.assertIn(f"/DPackageArch={arch}", args)
+                            self.assertIn("/DArchitecture=" + ("arm64" if arch == "arm64" else "x64compatible"), args)
+                            staging = pathlib.Path("dist", f"stage-windows-{arch}")
+                            self.assertEqual((staging / "LiteText.exe").read_bytes(), b"launcher")
+                            self.assertEqual((staging / ".litetext-version").read_bytes(), tag.encode())
+                            pathlib.Path("dist", f"LiteText-Setup-{arch}.exe").write_bytes(b"setup")
                         if args[0] == "hdiutil":
                             staging = pathlib.Path(args[args.index("-srcfolder") + 1])
                             notice = staging / "安装后打开失败查看.txt"
@@ -41,15 +56,20 @@ class PackageReleaseTest(unittest.TestCase):
                             self.assertEqual(set(p.name for p in staging.iterdir()), {"LiteText.app", notice.name})
                             pathlib.Path(args[-1]).write_bytes(b"dmg")
 
-                    with patch.dict(os.environ, {"LITETEXT_VERSION": "v1.2.3-beta.1", "LITETEXT_COMMIT": "a" * 40}), patch("sys.argv", [str(script), "--os", platform, "--arch", arch, "--target", "test-target"]), patch("subprocess.run", side_effect=command), patch("os.symlink"):
+                    with patch.dict(os.environ, {"LITETEXT_VERSION": tag, "LITETEXT_COMMIT": "a" * 40}), patch("sys.argv", [str(script), "--os", platform, "--arch", arch, "--target", "test-target"]), patch("subprocess.run", side_effect=command), patch("os.symlink"):
                         runpy.run_path(str(script), run_name="__main__")
-                    artifacts = [p.name for p in pathlib.Path("dist").iterdir() if p.is_file()]
+                    artifacts = {p.name for p in pathlib.Path("dist").iterdir() if p.is_file()}
                     expected = f"LiteText-{platform}-{arch}.{extension}"
                     metadata_name = f"build-info-{platform}-{arch}.json"
-                    self.assertEqual(set(artifacts), {expected, metadata_name})
                     metadata = json.loads(pathlib.Path("dist", metadata_name).read_text(encoding="utf-8"))
+                    if platform == "windows":
+                        installer = f"LiteText-Setup-{arch}.exe"
+                        artifacts.remove(installer)
+                        self.assertEqual(metadata.pop("installer"), installer)
+                        self.assertEqual(metadata.pop("installer_sha256"), hashlib.sha256(b"setup").hexdigest())
+                    self.assertEqual(artifacts, {expected, metadata_name})
                     self.assertEqual(metadata, {
-                        "version": "v1.2.3-beta.1", "tag": "v1.2.3-beta.1", "commit": "a" * 40,
+                        "version": tag, "tag": tag, "commit": "a" * 40,
                         "os": platform, "arch": arch, "target": "test-target", "artifact": expected,
                         "sha256": hashlib.sha256(pathlib.Path("dist", expected).read_bytes()).hexdigest(),
                     })

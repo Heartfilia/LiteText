@@ -10,6 +10,7 @@ EXPECTED_PLATFORMS = {
     ("macos", "arm64"): ("aarch64-apple-darwin", "dmg"),
     ("linux", "x64"): ("x86_64-unknown-linux-gnu", "zip"),
     ("windows", "x64"): ("x86_64-pc-windows-msvc", "exe"),
+    ("windows", "arm64"): ("aarch64-pc-windows-msvc", "exe"),
 }
 
 
@@ -32,12 +33,19 @@ def verify_release(directory, version, commit):
         for key, value in expected.items():
             if metadata.get(key) != value:
                 raise ValueError(f"{metadata_path.name}: {key} mismatch")
-        artifact = directory / name
-        if not artifact.is_file():
-            raise ValueError(f"Missing platform artifact: {name}")
-        if hashlib.sha256(artifact.read_bytes()).hexdigest() != metadata.get("sha256"):
-            raise ValueError(f"{name}: sha256 mismatch")
-        artifacts.append(artifact)
+        packages = [(name, "sha256")]
+        if os_name == "windows":
+            installer = f"LiteText-Setup-{arch}.exe"
+            if metadata.get("installer") != installer:
+                raise ValueError(f"{metadata_path.name}: installer mismatch")
+            packages.append((installer, "installer_sha256"))
+        for filename, digest_key in packages:
+            artifact = directory / filename
+            if not artifact.is_file():
+                raise ValueError(f"Missing platform artifact: {filename}")
+            if hashlib.sha256(artifact.read_bytes()).hexdigest() != metadata.get(digest_key):
+                raise ValueError(f"{filename}: sha256 mismatch")
+            artifacts.append(artifact)
     actual_metadata = {path.name for path in directory.glob("build-info-*.json")}
     if actual_metadata != expected_metadata:
         raise ValueError("Unexpected platform metadata")

@@ -12,13 +12,38 @@ import subprocess
 import zipfile
 from macos_documents import document_types
 
+
+def build_windows_setup(portable, staging, arch, target, tag):
+    # The launcher is intentionally independent of Cargo and the editor crates.
+    launcher = staging / "LiteText.exe"
+    resource = staging / "launcher.res"
+    rc = staging / "launcher.rc"
+    rc.write_text('1 ICON "assets/app-icon.ico"\n', encoding="ascii")
+    subprocess.run([os.getenv("LITETEXT_RC", "rc.exe"), "/nologo", "/fo", str(resource), str(rc)], check=True)
+    subprocess.run(["rustc", "--edition", "2024", "-O", "--target", target, "windows/launcher.rs",
+                    "-o", str(launcher), "-C", f"link-arg={resource.resolve()}"], check=True)
+    (staging / ".litetext-version").write_bytes(tag.encode("ascii"))
+    core = re.split(r"[-+]", tag.removeprefix("v"))[0]
+    architecture = {"x64": "x64compatible", "arm64": "arm64"}[arch]
+    messages = os.getenv("LITETEXT_CHINESE_ISL", r"compiler:Languages\ChineseSimplified.isl")
+    subprocess.run([
+        os.getenv("LITETEXT_ISCC", "ISCC.exe"), f"/O{portable.parent.resolve()}",
+        f"/DStage={staging.resolve()}", f"/DPortable={portable.resolve()}",
+        f"/DReleaseTag={tag}", f"/DCoreVersion={core}", f"/DChineseMessages={messages}",
+        f"/DArchitecture={architecture}", f"/DPackageArch={arch}", "scripts/windows_setup.iss",
+    ], check=True)
+    return portable.parent / f"LiteText-Setup-{arch}.exe"
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--os", choices=["macos", "linux", "windows"], required=True)
 parser.add_argument("--arch", choices=["arm64", "x64"], required=True)
 parser.add_argument("--target", required=True)
+parser.add_argument("--profile", choices=["debug", "release"], default="release")
 args = parser.parse_args()
 tag = os.environ.get("LITETEXT_VERSION", "")
-if not re.fullmatch(r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", tag):
+identifier = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+if len(tag) > 240 or not re.fullmatch(rf"v?[0-9]+\.[0-9]+\.[0-9]+(?:-{identifier})?(?:\+{identifier})?", tag):
     raise SystemExit("LITETEXT_VERSION must be a semver release tag")
 commit = os.environ.get("LITETEXT_COMMIT") or os.environ.get("GITHUB_SHA", "")
 if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
@@ -27,7 +52,7 @@ out = pathlib.Path("dist")
 out.mkdir(exist_ok=True)
 staging = out / f"stage-{args.os}-{args.arch}"
 staging.mkdir(exist_ok=False)
-binary = pathlib.Path("target") / args.target / "release" / ("litetext.exe" if args.os == "windows" else "litetext")
+binary = pathlib.Path("target") / args.target / args.profile / ("litetext.exe" if args.os == "windows" else "litetext")
 if args.os == "macos":
     bundle = staging / "LiteText.app"
     contents = bundle / "Contents"
@@ -84,6 +109,10 @@ metadata = {
     "artifact": artifact.name,
     "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
 }
+if args.os == "windows":
+    installer = build_windows_setup(artifact, staging, args.arch, args.target, tag)
+    metadata["installer"] = installer.name
+    metadata["installer_sha256"] = hashlib.sha256(installer.read_bytes()).hexdigest()
 (out / f"build-info-{args.os}-{args.arch}.json").write_text(
     json.dumps(metadata, indent=2) + "\n", encoding="utf-8",
 )

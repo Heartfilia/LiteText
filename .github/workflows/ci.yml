@@ -36,8 +36,13 @@ jobs:
             os: windows
             arch: x64
             target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            os: windows
+            arch: arm64
+            target: aarch64-pc-windows-msvc
     env:
-      LITETEXT_VERSION: dev
+      # Use the same full tag for the Windows binary, installer and launcher test.
+      LITETEXT_VERSION: ${{ matrix.os == 'windows' && 'v0.0.0-ci.1+Smoke' || 'dev' }}
       LITETEXT_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +87,7 @@ jobs:
         if: matrix.os == 'windows'
         timeout-minutes: 5
         shell: pwsh
-        run: ./scripts/setup_windows_smoke.ps1 -Binary "target/${{ matrix.target }}/debug/litetext.exe"
+        run: ./scripts/setup_windows_smoke.ps1 -Binary "target/${{ matrix.target }}/debug/litetext.exe" -Arch ${{ matrix.arch }}
       - name: Native window and feature smoke
         timeout-minutes: 3
         shell: bash
@@ -94,6 +99,17 @@ jobs:
           launcher=()
           if [ "${{ matrix.os }}" = "linux" ]; then launcher=(xvfb-run -a); fi
           "${launcher[@]}" python scripts/smoke_binary.py --binary "$binary" --output smoke-results --version "$LITETEXT_VERSION" --commit "$LITETEXT_COMMIT" --os "${{ matrix.os }}" --arch "$arch"
+      - name: Prepare Inno Setup and Chinese translation
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: ./scripts/setup_windows_installer.ps1
+      - name: Build Windows launcher and installer
+        if: matrix.os == 'windows'
+        run: python scripts/package_release.py --os windows --arch ${{ matrix.arch }} --target ${{ matrix.target }} --profile debug
+      - name: Smoke test Windows installation, upgrade and uninstall
+        if: matrix.os == 'windows'
+        timeout-minutes: 5
+        run: python scripts/smoke_windows_installer.py --arch ${{ matrix.arch }}
       - name: Keep native smoke report and logs
         if: always()
         uses: actions/upload-artifact@v4

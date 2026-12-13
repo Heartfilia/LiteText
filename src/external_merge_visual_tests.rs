@@ -2,12 +2,12 @@
 use super::*;
 use std::collections::HashMap;
 
-struct CpuTexture {
+pub(crate) struct CpuTexture {
     size: [usize; 2],
     pixels: Vec<egui::Color32>,
 }
 
-fn update_textures(
+pub(crate) fn update_textures(
     textures: &mut HashMap<egui::TextureId, CpuTexture>,
     delta: &egui::TexturesDelta,
 ) {
@@ -65,7 +65,7 @@ fn inside(value: f32, a: egui::Pos2, b: egui::Pos2) -> bool {
     value > 0.0 || (value == 0.0 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
 }
 
-fn rasterize(
+pub(crate) fn rasterize(
     primitives: &[egui::ClippedPrimitive],
     textures: &HashMap<egui::TextureId, CpuTexture>,
 ) -> image::RgbaImage {

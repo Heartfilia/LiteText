@@ -1089,9 +1089,26 @@ fn scratch_open_folder_button_opens_the_configured_directory() {
         .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_home_scroll_rect")))
         .expect("settings scroll area");
     let mut open_rect = None;
-    // The scratch card sits below the fold; scroll a little at a time so the
-    // frame that first paints it is also the frame that records its rect.
+    // Settle each wheel step before inspecting the hit area. Sending another
+    // wheel event every frame accumulates smooth scrolling, so a button that
+    // first becomes visible can move offscreen before the click is delivered.
     for _ in 0..80 {
+        for _ in 0..30 {
+            let _ = draw(&ctx, &mut app, &DARK, vec![]);
+        }
+        let current =
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("scratch_open_folder_rect")));
+        if let Some(rect) = current
+            && view.shrink(8.0).contains_rect(rect)
+        {
+            open_rect = Some(rect);
+            break;
+        }
+        let delta = if current.is_some_and(|rect| rect.top() < view.top() + 8.0) {
+            100.0
+        } else {
+            -100.0
+        };
         let _ = draw(
             &ctx,
             &mut app,
@@ -1100,29 +1117,16 @@ fn scratch_open_folder_button_opens_the_configured_directory() {
                 egui::Event::PointerMoved(view.center()),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -100.0),
+                    delta: egui::vec2(0.0, delta),
                     modifiers: Default::default(),
                 },
             ],
         );
-        open_rect =
-            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("scratch_open_folder_rect")));
-        if open_rect.is_some_and(|rect| view.shrink(8.0).contains_rect(rect)) {
-            break;
-        }
     }
-    open_rect.expect("the scratch folder buttons must become reachable");
-    // Wheel scrolling keeps settling for a few frames; wait for the layout to
-    // stop before turning the recorded rect into a click target.
-    for _ in 0..4 {
-        let _ = draw(&ctx, &mut app, &DARK, vec![]);
-    }
-    let open_rect = ctx
-        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("scratch_open_folder_rect")))
-        .expect("the scratch folder buttons stay painted after scrolling");
+    let open_rect = open_rect.expect("the scratch folder buttons must become reachable");
     assert!(
-        open_rect.is_positive(),
-        "the button needs a real hit area: {open_rect:?}"
+        open_rect.is_positive() && view.shrink(8.0).contains_rect(open_rect),
+        "the button needs a visible hit area: {open_rect:?} inside {view:?}"
     );
     assert!(!root.exists(), "the configured folder is created on demand");
     click(&ctx, &mut app, &DARK, open_rect.center());

@@ -15,6 +15,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "update_handoff.rs"]
+mod handoff;
+#[cfg(any(windows, test))]
+#[path = "../windows/layout.rs"]
+mod layout;
+#[cfg(any(windows, test))]
+#[path = "windows_update.rs"]
+mod windows_update;
+
 pub(crate) const VERSION: &str = env!("LITETEXT_VERSION");
 pub(crate) const BUILD_COMMIT: &str = env!("LITETEXT_COMMIT");
 const REPOSITORY: &str = "https://github.com/Heartfilia/LiteText";
@@ -76,6 +85,7 @@ pub(crate) struct State {
     checked: Option<(Instant, Settings)>,
     message: String,
     message_failed: bool,
+    pending: Option<handoff::Pending>,
     prepared: Option<Prepared>,
     restart: bool,
     // Held until the GUI process exits; the installer waits on this exact lock.
@@ -169,6 +179,8 @@ struct Plan {
     status: PathBuf,
     #[serde(default)]
     runtime_lock: Option<PathBuf>,
+    #[serde(default)]
+    managed: bool,
 }
 
 fn runtime_lock_path() -> Option<PathBuf> {
@@ -865,6 +877,13 @@ fn prepare(settings: &Settings, release: &Release, progress: impl Fn(String)) ->
     {
         return Err("Package version does not match release tag".into());
     }
+    #[cfg(windows)]
+    let managed = matches!(
+        windows_update::Installation::detect(&target)?,
+        windows_update::Installation::Managed { .. }
+    );
+    #[cfg(not(windows))]
+    let managed = false;
     let plan = Plan {
         target,
         staged,
@@ -874,6 +893,7 @@ fn prepare(settings: &Settings, release: &Release, progress: impl Fn(String)) ->
         version: release.tag_name.clone(),
         status: status_path().ok_or("Application storage unavailable")?,
         runtime_lock: runtime_lock_path(),
+        managed,
     };
     Ok(Prepared {
         root,
@@ -902,6 +922,7 @@ fn launch(target: &Path, ack: Option<&Path>) -> Result<Option<std::process::Chil
 /// Rename within a volume; fall back to a copy next to the destination when
 /// the stage directory in the user profile and the installation live on
 /// different volumes. Handles plain executables and `.app` bundle trees.
+#[cfg(any(not(windows), test))]
 fn move_path(source: &Path, destination: &Path) -> std::io::Result<()> {
     if let Err(error) = fs::rename(source, destination) {
         // ERROR_NOT_SAME_DEVICE (Windows) / EXDEV (Unix).
@@ -922,6 +943,7 @@ fn move_path(source: &Path, destination: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(not(windows), test))]
 fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
     if fs::symlink_metadata(source)?.is_dir() {
         fs::create_dir_all(destination)?;
@@ -935,6 +957,7 @@ fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn remove_tree(path: &Path) -> std::io::Result<()> {
     if fs::symlink_metadata(path)
         .map(|meta| meta.is_dir())
@@ -944,6 +967,84 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+fn install_log(plan: &Plan, step: &str) {
+    let path = plan.lock.with_file_name("update-install.log");
+    if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(path) {
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = writeln!(log, "{time} {} {step}", plan.version);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn install_windows(
+    plan: &Plan,
+    runtime_lock: Option<File>,
+    launch: impl Fn(&Path, Option<&Path>) -> Result<Option<std::process::Child>>,
+    startup_timeout: Duration,
+) -> Result<()> {
+    let stage = (|| -> Result<_> {
+        let mode = windows_update::Installation::detect(&plan.target)?;
+        let candidate = mode.stage(plan)?;
+        Ok((mode, candidate))
+    })();
+    drop(runtime_lock);
+    let (mode, candidate) = match stage {
+        Ok(value) => value,
+        Err(err) => {
+            install_log(plan, "staging failed; reopening original");
+            launch(&plan.target, None)
+                .map_err(|reopen| format!("Install: {err}; reopen: {reopen}"))?;
+            return Err(format!("安装失败，原版本未替换 / Staging failed: {err}").into());
+        }
+    };
+    install_log(
+        plan,
+        "launch candidate and wait for startup acknowledgement",
+    );
+    let mut child = None;
+    let result = (|| -> Result<()> {
+        child = launch(&candidate, Some(&plan.ack))?;
+        let deadline = Instant::now() + startup_timeout;
+        while Instant::now() < deadline {
+            if fs::read_to_string(&plan.ack).is_ok_and(|v| v == plan.version) {
+                return Ok(());
+            }
+            if let Some(process) = &mut child
+                && let Some(status) = process.try_wait()?
+            {
+                return Err(format!("New version exited before startup: {status}").into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err("Startup acknowledgement timed out".into())
+    })();
+    let Err(error) = result else {
+        // An acknowledged app may already have accepted user input. Never
+        // terminate it just because a pointer write failed (e.g. disk full).
+        return mode.confirm(plan).map_err(|err| {
+            format!("新版已启动，但无法设为默认版本 / Could not select new version: {err}").into()
+        });
+    };
+    install_log(
+        plan,
+        &format!("candidate failed: {error}; starting rollback"),
+    );
+    if let Some(mut child) = child
+        && child.try_wait()?.is_none()
+    {
+        child.kill()?;
+        child.wait()?;
+    }
+    mode.rollback(plan)
+        .map_err(|rollback| format!("{error}; rollback failed: {rollback}"))?;
+    launch(&plan.target, None)
+        .map_err(|reopen| format!("{error}; restored but unable to restart: {reopen}"))?;
+    Err(format!("更新失败，已回退 / {error}; rolled back").into())
 }
 
 fn install(plan: &Plan) -> Result<()> {
@@ -987,6 +1088,19 @@ fn install_with(
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+    #[cfg(windows)]
+    return install_windows(plan, runtime_lock, launch, startup_timeout);
+    #[cfg(not(windows))]
+    install_unix(plan, runtime_lock, launch, startup_timeout)
+}
+
+#[cfg(not(windows))]
+fn install_unix(
+    plan: &Plan,
+    runtime_lock: Option<File>,
+    launch: impl Fn(&Path, Option<&Path>) -> Result<Option<std::process::Child>>,
+    startup_timeout: Duration,
+) -> Result<()> {
     if let Err(error) = move_path(&plan.target, &plan.backup) {
         drop(runtime_lock);
         let _ = launch(&plan.target, None);
@@ -1045,12 +1159,21 @@ pub(crate) fn run_helper_if_requested() -> bool {
     };
     let result = (|| -> Result<()> {
         let plan: Plan = serde_json::from_slice(&fs::read(&path)?)?;
-        let result = install(&plan);
+        install_log(&plan, "helper started; waiting for application exit");
+        let result = handoff::wait_for_parent(&args)
+            .map_err(Into::into)
+            .and_then(|()| {
+                install_log(&plan, "waiting for update and runtime locks");
+                install(&plan)
+            });
         let message = match &result {
             Ok(()) => format!("更新完成 / Updated to {}", plan.version),
             Err(error) => format!("更新未完成 / Update failed: {error}"),
         };
-        let _ = fs::write(&plan.status, message);
+        install_log(&plan, &message);
+        if let Err(error) = fs::write(&plan.status, message) {
+            install_log(&plan, &format!("unable to write result: {error}"));
+        }
         result
     })();
     if let Err(error) = result {
@@ -1059,6 +1182,10 @@ pub(crate) fn run_helper_if_requested() -> bool {
     true
 }
 fn status_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        // Also visible when the user reopens manually with a fresh window ID.
+        return update_work_root().ok().map(|p| p.join("update-result.txt"));
+    }
     crate::recovery::session_path()?
         .parent()
         .map(|p| p.join("update-result.txt"))
@@ -1077,6 +1204,34 @@ pub(crate) fn acknowledge_startup() {
         let _ = file.write_all(VERSION.as_bytes());
         let _ = file.sync_all();
     }
+}
+
+fn record_update_rect(ui: &egui::Ui, key: &str, rect: egui::Rect) {
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::new(key), rect));
+}
+
+fn update_action(ui: &mut egui::Ui, label: &str, primary: bool, pal: &Palette) -> egui::Response {
+    let fill = if primary {
+        crate::opaque_tint(pal.bg_panel, pal.accent, 0.14)
+    } else {
+        pal.bg_panel
+    };
+    let color = if primary { pal.accent } else { pal.text_main };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(12.0).strong().color(color))
+            .fill(fill)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                crate::opaque_tint(
+                    pal.bg_panel,
+                    if primary { pal.accent } else { pal.text_faint },
+                    if primary { 0.38 } else { 0.18 },
+                ),
+            ))
+            .corner_radius(7.0)
+            .min_size(egui::vec2(0.0, 32.0)),
+    )
 }
 
 impl LiteTextApp {
@@ -1294,7 +1449,7 @@ impl LiteTextApp {
         {
             let outcome = if message.starts_with("更新完成 / Updated to ") {
                 "installed"
-            } else if message.ends_with("Startup not acknowledged; rolled back") {
+            } else if message.ends_with("; rolled back") {
                 "rolled back"
             } else {
                 "failed or legacy result (rollback unconfirmed)"
@@ -1306,43 +1461,71 @@ impl LiteTextApp {
             self.updater.message = message;
             let _ = fs::remove_file(path);
             self.updater.status_loaded = true;
+            self.updater.next_auto_check = Some(Instant::now() + RUNNING_CHECK_INTERVAL);
         }
     }
     pub(crate) fn finish_update_restart(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if !self.updater.restart {
+        if !self.updater.restart && self.updater.pending.is_none() {
             return;
         }
         self.updater.restart = false;
-        self.updater
-            .diagnostics
-            .record("handoff / 安装交接", "started", None);
+        if let Err(error) = self.advance_install(ctx, frame) {
+            self.updater.pending = None;
+            if let Some(prepared) = &self.updater.prepared {
+                install_log(&prepared.plan, &format!("handoff cancelled: {error}"));
+            }
+            self.updater
+                .diagnostics
+                .record("handoff / 安装交接", "failed", None);
+            self.updater.message_failed = true;
+            self.updater.message = format!("未退出，安装已取消 / Install cancelled: {error}");
+        }
+    }
+
+    fn save_before_install(&mut self, frame: &mut eframe::Frame) -> Result<()> {
         if !self.backup_or_report() {
             self.updater
                 .diagnostics
                 .record("handoff / 安装交接", "workspace backup failed", None);
-            return;
+            return Err("工作区备份失败 / Workspace backup failed".into());
         }
         if let Err(error) = self.save_preferences(true) {
             self.updater
                 .diagnostics
                 .record("handoff / 安装交接", "preferences save failed", None);
-            self.updater.message_failed = true;
-            self.updater.message =
-                format!("Unable to save preferences; restart cancelled: {error}");
-            return;
+            return Err(format!("Unable to save preferences: {error}").into());
         }
         if let Some(storage) = frame.storage_mut() {
             eframe::set_value(storage, eframe::APP_KEY, self);
             storage.flush();
         } else {
-            self.updater.message_failed = true;
-            self.updater.message = "No settings storage; restart cancelled".into();
-            return;
+            return Err("No settings storage".into());
         }
-        let Some(prepared) = self.updater.prepared.take() else {
-            return;
-        };
-        let result = (|| -> Result<()> {
+        Ok(())
+    }
+
+    fn advance_install(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) -> Result<()> {
+        if self.updater.pending.is_none() {
+            self.updater
+                .diagnostics
+                .record("handoff / 安装交接", "started", None);
+            #[cfg(not(windows))]
+            self.save_before_install(frame)?;
+            let prepared = self.updater.prepared.as_ref().ok_or("No prepared update")?;
+            install_log(&prepared.plan, "preflight");
+            #[cfg(windows)]
+            {
+                if crate::new_window::other_windows_running()? {
+                    return Err(
+                        "请先关闭其他 LiteText 窗口 / Close other LiteText windows first".into(),
+                    );
+                }
+                windows_update::Installation::detect(&prepared.plan.target)?
+                    .preflight(&prepared.plan)
+                    .map_err(|e| {
+                        format!("请检查安装目录写入权限 / Check installation folder: {e}")
+                    })?;
+            }
             let helper = prepared.root.path().join(if cfg!(windows) {
                 "updater.exe"
             } else {
@@ -1364,17 +1547,31 @@ impl LiteTextApp {
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x08000008);
             }
-            command.spawn()?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.updater
-                .diagnostics
-                .record("handoff / 安装交接", "failed", None);
-            self.updater.message_failed = true;
-            self.updater.message = error.to_string();
-            return;
+            self.updater.pending = Some(handoff::spawn(&mut command)?);
+            self.updater.message_failed = false;
+            self.updater.message = "正在等待安装助手就绪 / Waiting for update helper…".into();
         }
+        let mut pending = self.updater.pending.take().ok_or("Update helper missing")?;
+        if !pending.poll()? {
+            self.updater.pending = Some(pending);
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            if crate::new_window::other_windows_running()? {
+                return Err(
+                    "请先关闭其他 LiteText 窗口 / Close other LiteText windows first".into(),
+                );
+            }
+            self.save_before_install(frame)?;
+        }
+        pending.commit()?;
+        let prepared = self
+            .updater
+            .prepared
+            .take()
+            .expect("pending update owns preparation");
         // Installer owns these private directories now. Backups are deliberately
         // retained after handoff so rollback/diagnostics survive a failed restart.
         let _ = prepared.root.keep();
@@ -1382,10 +1579,23 @@ impl LiteTextApp {
         self.updater.exit_lock = Some(prepared.lock);
         self.update_restarting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        Ok(())
     }
     pub(crate) fn update_settings_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let zh = self.lang == Lang::ZhCn;
         let busy = self.updater.receiver.is_some() || self.updater.prepared.is_some();
+        ui.ctx().data_mut(|data| {
+            for key in [
+                "update_busy_spinner_rect",
+                "update_install_hint_rect",
+                "update_check_button_rect",
+                "update_download_button_rect",
+                "update_install_button_rect",
+                "update_cancel_button_rect",
+            ] {
+                data.remove::<egui::Rect>(egui::Id::new(key));
+            }
+        });
         if self.updates.proxy_url.trim().is_empty() {
             self.updates.proxy_url = Settings::default().proxy_url;
         }
@@ -1534,114 +1744,266 @@ impl LiteTextApp {
             .small()
             .color(pal.text_faint),
         );
-        let actions = ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !busy,
-                    egui::Button::new(if zh { "检查更新" } else { "Check updates" }),
-                )
-                .clicked()
-            {
-                let cached = self
+        ui.add_space(10.0);
+        // Keep actions and their feedback in one quiet, full-width surface.
+        // A wrapped action row also works in the compact settings window.
+        let panel = egui::Frame::new()
+            .fill(crate::opaque_tint(pal.bg_panel, pal.text_faint, 0.045))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                crate::opaque_tint(pal.bg_panel, pal.text_faint, 0.12),
+            ))
+            .corner_radius(9.0)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                let available = self
                     .updater
-                    .checked
+                    .release
                     .as_ref()
-                    .is_some_and(|(time, settings)| {
-                        time.elapsed() < Duration::from_secs(120)
-                            && settings.proxy_enabled == self.updates.proxy_enabled
-                            && settings.proxy_url == self.updates.proxy_url
-                    });
-                if !cached {
-                    self.updater.release = None;
-                    self.start_update_job(false, ui.ctx());
-                } else {
-                    self.updater.show_check_result(self.lang, true);
+                    .is_some_and(|r| is_newer(&r.tag_name, VERSION).unwrap_or(false));
+                let prepared = self.updater.prepared.is_some();
+                let actions = ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().interact_size.y = 32.0;
+                    if prepared {
+                        if self.updater.pending.is_some() {
+                            ui.disable();
+                        }
+                        let install = update_action(
+                            ui,
+                            if zh {
+                                "安装并重启"
+                            } else {
+                                "Install and restart"
+                            },
+                            true,
+                            pal,
+                        );
+                        record_update_rect(ui, "update_install_button_rect", install.rect);
+                        if install.clicked() {
+                            self.updater.restart = true;
+                        }
+                        let cancel =
+                            update_action(ui, if zh { "取消" } else { "Cancel" }, false, pal);
+                        record_update_rect(ui, "update_cancel_button_rect", cancel.rect);
+                        if cancel.clicked() {
+                            self.updater.prepared = None;
+                            self.updater
+                                .diagnostics
+                                .record("install / 安装", "cancelled", None);
+                            self.updater.message_failed = false;
+                            self.updater.message = if zh {
+                                "已取消安装"
+                            } else {
+                                "Installation cancelled"
+                            }
+                            .into();
+                        }
+                    } else {
+                        let check = ui
+                            .add_enabled_ui(!busy, |ui| {
+                                update_action(
+                                    ui,
+                                    if zh { "检查更新" } else { "Check updates" },
+                                    !available,
+                                    pal,
+                                )
+                            })
+                            .inner;
+                        record_update_rect(ui, "update_check_button_rect", check.rect);
+                        if check.clicked() {
+                            let cached =
+                                self.updater
+                                    .checked
+                                    .as_ref()
+                                    .is_some_and(|(time, settings)| {
+                                        time.elapsed() < Duration::from_secs(120)
+                                            && settings.proxy_enabled == self.updates.proxy_enabled
+                                            && settings.proxy_url == self.updates.proxy_url
+                                    });
+                            if !cached {
+                                self.updater.release = None;
+                                self.start_update_job(false, ui.ctx());
+                            } else {
+                                self.updater.show_check_result(self.lang, true);
+                            }
+                        }
+                        if available {
+                            let download = ui
+                                .add_enabled_ui(!busy && VERSION != "dev", |ui| {
+                                    update_action(
+                                        ui,
+                                        if zh {
+                                            "下载更新"
+                                        } else {
+                                            "Download update"
+                                        },
+                                        true,
+                                        pal,
+                                    )
+                                })
+                                .inner;
+                            record_update_rect(ui, "update_download_button_rect", download.rect);
+                            if download.clicked() {
+                                self.start_update_job(true, ui.ctx());
+                            }
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {VERSION}",
+                            if zh {
+                                "当前版本"
+                            } else {
+                                "Current version"
+                            }
+                        ))
+                        .size(11.0)
+                        .color(pal.text_faint),
+                    );
+                });
+                record_update_rect(ui, "update_actions_rect", actions.response.rect);
+                if self.updater.prepared.is_some() {
+                    let hint = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(if zh {
+                                "安装前请先关闭其他 LiteText 窗口。"
+                            } else {
+                                "Close other LiteText windows before installing."
+                            })
+                            .size(11.0)
+                            .color(pal.text_faint),
+                        )
+                        .wrap(),
+                    );
+                    record_update_rect(ui, "update_install_hint_rect", hint.rect);
                 }
-            }
-            let available = self
-                .updater
-                .release
-                .as_ref()
-                .is_some_and(|r| is_newer(&r.tag_name, VERSION).unwrap_or(false));
-            if available
-                && ui
-                    .add_enabled(
-                        !busy && VERSION != "dev",
-                        egui::Button::new(if zh {
-                            "下载更新"
+                let status = ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 9.0;
+                    let working = self.updater.receiver.is_some() || self.updater.pending.is_some();
+                    let color = if working && !self.updater.message_failed {
+                        pal.accent
+                    } else if self.updater.message_failed || available {
+                        self.updater.status_color(pal)
+                    } else if self.updater.prepared.is_some() {
+                        pal.accent
+                    } else {
+                        pal.text_faint
+                    };
+                    if working {
+                        let spinner = ui.add(egui::Spinner::new().size(16.0).color(color));
+                        record_update_rect(ui, "update_busy_spinner_rect", spinner.rect);
+                    } else {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::hover());
+                        let center = rect.center();
+                        ui.painter()
+                            .circle_stroke(center, 6.5, egui::Stroke::new(1.2_f32, color));
+                        if self.updater.message_failed {
+                            ui.painter().line_segment(
+                                [
+                                    center + egui::vec2(0.0, -3.0),
+                                    center + egui::vec2(0.0, 1.0),
+                                ],
+                                egui::Stroke::new(1.4_f32, color),
+                            );
+                            ui.painter()
+                                .circle_filled(center + egui::vec2(0.0, 3.2), 0.8, color);
+                        } else if self.updater.prepared.is_some()
+                            || (self.updater.checked.is_some() && !available)
+                        {
+                            ui.painter().line_segment(
+                                [
+                                    center + egui::vec2(-3.0, 0.0),
+                                    center + egui::vec2(-0.7, 2.2),
+                                ],
+                                egui::Stroke::new(1.3_f32, color),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    center + egui::vec2(-0.7, 2.2),
+                                    center + egui::vec2(3.5, -2.5),
+                                ],
+                                egui::Stroke::new(1.3_f32, color),
+                            );
                         } else {
-                            "Download update"
-                        }),
-                    )
-                    .clicked()
-            {
-                self.start_update_job(true, ui.ctx());
-            }
-            if self.updater.prepared.is_some()
-                && ui
-                    .button(if zh {
-                        "安装并重启"
-                    } else {
-                        "Install and restart"
-                    })
-                    .clicked()
-            {
-                self.updater.restart = true;
-            }
-            if self.updater.prepared.is_some()
-                && ui.button(if zh { "取消" } else { "Cancel" }).clicked()
-            {
-                self.updater.prepared = None;
-                self.updater
-                    .diagnostics
-                    .record("install / 安装", "cancelled", None);
-                self.updater.message_failed = false;
-                self.updater.message = if zh {
-                    "已取消安装"
-                } else {
-                    "Installation cancelled"
-                }
-                .into();
-            }
-        });
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(egui::Id::new("update_actions_rect"), actions.response.rect)
-        });
-        if self.updater.prepared.is_some() {
-            let hint = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(if zh {
-                        "安装前请先关闭其他 LiteText 窗口。"
-                    } else {
-                        "Close other LiteText windows before installing."
-                    })
-                    .small()
-                    .color(pal.text_faint),
-                )
-                .wrap(),
-            );
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new("update_install_hint_rect"), hint.rect));
-        }
-        ui.ctx()
-            .data_mut(|d| d.remove::<egui::Rect>(egui::Id::new("update_busy_spinner_rect")));
-        if !self.updater.message.is_empty() {
-            let status = ui.horizontal_wrapped(|ui| {
-                if self.updater.receiver.is_some() {
-                    let spinner = ui.spinner();
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(egui::Id::new("update_busy_spinner_rect"), spinner.rect)
+                            ui.painter()
+                                .circle_filled(center + egui::vec2(0.0, -3.0), 0.8, color);
+                            ui.painter().line_segment(
+                                [
+                                    center + egui::vec2(0.0, -0.5),
+                                    center + egui::vec2(0.0, 3.5),
+                                ],
+                                egui::Stroke::new(1.3_f32, color),
+                            );
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let title = if self.updater.message_failed {
+                            if zh {
+                                "更新未完成"
+                            } else {
+                                "Update not completed"
+                            }
+                        } else if working {
+                            if zh {
+                                "正在处理更新"
+                            } else {
+                                "Update in progress"
+                            }
+                        } else if self.updater.prepared.is_some() {
+                            if zh {
+                                "已就绪，可以安装"
+                            } else {
+                                "Ready to install"
+                            }
+                        } else if available {
+                            if zh {
+                                "发现新版本"
+                            } else {
+                                "New version available"
+                            }
+                        } else {
+                            if zh { "版本检查" } else { "Version check" }
+                        };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(title).size(12.0).strong().color(
+                                if self.updater.message_failed {
+                                    pal.danger
+                                } else {
+                                    pal.text_main
+                                },
+                            ))
+                            .wrap(),
+                        );
+                        let detail = if self.updater.message.is_empty() {
+                            if zh {
+                                "检查 GitHub 上适用于当前平台的最新版本。"
+                            } else {
+                                "Check GitHub for the latest release for your platform."
+                            }
+                        } else {
+                            &self.updater.message
+                        };
+                        let detail = ui.add(
+                            egui::Label::new(egui::RichText::new(detail).size(12.0).color(
+                                if self.updater.message_failed {
+                                    pal.danger
+                                } else {
+                                    pal.text_faint
+                                },
+                            ))
+                            .wrap(),
+                        );
+                        record_update_rect(ui, "update_status_detail_rect", detail.rect);
                     });
-                }
-                let status_text = egui::RichText::new(&self.updater.message)
-                    .size(14.0)
-                    .color(self.updater.status_color(pal));
-                ui.add(egui::Label::new(status_text).wrap());
+                });
+                record_update_rect(ui, "update_status_rect", status.response.rect);
             });
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(egui::Id::new("update_status_rect"), status.response.rect)
-            });
-        }
+        record_update_rect(ui, "update_panel_rect", panel.response.rect);
         if self.diagnostics_settings.unlocked {
             let diagnostics = ui.button(if zh {
                 "更新与发布诊断…"
@@ -1868,6 +2230,8 @@ fn github_icon(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    include!("update_panel_tests.rs");
 
     #[test]
     fn cached_check_feedback_is_localized_and_clears_failure_without_changing_result() {
@@ -2575,6 +2939,10 @@ mod tests {
         assert!(!temp.path().join("outside").exists());
     }
 
+    mod windows_transactions {
+        include!("windows_update_tests.rs");
+    }
+
     fn plan_for_test(temp: &Path) -> Plan {
         let plan = Plan {
             target: temp.join("installed"),
@@ -2585,6 +2953,7 @@ mod tests {
             version: "v1.0.1".into(),
             status: temp.join("status"),
             runtime_lock: None,
+            managed: false,
         };
         fs::write(&plan.target, "old").unwrap();
         fs::write(&plan.staged, "new").unwrap();

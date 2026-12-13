@@ -27,6 +27,10 @@ jobs:
             os: windows
             arch: x64
             target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            os: windows
+            arch: arm64
+            target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     env:
       LITETEXT_VERSION: ${{ github.ref_name }}
@@ -59,7 +63,7 @@ jobs:
         if: matrix.os == 'windows'
         timeout-minutes: 5
         shell: pwsh
-        run: ./scripts/setup_windows_smoke.ps1 -Binary "target/${{ matrix.target }}/release/litetext.exe"
+        run: ./scripts/setup_windows_smoke.ps1 -Binary "target/${{ matrix.target }}/release/litetext.exe" -Arch ${{ matrix.arch }}
       - name: Native window and feature smoke
         timeout-minutes: 3
         shell: bash
@@ -71,6 +75,15 @@ jobs:
           launcher=()
           if [ "${{ matrix.os }}" = "linux" ]; then launcher=(xvfb-run -a); fi
           "${launcher[@]}" python scripts/smoke_binary.py --binary "$binary" --output smoke-results --version "$LITETEXT_VERSION" --commit "$LITETEXT_COMMIT" --os "${{ matrix.os }}" --arch "$arch"
+      - name: Prepare Inno Setup and Chinese translation
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: ./scripts/setup_windows_installer.ps1
+      - run: python scripts/package_release.py --os ${{ matrix.os }} --arch ${{ matrix.arch }} --target ${{ matrix.target }}
+      - name: Smoke test Windows installation, upgrade and uninstall
+        if: matrix.os == 'windows'
+        timeout-minutes: 5
+        run: python scripts/smoke_windows_installer.py --arch ${{ matrix.arch }}
       - name: Keep native smoke report and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -78,7 +91,6 @@ jobs:
           name: smoke-${{ matrix.os }}-${{ matrix.arch }}
           path: smoke-results/
           if-no-files-found: warn
-      - run: python scripts/package_release.py --os ${{ matrix.os }} --arch ${{ matrix.arch }} --target ${{ matrix.target }}
       - name: Verify packaged macOS bundle version
         if: matrix.os == 'macos'
         run: |
@@ -142,7 +154,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: "{macos-arm64,linux-x64,windows-x64}"
+          pattern: "{macos-arm64,linux-x64,windows-x64,windows-arm64}"
           merge-multiple: true
       - name: Verify release version, commit, platforms and artifact hashes
         run: python scripts/verify_release.py --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"

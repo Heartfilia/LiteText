@@ -386,32 +386,42 @@ fn real_settings_version_unlock_toggle_copy_clear_and_back() {
             ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_diagnostics_rect")))
                 .is_none()
         );
-        // Version is near the bottom of the settings home scroll area.
-        let pos = rect(&ctx, "settings_home_scroll_rect").center();
-        draw(
-            &ctx,
-            &mut app,
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -10000.0),
-                    modifiers: Default::default(),
-                },
-            ],
-        );
-        for _ in 0..30 {
-            draw(&ctx, &mut app, vec![]);
-        }
+        // The version stays in the footer outside the scroll area.
         for _ in 0..4 {
             click(&ctx, &mut app, "settings_version_rect");
         }
         assert!(!app.diagnostics_settings.unlocked);
         click(&ctx, &mut app, "settings_version_rect");
         assert!(app.diagnostics_settings.unlocked && !app.diagnostics_settings.enabled);
-        for _ in 0..3 {
-            draw(&ctx, &mut app, vec![]);
+        // Diagnostic logs belongs to the middle navigation card, not the
+        // update diagnostics button at the bottom. Locate its actual rect
+        // after each settled wheel step instead of assuming either position.
+        let mut diagnostics_visible = false;
+        for _ in 0..80 {
+            for _ in 0..30 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            let view = rect(&ctx, "settings_home_scroll_rect");
+            let entry = rect(&ctx, "settings_diagnostics_rect");
+            if view.shrink(8.0).contains_rect(entry) {
+                diagnostics_visible = true;
+                break;
+            }
+            let delta = (entry.center().y - view.center().y).clamp(-100.0, 100.0);
+            draw(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(view.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -delta),
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
         }
+        assert!(diagnostics_visible, "diagnostic logs entry must become visible");
         click(&ctx, &mut app, "settings_diagnostics_rect");
         for _ in 0..3 {
             draw(&ctx, &mut app, vec![]);

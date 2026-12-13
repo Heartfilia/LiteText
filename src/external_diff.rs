@@ -697,4 +697,4 @@ mod merge_view;
 
 #[cfg(test)]
 #[path = "external_merge_visual_tests.rs"]
-mod visual_tests;
+pub(crate) mod visual_tests;

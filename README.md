@@ -36,10 +36,11 @@ LiteText 使用 Rust + egui 构建，不依赖 WebView，面向日志查看、�
 | 平台 | 产物 | 安装方式 |
 | --- | --- | --- |
 | macOS Apple Silicon（M 系列） | `LiteText-macos-arm64.dmg` | 将 App 拖入 Applications |
-| Windows x64 | `LiteText-windows-x64.exe` | 单文件运行，无需安装器 |
+| Windows x64 | `LiteText-Setup-x64.exe`（推荐）或 `LiteText-windows-x64.exe` | 当前用户安装版或单文件便携版 |
+| Windows ARM64 | `LiteText-Setup-arm64.exe`（推荐）或 `LiteText-windows-arm64.exe` | 当前用户安装版或单文件便携版 |
 | Linux x64 | `LiteText-linux-x64.zip` | 解压后运行，需要图形桌面 |
 
-目前不提供 macOS Intel／x64、Windows ARM、Linux ARM、deb／rpm／AppImage 安装包。名称带 `beta`／`rc` 的版本属于预发布版本。
+较早的 Windows Release 只有 x64 便携版，请以实际附件为准。目前不提供 macOS Intel／x64、Linux ARM、deb／rpm／AppImage 安装包。名称带 `beta`／`rc` 的版本属于预发布版本。
 
 ### 校验下载文件
 
@@ -56,7 +57,7 @@ sha256sum LiteText-linux-x64.zip
 Windows PowerShell：
 
 ```powershell
-Get-FileHash .\LiteText-windows-x64.exe -Algorithm SHA256
+Get-FileHash .\LiteText-Setup-x64.exe -Algorithm SHA256
 ```
 
 哈希校验用于检查完整性，**不等于独立的发布者签名**。请确认文件和清单均来自可信的本项目 Release；校验不一致时重新下载，不要继续安装。
@@ -89,11 +90,13 @@ open "/Applications/LiteText.app"
 
 DMG 内的 `安装后打开失败查看.txt` 也包含相关说明，软件不会自动执行上述命令。
 
-### Windows x64
+### Windows x64／ARM64
 
-1. 下载 EXE，放到固定、当前用户可写的目录。
-2. 双击运行，正常启动只显示软件窗口，不附带控制台。
-3. 可将文件拖入窗口，或从命令行传入文件路径：
+**推荐安装版**：在系统「设置 → 系统 → 关于 → 系统类型」确认架构。Intel／AMD 电脑通常选 x64，ARM 电脑选 arm64。运行对应的 `LiteText-Setup-*.exe`，默认安装到 `%LOCALAPPDATA%\Programs\LiteText`，无需管理员权限。可以选择空目录、桌面快捷方式和文件右键菜单。安装后从开始菜单或快捷方式启动；卸载使用 Windows「已安装的应用」，不会主动清理偏好和草稿。
+
+**从桌面单文件迁移**：保存工作并关闭所有 LiteText 窗口，运行一次安装包，再从开始菜单打开，核对设置和文档后即可移走旧 EXE。安装不会覆盖桌面上的便携版；继续双击旧文件启动的仍是旧副本。
+
+**便携版**：将 `LiteText-windows-*.exe` 放在当前用户可写的固定目录即可双击运行。两种版本都能拖入文件或从命令行传入路径：
 
 ```powershell
 .\LiteText-windows-x64.exe "C:\work\example.log" "C:\work\config.json"
@@ -433,6 +436,8 @@ LiteText 不会主动修改系统默认应用。macOS 如需双击默认打开�
 
 - 程序目录必须可写，不自动提权；macOS 不支持在 DMG 或 App Translocation 路径原位更新。
 - 版本发现走 `releases.atom` 订阅而非 GitHub REST API，不受按 IP 的 API 限额约束，应用内也不会嵌入任何 GitHub token。更新的锁文件与暂存目录放在用户主目录 `~/.litetext/` 下，不会在程序所在目录（例如桌面）生成 `.litetext-update.lock` 或 `.litetext-stage-*`。
+- Windows 安装版会先在独立目录启动新版，确认启动后再切换快捷方式指向的版本，保留上一版。便携版仍更新原 EXE，不会自动变成安装版。两者都会等待安装助手就绪再退出，启动失败时尝试重新打开旧版。
+- Windows 更新未完成时，重新打开「系统设置 → 应用更新」查看结果。可用 `notepad "$env:USERPROFILE\.litetext\update-install.log"` 在 PowerShell 中查看安装阶段日志。请勿同时运行安装包和应用内更新。
 - 旧版仅识别 ZIP 的更新器需要手动安装新版一次，此后支持 DMG／EXE／ZIP 对应产物。
 - 没有稳定版或当前平台完整产物时，会提示暂无兼容版本；网络、权限或 GitHub 错误仍需处理。
 - 已进入安装交接的暂存目录、旧版本和诊断可能保留供回滚，不与标签缓存一起自动清理。
@@ -502,7 +507,7 @@ cargo clippy --locked --all-targets -- -D warnings
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
-普通本地构建显示 `dev`。macOS／Linux 可执行文件为 `target/debug/litetext` 或 `target/release/litetext`，Windows 对应 `.exe`；**`cargo build` 本身不生成 macOS `.app`／DMG**。
+普通本地构建显示 `dev`。macOS／Linux 可执行文件为 `target/debug/litetext` 或 `target/release/litetext`，Windows 对应 `.exe`；**`cargo build` 本身不生成 macOS `.app`／DMG 或 Windows 安装包**。Windows 发布打包另需 Inno Setup 6 和中文语言文件，参见[发布文档](docs/RELEASING.md)。
 
 当前 macOS 本机常规测试为 **395 项通过，3 项手动测试默认跳过**（2 项性能测试、1 项外部 JSON 折叠测试）；Windows 另有平台专用测试。测试数量会随代码变化，目标平台结果以实际 CI 为准；依赖用户文件的测试不在普通测试中运行。
 
