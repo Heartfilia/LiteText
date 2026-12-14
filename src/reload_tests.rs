@@ -11,7 +11,15 @@ fn poll(app: &mut LiteTextApp, ctx: &egui::Context) {
         {
             break;
         }
-        assert!(std::time::Instant::now() < deadline);
+        if std::time::Instant::now() >= deadline {
+            let task = app.reload_task.as_ref().unwrap();
+            panic!(
+                "reload timed out: phase={}, bytes={}/{}",
+                task.phase.load(Ordering::Relaxed),
+                task.progress.load(Ordering::Relaxed),
+                task.total.load(Ordering::Relaxed),
+            );
+        }
         std::thread::yield_now();
     }
 }
@@ -129,10 +137,20 @@ fn reload_confirmation_cancel_and_failure_preserve_content_history_and_associati
 #[test]
 fn background_reload_preserves_read_encoding_preferences_and_line_without_stealing_focus() {
     for large in [false, true] {
+        // Keep Chinese text around the cursor and at EOF. ASCII filler exercises
+        // the same 50k-line index without benchmarking the debug GBK encoder.
+        let document = |line: &str, count: usize| {
+            let mut text = line.repeat(count);
+            if large {
+                text.push_str(&"content\r\n".repeat(50_000 - count - 1));
+                text.push_str(line);
+            }
+            text
+        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gbk.txt");
         let encoding = recovery::Encoding::Gbk;
-        let original = "中文\r\n".repeat(if large { 50_000 } else { 3 });
+        let original = document("中文\r\n", 3);
         std::fs::write(&path, encoding.encode(&original).unwrap()).unwrap();
         let mut app = app(dir.path());
         app.queue_open(vec![path.clone()]);
@@ -146,6 +164,7 @@ fn background_reload_preserves_read_encoding_preferences_and_line_without_steali
             Some(encoding),
         )
         .unwrap();
+        assert_eq!(loaded.editor_state.large.active, large);
         loaded.id = 1;
         loaded.pinned = true;
         loaded.editor_state.cursor_line = 2;
@@ -160,7 +179,7 @@ fn background_reload_preserves_read_encoding_preferences_and_line_without_steali
             .unwrap()
             .change_encoding(recovery::Encoding::Utf8)
             .unwrap();
-        let updated = "新内容\r\n".repeat(if large { 50_000 } else { 4 });
+        let updated = document("新内容\r\n", 4);
         std::fs::write(&path, encoding.encode(&updated).unwrap()).unwrap();
         app.request_reload(1, true);
         app.new_document();
@@ -170,6 +189,7 @@ fn background_reload_preserves_read_encoding_preferences_and_line_without_steali
         assert!(app.reload_task.is_none());
         assert_eq!(app.active_id, selected);
         let file = &app.files[0];
+        assert_eq!(file.editor_state.large.active, large);
         assert_eq!(file.encoding, encoding);
         assert_eq!(file.saved_encoding, encoding);
         assert_eq!(file.draft_text.as_deref(), Some(updated.as_str()));

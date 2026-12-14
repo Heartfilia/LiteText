@@ -2300,50 +2300,52 @@ mod tests {
         state.tools.whitespace = true;
         state.pending_selection = Some(362..365);
         let ctx = egui::Context::default();
-        for frame in 0..3 {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(500.0, 600.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        editor::show(
-                            ui,
-                            &mut text,
-                            &mut state,
-                            1,
-                            &crate::DARK,
-                            frame == 0,
-                            crate::tr(crate::Lang::ZhCn),
-                        );
-                    });
-                },
-            );
-        }
+        let settle = |state: &mut editor::EditorState, text: &mut String, focus: bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            for frame in 0.. {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(500.0, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            editor::show(
+                                ui,
+                                text,
+                                state,
+                                1,
+                                &crate::DARK,
+                                focus && frame == 0,
+                                crate::tr(crate::Lang::ZhCn),
+                            );
+                        });
+                    },
+                );
+                // Selection needs the initial frames; the full index may take more
+                // time slices. Never snapshot placeholder rows for the undo check.
+                if frame >= 2 && !state.large.wrapping_pending() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "wrap did not settle");
+            }
+        };
+        settle(&mut state, &mut text, true);
         assert_eq!(state.selected_characters, 3);
         assert_eq!(text, original);
         assert!(state.large.visual_starts[1] > 1);
         let before = state.large.visual_starts.clone();
+        let selection = state.large.cursor;
         state
             .large
             .external_replace(&mut text, 0..0, "\n".to_owned());
-        state.large.undo(&mut text, false);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                state.large.visual_index(
-                    ui,
-                    &text,
-                    &FontId::monospace(13.5),
-                    &crate::DARK,
-                    f32::from_bits(state.large.visual_width.unwrap()),
-                    true,
-                )
-            });
-        });
+        assert!(state.large.undo(&mut text, false));
+        settle(&mut state, &mut text, false);
+        assert_eq!(state.large.cursor, selection);
+        assert_eq!(state.selected_characters, 3);
         assert_eq!(state.large.visual_starts, before);
         assert_eq!(text, original);
     }

@@ -101,7 +101,7 @@ jobs:
           binary="dist/stage-macos-${{ matrix.arch }}/LiteText.app/Contents/MacOS/litetext"
           arch="${{ matrix.arch }}"
           if [ "$arch" = "x64" ]; then arch=x86_64; fi
-          lipo -verify_arch "$arch" "$binary"
+          lipo "$binary" -verify_arch "$arch"
           "$binary" --litetext-print-version "$RUNNER_TEMP/macos-version.txt"
           reported="$(cat "$RUNNER_TEMP/macos-version.txt")"
           if [ "$reported" != "$LITETEXT_VERSION" ]; then echo "packaged version mismatch: $reported"; exit 1; fi
