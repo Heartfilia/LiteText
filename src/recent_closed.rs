@@ -1,20 +1,80 @@
 //! Bounded, session-only undo for explicit tab closes. No document text is
 //! written to preferences; restoring always allocates a fresh widget identity.
-use crate::{LiteTextApp, LoadedFile};
-use std::collections::VecDeque;
+use crate::{LiteTextApp, LoadedFile, ViewMode, large_editor, markdown, recovery};
+use eframe::egui::text::{CCursor, CCursorRange};
+use std::{collections::VecDeque, ops::Range, path::PathBuf};
 
 const MAX_TABS: usize = 20;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct State {
-    entries: VecDeque<(LoadedFile, usize)>,
+    entries: VecDeque<(Entry, usize)>,
     bytes: usize,
 }
 
+enum Entry {
+    Snapshot(Box<LoadedFile>),
+    Disk(PathBuf, DiskView),
+}
+
+/// No text, undo stack, line index or disk baseline survives a large tab close.
+#[derive(Clone)]
+pub(crate) struct DiskView {
+    pub(crate) encoding: Option<recovery::Encoding>,
+    view: ViewMode,
+    language: Option<String>,
+    markdown_mode: markdown::Mode,
+    selection: Option<Range<usize>>,
+    font_size: f32,
+    wrap: bool,
+    whitespace: bool,
+}
+
+impl DiskView {
+    fn capture(file: &LoadedFile) -> Self {
+        let editor = &file.editor_state;
+        Self {
+            encoding: (!file.is_binary && file.encoding != recovery::Encoding::Lossy)
+                .then_some(file.encoding),
+            view: file.view,
+            language: file.language_override.clone(),
+            markdown_mode: file.markdown_mode,
+            selection: editor.pending_selection.clone().or_else(|| {
+                editor
+                    .cursor
+                    .or_else(|| editor.large.tool_cursor())
+                    .map(|c| c.secondary.index..c.primary.index)
+            }),
+            font_size: editor.font_size,
+            wrap: editor.tools.wrap,
+            whitespace: editor.tools.whitespace,
+        }
+    }
+
+    /// Called on the loader thread, never on an existing working copy.
+    pub(crate) fn restore(self, file: &mut LoadedFile) {
+        let Some(text) = file.draft_text.as_deref() else {
+            return;
+        };
+        file.view = self.view;
+        file.language_override = self.language;
+        file.markdown_mode = self.markdown_mode;
+        let editor = &mut file.editor_state;
+        editor.font_size = self.font_size;
+        editor.tools.wrap = self.wrap;
+        editor.tools.whitespace = self.whitespace;
+        if let Some(range) = self.selection {
+            let start = range.start.min(file.character_count);
+            let end = range.end.min(file.character_count);
+            editor.cursor = Some(CCursorRange::two(CCursor::new(start), CCursor::new(end)));
+            editor.cursor_line = text.chars().take(end).filter(|&ch| ch == '\n').count();
+            editor.pending_selection = Some(start..end);
+        }
+    }
+}
+
 fn memory_cost(file: &LoadedFile) -> usize {
-    // Include the entire undo history retained by the clone conservatively by
-    // refusing large-editor snapshots. Ordinary text history is reset below.
     file.draft_text
         .as_ref()
         .map_or(0, String::len)
@@ -24,7 +84,17 @@ fn memory_cost(file: &LoadedFile) -> usize {
 
 impl LiteTextApp {
     pub(crate) fn remember_closed(&mut self, file: &LoadedFile) {
-        if file.editor_state.large.active {
+        // Inactive tabs restored at startup may not have an editor index yet.
+        if file.editor_state.large.active
+            || (file.is_binary && file.bytes.len() >= large_editor::THRESHOLD)
+            || file
+                .draft_text
+                .as_deref()
+                .is_some_and(large_editor::needs_windowing)
+        {
+            if !file.path.as_os_str().is_empty() && !file.is_modified() {
+                self.remember_disk_view(file.path.clone(), DiskView::capture(file));
+            }
             return;
         }
         let cost = memory_cost(file);
@@ -70,7 +140,15 @@ impl LiteTextApp {
             scratch_path: None,
             saved_generation: file.saved_generation,
         };
-        self.recent_closed.entries.push_back((snapshot, cost));
+        self.push_closed(Entry::Snapshot(Box::new(snapshot)), cost);
+    }
+
+    pub(crate) fn remember_disk_view(&mut self, path: PathBuf, view: DiskView) {
+        self.push_closed(Entry::Disk(path, view), 0);
+    }
+
+    fn push_closed(&mut self, entry: Entry, cost: usize) {
+        self.recent_closed.entries.push_back((entry, cost));
         self.recent_closed.bytes = self.recent_closed.bytes.saturating_add(cost);
         while self.recent_closed.entries.len() > MAX_TABS || self.recent_closed.bytes > MAX_BYTES {
             if let Some((_, cost)) = self.recent_closed.entries.pop_front() {
@@ -84,10 +162,14 @@ impl LiteTextApp {
     }
 
     pub(crate) fn reopen_closed_tab(&mut self) {
-        let Some((mut file, cost)) = self.recent_closed.entries.pop_back() else {
+        let Some((entry, cost)) = self.recent_closed.entries.pop_back() else {
             return;
         };
         self.recent_closed.bytes -= cost;
+        let mut file = match entry {
+            Entry::Snapshot(file) => *file,
+            Entry::Disk(path, view) => return self.queue_reopen(path, view),
+        };
         // Never replace an already open working copy of the same real file.
         // Preserve the recovered text as an independent temporary copy instead.
         if !file.path.as_os_str().is_empty()
@@ -153,6 +235,28 @@ mod tests {
         );
         assert!(!app.can_reopen_closed());
     }
+    #[test]
+    fn large_history_only_keeps_clean_local_metadata_even_before_editor_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.txt");
+        let text = "x".repeat(large_editor::THRESHOLD);
+        std::fs::write(&path, &text).unwrap();
+        let mut app = LiteTextApp::default();
+        app.open_paths_now(vec![path]);
+        assert!(!app.active().unwrap().editor_state.large.active);
+        app.close_tab(app.active_id.unwrap());
+        assert!(matches!(
+            app.recent_closed.entries.back(),
+            Some((Entry::Disk(..), 0))
+        ));
+        assert_eq!(app.recent_closed.bytes, 0);
+
+        app.new_document();
+        app.active_mut().unwrap().draft_text = Some(text);
+        app.close_tab(app.active_id.unwrap());
+        assert_eq!(app.recent_closed.entries.len(), 1);
+    }
+
     #[test]
     fn history_is_bounded_and_newest_first() {
         let mut app = LiteTextApp::default();

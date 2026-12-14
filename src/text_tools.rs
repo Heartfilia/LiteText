@@ -654,6 +654,26 @@ fn find_replace_toggle(
     response.clicked()
 }
 
+/// The line field shares a row with Count and is hidden by the replace row.
+/// Select the previous number before TextEdit handles input, even on re-entry.
+pub(crate) fn focus_jump_line(file: &mut crate::LoadedFile, ctx: &egui::Context) {
+    let tools = &mut file.editor_state.tools;
+    tools.find_open = true;
+    tools.replace_open = false;
+    tools.focus_find = None;
+    tools.pending_action = None;
+    tools.focus_jump = true;
+    file.editor_state.focus_requested = false;
+    let id = egui::Id::new(("jump_line", file.id));
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(0),
+        egui::text::CCursor::new(tools.jump_line.chars().count()),
+    )));
+    state.store(ctx, id);
+    ctx.memory_mut(|memory| memory.request_focus(id));
+}
+
 pub(crate) fn find_bar(
     ui: &mut egui::Ui,
     file: &mut crate::LoadedFile,
@@ -664,6 +684,7 @@ pub(crate) fn find_bar(
         return;
     }
     let focus = file.editor_state.tools.focus_find.take();
+    let focus_jump = std::mem::take(&mut file.editor_state.tools.focus_jump);
     let managed = ui.ctx().data(|d| {
         d.get_temp::<bool>(egui::Id::new("app_keymap_managed"))
             .unwrap_or(false)
@@ -925,6 +946,10 @@ pub(crate) fn find_bar(
                                                     .desired_width(72.0)
                                                     .char_limit(20),
                                             );
+                                            // A new Area can surrender focus in its sizing pass.
+                                            if focus_jump {
+                                                input.request_focus();
+                                            }
                                             tools.jump_line.retain(|c| c.is_ascii_digit());
                                             ui.ctx().data_mut(|d| {
                                                 d.insert_temp(
@@ -1225,6 +1250,7 @@ fn search_action(file: &mut crate::LoadedFile, ctx: &egui::Context, action: usiz
 pub(crate) struct Tools {
     pub(crate) workspace: Option<crate::workspace_theme::Render>,
     pub focus_find: Option<bool>,
+    focus_jump: bool,
     pub pending_action: Option<usize>,
     pub wrap: bool,
     pub whitespace: bool,

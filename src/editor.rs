@@ -720,6 +720,9 @@ fn show_impl(
             let editor_id = egui::Id::new("draft_editor").with(file_id);
             let mut layouter = |ui: &egui::Ui, text: &str, width: f32| {
                 let mut current_tools = tools.clone();
+                if let Some(render) = &mut current_tools.workspace {
+                    render.defer_cold_markdown(ui.ctx(), text);
+                }
                 if let Some(before) = &before_layout
                     && before != text
                 {

@@ -973,7 +973,7 @@ struct LoadedFile {
     editor_state: editor::EditorState,
     #[serde(skip)]
     encoding: recovery::Encoding,
-    /// 上次从原文件读取/手动保存的字节，用于修改判断和外部变更保护。
+    /// 上次从原文件读取或成功保存的字节，用于修改判断和外部变更保护。
     #[serde(skip)]
     saved_bytes: Vec<u8>,
     #[serde(skip)]
@@ -2359,14 +2359,13 @@ impl eframe::App for LiteTextApp {
         self.schedule_update_check(ctx);
         self.poll_background_io(ctx);
         self.poll_search(ctx);
-        self.auto_save_tick(ctx);
         // 跟踪窗口几何（外框），供退出时持久化
         if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
             self.window_size = Some([rect.width(), rect.height()]);
             self.window_pos = Some([rect.left(), rect.top()]);
         }
 
-        let cmd_s = self.handle_shortcuts(ctx);
+        let pending_shortcut = self.handle_shortcuts(ctx);
         #[cfg(target_os = "macos")]
         {
             if file_open::macos::poll_about() {
@@ -2514,10 +2513,10 @@ impl eframe::App for LiteTextApp {
         self.rename_draft_window(ctx, pal);
         self.inspector_popup_window(ctx, pal);
         // Handle save after TextEdit so this frame's input is included.
-        if cmd_s && let Some(id) = self.active_id {
-            self.save_file(id);
-            ctx.request_repaint();
-        }
+        self.finish_shortcut_save(ctx, pending_shortcut);
+        // Let edits, Save As and tab-close requests reset or suspend idle save
+        // before a timer that expired in this frame can write the original.
+        self.auto_save_tick(ctx);
         // Flush mirrors first: a recovery snapshot may only reference a
         // mirror after it contains the current revision.
         self.scratch_flush(Some(ctx), false);
@@ -4013,7 +4012,12 @@ impl LiteTextApp {
                                 }
                                 settings_row(ui, |ui| {
                                     let zh = self.lang == Lang::ZhCn;
-                                    ui.label(RichText::new(if zh { "本地文件改动自动保存" } else { "Auto-save local file changes" }).size(13.0));
+                                    ui.label(RichText::new(if zh { "本地文件改动自动保存" } else { "Auto-save local file changes" }).size(13.0))
+                                        .on_hover_text(if zh {
+                                            "开启后，停止编辑达到指定时间会写回原文件。未命名草稿不会自动另存为；发现外部修改时暂停写入。"
+                                        } else {
+                                            "When enabled, writes changes to the original file after the idle delay. Skips untitled drafts and files with external changes."
+                                        });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let options = vec![
                                             ((if zh { "关闭" } else { "Off" }).to_owned(), 0u32),

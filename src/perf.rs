@@ -142,6 +142,103 @@ mod tests {
         set_enabled(true);
     }
 
+    // Run one mode per process: syntect compiles grammar patterns lazily.
+    #[test]
+    #[ignore = "manual first Markdown tab latency; run with --ignored --nocapture"]
+    fn benchmark_markdown_switch() {
+        use crate::{DARK, Lang, LoadedFile, markdown::Mode, workspace_theme};
+        use eframe::egui;
+        use std::{sync::atomic::AtomicU64, time::Instant};
+        let mode = match std::env::var("LITETEXT_MD_MODE").as_deref() {
+            Ok("live") => Mode::Live,
+            Ok("split") => Mode::Split,
+            _ => Mode::Source,
+        };
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        workspace_theme::preload_syntaxes();
+        let load = |name: &str, id| {
+            let mut file = crate::background_io::load_with_encoding(
+                std::path::Path::new(name),
+                &false.into(),
+                &AtomicU64::new(0),
+                &AtomicU64::new(0),
+                None,
+            )
+            .unwrap();
+            file.id = id;
+            file.markdown_mode = mode;
+            file
+        };
+        let mut plain = load("README.md", 1);
+        plain.language_override = Some("text".into());
+        // The same text isolates tokenization; a different document avoids
+        // warming egui's exact plain-text galley for the first Markdown frame.
+        if std::env::var_os("LITETEXT_MD_DISTINCT").is_some() {
+            plain.draft_text = Some("Plain text control.\n".into());
+        }
+        let mut md = load("README.md", 2);
+        let mut other = load("README.md", 3);
+        let draw = |file: &mut LoadedFile, label: &str| {
+            let start = Instant::now();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 800.),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                workspace_theme::configure(file, &Default::default(), true);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::draft_editor(ui, file, &DARK, false, Lang::ZhCn);
+                });
+            });
+            let ui = start.elapsed();
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            eprintln!("{mode:?} {label} ui={ui:?} total={:?}", start.elapsed());
+        };
+        draw(&mut plain, "plain");
+        let start = Instant::now();
+        draw(&mut md, "first");
+        workspace_theme::finish_markdown_jobs(&ctx);
+        draw(&mut md, "colored");
+        eprintln!("{mode:?} through-colored={:?}", start.elapsed());
+        draw(&mut plain, "away");
+        draw(&mut md, "return");
+        draw(&mut other, "fresh-tab");
+        workspace_theme::finish_markdown_jobs(&ctx);
+    }
+
+    // The editor-frame benchmark uses a test-only open path and keeps a second
+    // copy for comparison. Measure the actual loader separately for peak RSS.
+    #[test]
+    #[ignore = "synthetic 256-byte log records from scripts/benchmark_macos.py"]
+    fn benchmark_large_file_load() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let path = std::path::PathBuf::from(std::env::var_os("LITETEXT_BENCH_FILE").unwrap());
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        let progress = AtomicU64::new(0);
+        let total = AtomicU64::new(0);
+        let start = std::time::Instant::now();
+        let file = crate::background_io::load_with_encoding(
+            &path,
+            &AtomicBool::new(false),
+            &progress,
+            &total,
+            None,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(total.load(Ordering::Relaxed), bytes);
+        assert_eq!(progress.load(Ordering::Relaxed), bytes);
+        assert_eq!(file.draft_text.as_ref().unwrap().len() as u64, bytes);
+        assert!(file.editor_state.large.active);
+        let lines = file.editor_state.large.line_count();
+        assert_eq!(lines as u64, bytes / 256 + 1);
+        eprintln!("loaded {bytes} bytes, {lines} lines in {elapsed:?}");
+    }
+
     #[test]
     fn statistics_report_average_p95_and_max() {
         clear_all();

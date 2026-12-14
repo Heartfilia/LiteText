@@ -255,11 +255,12 @@ fn bindings_highlight_clear_to_clickable_blank_and_can_be_reassigned() {
             serde_json::from_str(&serde_json::to_string(&app).unwrap()).unwrap();
         assert!(restored.shortcut_keys.binding(Action::Save).is_none());
         app.show_settings = false;
-        let mut saved = false;
+        app.new_document();
+        let mut saved = None;
         let _ = ctx.run(input(vec![key(Action::Save)]), |ctx| {
             saved = app.handle_shortcuts(ctx);
         });
-        assert!(!saved);
+        assert!(saved.is_none());
         app.show_settings = true;
         run(&mut app, vec![]);
         run(&mut app, vec![]);
@@ -286,7 +287,7 @@ fn bindings_highlight_clear_to_clickable_blank_and_can_be_reassigned() {
         let _ = ctx.run(input(vec![new_key]), |ctx| {
             saved = app.handle_shortcuts(ctx);
         });
-        assert!(saved);
+        assert!(saved.is_some_and(|request| !request.save_as));
     }
 }
 
@@ -297,6 +298,8 @@ fn unbound_native_keys_stay_disabled_and_legacy_configuration_still_loads() {
     map.set(Action::Save, Action::Copy.binding()).unwrap(); // Cleared keys are available to other actions.
     let json = r#"{"overrides":{"Save":{"modifiers":{"alt":false,"ctrl":false,"shift":true,"mac_cmd":false,"command":true},"logical_key":"S"}}}"#;
     let legacy: Keymap = serde_json::from_str(json).unwrap();
+    assert_eq!(legacy.binding(Action::SaveAs), None);
+    assert!(legacy.conflict(Action::Save).is_none());
     assert_eq!(
         legacy.binding(Action::Save),
         Some(KeyboardShortcut::new(
@@ -420,6 +423,10 @@ fn input(mut events: Vec<egui::Event>) -> egui::RawInput {
 
 fn key(action: Action) -> egui::Event {
     let binding = action.binding();
+    chord(binding)
+}
+
+fn chord(binding: KeyboardShortcut) -> egui::Event {
     egui::Event::Key {
         key: binding.logical_key,
         physical_key: None,
@@ -427,6 +434,183 @@ fn key(action: Action) -> egui::Event {
         repeat: false,
         modifiers: binding.modifiers,
     }
+}
+
+#[test]
+fn new_defaults_respect_legacy_owners_and_can_be_remapped_or_cleared() {
+    let ctx = egui::Context::default();
+    let mut app = LiteTextApp::default();
+    app.new_document();
+    let mut map = Keymap::default();
+    map.overrides
+        .insert(Action::Save, Some(Action::SaveAs.binding()));
+    map.overrides
+        .insert(Action::Find, Some(Action::GoToLine.binding()));
+    let roundtrip = |map: &Keymap| {
+        serde_json::from_str::<Keymap>(&serde_json::to_string(map).unwrap()).unwrap()
+    };
+    app.shortcut_keys = roundtrip(&map);
+    let _ = ctx.run(
+        input(vec![key(Action::GoToLine), key(Action::SaveAs)]),
+        |ctx| {
+            let save = app.handle_shortcuts(ctx).unwrap();
+            assert!(!save.save_as);
+            assert_eq!(
+                app.active().unwrap().editor_state.tools.focus_find,
+                Some(false)
+            );
+        },
+    );
+    for (action, owner) in [
+        (Action::SaveAs, Action::Save),
+        (Action::GoToLine, Action::Find),
+    ] {
+        assert!(app.shortcut_keys.binding(action).is_none());
+        assert_eq!(app.shortcut_keys.set(action, action.binding()), Err(owner));
+    }
+    let custom = KeyboardShortcut::new(Modifiers::ALT, Key::F8);
+    app.shortcut_keys.set(Action::GoToLine, custom).unwrap();
+    app.shortcut_keys = roundtrip(&app.shortcut_keys);
+    let _ = ctx.run(input(vec![chord(custom)]), |ctx| {
+        app.handle_shortcuts(ctx);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(("jump_line", app.active_id.unwrap())))));
+    });
+    app.shortcut_keys.clear(Action::GoToLine);
+    assert_eq!(
+        roundtrip(&app.shortcut_keys).binding(Action::GoToLine),
+        None
+    );
+}
+
+fn editor_frame(ctx: &egui::Context, app: &mut LiteTextApp, events: Vec<egui::Event>) {
+    let _ = ctx.run(input(events), |ctx| {
+        let save = app.handle_shortcuts(ctx);
+        let focus = app.focus_editor.take() == app.active_id;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            crate::draft_editor(ui, app.active_mut().unwrap(), &crate::DARK, focus, Lang::En);
+        });
+        app.finish_shortcut_save(ctx, save);
+    });
+}
+
+#[test]
+fn go_to_line_focuses_and_selects_the_number_in_source_large_and_markdown_views() {
+    use crate::markdown::Mode;
+    for (mode, large) in [
+        (Mode::Source, false),
+        (Mode::Source, true),
+        (Mode::Split, false),
+        (Mode::Live, false),
+    ] {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let mut app = LiteTextApp::default();
+        app.new_document();
+        let file = app.active_mut().unwrap();
+        if mode != Mode::Source {
+            file.language_override = Some("Markdown".into());
+        }
+        file.markdown_mode = mode;
+        let text = format!(
+            "# 中文\n\nTarget\n{}",
+            "more\n".repeat(if large { 60_000 } else { 0 })
+        );
+        file.draft_text = Some(text.clone());
+        file.sync_draft();
+        let id = egui::Id::new(("jump_line", file.id));
+        let tools = &mut file.editor_state.tools;
+        tools.query = "中文".into();
+        tools.replacement = "保留".into();
+        tools.pending_action = Some(4);
+        tools.jump_line = "12".into();
+        editor_frame(&ctx, &mut app, vec![key(Action::GoToLine)]);
+        assert!(ctx.memory(|m| m.has_focus(id)), "{mode:?} large={large}");
+        editor_frame(&ctx, &mut app, vec![key(Action::FocusReplace)]);
+        assert!(app.active().unwrap().editor_state.tools.replace_open);
+        editor_frame(&ctx, &mut app, vec![key(Action::GoToLine)]);
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        editor_frame(&ctx, &mut app, vec![egui::Event::Text("3".into())]);
+        let tools = &app.active().unwrap().editor_state.tools;
+        assert!(tools.find_open && !tools.replace_open);
+        assert_eq!(tools.jump_line, "3");
+        assert_eq!(tools.query, "中文");
+        assert_eq!(tools.replacement, "保留");
+        editor_frame(
+            &ctx,
+            &mut app,
+            vec![chord(KeyboardShortcut::new(Modifiers::NONE, Key::Enter))],
+        );
+        let file = app.active().unwrap();
+        assert_eq!(file.editor_state.large.active, large);
+        assert!(file.editor_state.pending_selection.is_none());
+        assert_eq!(file.editor_state.cursor_line, 2, "{mode:?} large={large}");
+        assert_eq!(file.draft_text.as_deref(), Some(text.as_str()));
+    }
+}
+
+#[test]
+fn save_as_includes_same_frame_input_and_never_retargets_after_a_tab_change() {
+    let ctx = egui::Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.txt");
+    let mut app = LiteTextApp {
+        recovery_path_override: Some(dir.path().join("session.json")),
+        save_as_target_override: Some(Some(path.clone())),
+        ..Default::default()
+    };
+    app.new_document();
+    editor_frame(&ctx, &mut app, vec![]);
+    editor_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("same frame".into()), key(Action::SaveAs)],
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "same frame");
+    app.save_as_target_override = Some(None);
+    let _ = ctx.run(input(vec![key(Action::SaveAs)]), |ctx| {
+        let pending = app.handle_shortcuts(ctx);
+        assert!(pending.is_some());
+        app.new_document();
+        app.finish_shortcut_save(ctx, pending);
+        assert_eq!(app.save_as_target_override, Some(None));
+    });
+}
+
+#[test]
+fn dialogs_and_ime_block_new_chords_and_hex_only_allows_save_as() {
+    let ctx = egui::Context::default();
+    let mut app = LiteTextApp::default();
+    app.new_document();
+    let blocked = |app: &mut LiteTextApp, mut events: Vec<egui::Event>| {
+        events.extend([key(Action::GoToLine), key(Action::SaveAs)]);
+        let _ = ctx.run(input(events), |ctx| {
+            assert!(app.handle_shortcuts(ctx).is_none());
+            assert!(!app.active().unwrap().editor_state.tools.find_open);
+        });
+    };
+    app.show_settings = true;
+    blocked(&mut app, vec![]);
+    app.show_settings = false;
+    let focus = egui::Id::new("composition");
+    ctx.memory_mut(|m| m.request_focus(focus));
+    blocked(
+        &mut app,
+        vec![egui::Event::Ime(egui::ImeEvent::Preedit("中".into()))],
+    );
+    ctx.memory_mut(|m| m.request_focus(focus));
+    blocked(&mut app, vec![]);
+    blocked(
+        &mut app,
+        vec![egui::Event::Ime(egui::ImeEvent::Commit("中".into()))],
+    );
+    app.active_mut().unwrap().view = ViewMode::Hex;
+    let _ = ctx.run(
+        input(vec![key(Action::GoToLine), key(Action::SaveAs)]),
+        |ctx| {
+            assert!(app.handle_shortcuts(ctx).unwrap().save_as);
+            assert!(!app.active().unwrap().editor_state.tools.find_open);
+        },
+    );
 }
 
 #[test]
@@ -454,6 +638,17 @@ fn default_keymap_is_unique_localized_and_uses_exact_platform_modifiers() {
             assert!(take(ctx, Action::Save));
             assert!(!take(ctx, Action::Save));
         });
+        let _ = ctx.run(
+            input(vec![
+                chord(KeyboardShortcut::new(modifiers | Modifiers::SHIFT, Key::S)),
+                chord(KeyboardShortcut::new(modifiers, Key::G)),
+            ]),
+            |ctx| {
+                assert!(!take(ctx, Action::Save));
+                assert!(take(ctx, Action::SaveAs));
+                assert!(take(ctx, Action::GoToLine));
+            },
+        );
     }
     let ctx = egui::Context::default();
     let _ = ctx.run(
@@ -908,6 +1103,9 @@ fn custom_bindings_record_conflicts_cancel_and_survive_serialization() {
     assert!(app.shortcut_error.is_some());
     assert_eq!(app.shortcut_conflict, Some((Action::Save, Action::Open)));
     assert_eq!(app.shortcut_recording, Some(Action::Save));
+    run(&mut app, vec![key(Action::SaveAs)]);
+    assert_eq!(app.shortcut_conflict, Some((Action::Save, Action::SaveAs)));
+    app.shortcut_keys.clear(Action::SaveAs);
     let binding = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
     run(
         &mut app,

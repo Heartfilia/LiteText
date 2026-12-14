@@ -14,6 +14,12 @@ use syntect::{
     parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet},
 };
 
+#[path = "markdown_highlight.rs"]
+mod markdown_highlight;
+pub(crate) use markdown_highlight::FenceColors;
+#[cfg(test)]
+pub(crate) use markdown_highlight::finish_markdown_jobs;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Preset {
     #[default]
@@ -448,6 +454,7 @@ pub(crate) struct SyntaxCache {
     /// across revisions, reusing a suffix only when its incoming parser state
     /// is identical (fences/HTML blocks can change the meaning of later lines).
     markdown_lines: Vec<MarkdownLine>,
+    pending_markdown: Option<Arc<str>>,
     #[cfg(test)]
     markdown_parsed_lines: usize,
 }
@@ -460,6 +467,7 @@ struct MarkdownLine {
 }
 
 fn markdown_tokens(cache: &mut SyntaxCache, text: &str) -> Vec<Token> {
+    let _timing = crate::timing::phase("markdown.source_tokens");
     // The caller bounds both bytes and physical lines before entering here.
     let lines: Vec<_> = text.split_inclusive('\n').collect();
     let old = std::mem::take(&mut cache.markdown_lines);
@@ -953,12 +961,21 @@ impl Render {
         width: f32,
         offset: usize,
     ) -> egui::text::LayoutJob {
-        let mut job =
-            egui::text::LayoutJob::simple(text.to_owned(), font.clone(), self.colors.text, width);
         if !self.syntax || matches!(self.language.as_str(), "Plain Text" | "text") {
-            return job;
+            return egui::text::LayoutJob::simple(text.to_owned(), font, self.colors.text, width);
         }
         let tokens = self.tokens(text, offset);
+        Self::colored_job(text, font, width, self.colors, &tokens)
+    }
+
+    fn colored_job(
+        text: &str,
+        font: egui::FontId,
+        width: f32,
+        colors: Colors,
+        tokens: &[Token],
+    ) -> egui::text::LayoutJob {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), colors.text, width);
         if !tokens.is_empty() {
             job.sections = tokens
                 .iter()
@@ -967,7 +984,7 @@ impl Render {
                     byte_range: token.range.clone(),
                     format: egui::TextFormat {
                         font_id: font.clone(),
-                        color: token.kind.color(self.colors),
+                        color: token.kind.color(colors),
                         ..Default::default()
                     },
                 })
@@ -1055,6 +1072,7 @@ pub(crate) fn code_job(
     width: f32,
     dark: bool,
 ) -> egui::text::LayoutJob {
+    let _timing = crate::timing::phase("markdown.code_job");
     let language = code_syntax_name(label);
     if language == "Plain Text" {
         return egui::text::LayoutJob::simple(

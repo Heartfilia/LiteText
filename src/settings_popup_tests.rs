@@ -91,7 +91,12 @@ fn subpage_navigation_is_single_compact_row_and_returns_without_closing() {
                     3 => app.about_page = true,
                     4 => app.diagnostics.page = true,
                     5 => app.updater.diagnostics.open = true,
-                    _ => app.cache_center_page = true,
+                    _ => {
+                        // Async inventory completion also resizes the centered window.
+                        // Use a settled empty page before measuring the back button.
+                        app.seed_empty_cache_inventory();
+                        app.cache_center_page = true;
+                    }
                 }
                 let mut output = draw(&ctx, &mut app, pal, vec![]);
                 for _ in 0..5 {

@@ -108,6 +108,12 @@ fn summary(ui:&mut egui::Ui,pal:&crate::Palette,label:&str,value:&str,hint:&str)
     });
 }
 impl crate::LiteTextApp {
+    #[cfg(test)]
+    pub(crate) fn seed_empty_cache_inventory(&mut self) {
+        self.cache_center.root = self.scratch_root();
+        self.cache_center.result = Some(Inventory::default());
+    }
+
     fn start_cache_inventory(&mut self, ctx:&egui::Context) {
         let Some(root)=self.scratch_root() else {return;};
         let (send,receive)=mpsc::channel();let repaint=ctx.clone();

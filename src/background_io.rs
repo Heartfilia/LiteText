@@ -1,4 +1,5 @@
 //! Cancellable file reads and version-checked, staged periodic recovery.
+use crate::recent_closed::DiskView;
 use crate::{LiteTextApp, LoadedFile, RecoveryKey, ViewMode, editor, i18n::tr, linkage, recovery};
 use eframe::egui;
 use std::{
@@ -28,8 +29,9 @@ pub(crate) struct Restored {
 
 #[derive(Default)]
 pub(crate) struct State {
-    queue: VecDeque<PathBuf>,
+    queue: VecDeque<(PathBuf, Option<DiskView>)>,
     opening: Option<Opening>,
+    failed_views: std::collections::HashMap<PathBuf, DiskView>,
     pub(crate) recovery: Option<Recovering>,
     capturing: Option<Capturing>,
     disk: Option<mpsc::Receiver<Vec<DiskResult>>>,
@@ -51,6 +53,7 @@ struct DiskResult {
 
 struct Opening {
     path: PathBuf,
+    view: Option<DiskView>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
@@ -361,14 +364,21 @@ impl LiteTextApp {
             .retain(|id, _| self.files.iter().any(|file| file.id == *id));
     }
     pub(crate) fn cancel_open(&mut self) {
-        if let Some(job) = self.background_io.opening.take() {
-            job.cancel.store(true, Ordering::Relaxed);
+        // Restore cancelled disk entries in reverse request order so the next
+        // reopen still picks the most recently closed file first.
+        while let Some((path, view)) = self.background_io.queue.pop_back() {
+            if let Some(view) = view {
+                self.remember_disk_view(path, view);
+            }
         }
-        self.background_io.queue.clear();
+        self.skip_open();
     }
     pub(crate) fn skip_open(&mut self) {
         if let Some(job) = self.background_io.opening.take() {
             job.cancel.store(true, Ordering::Relaxed);
+            if let Some(view) = job.view {
+                self.remember_disk_view(job.path, view);
+            }
             self.background_io.completed += 1;
         }
     }
@@ -376,38 +386,70 @@ impl LiteTextApp {
         self.background_io.opening.is_some() || !self.background_io.queue.is_empty()
     }
     pub(crate) fn queue_open(&mut self, paths: Vec<PathBuf>) {
-        self.queue_open_inner(paths, true);
+        self.queue_open_inner(paths.into_iter().map(|path| (path, None)), true);
+    }
+    pub(crate) fn queue_reopen(&mut self, path: PathBuf, view: DiskView) {
+        self.queue_open_inner([(path, Some(view))], true);
+    }
+    fn focus_opened(&mut self, id: u64, reopen: bool) {
+        self.active_id = Some(id);
+        self.selection = None;
+        self.drag_anchor = None;
+        self.inspector_popup = None;
+        self.focus_editor = Some(id);
+        if reopen {
+            self.reveal_tab = Some(id);
+        }
     }
     pub(crate) fn retry_open_errors(&mut self) {
+        let mut failed = std::mem::take(&mut self.background_io.failed_views);
         let paths = std::mem::take(&mut self.open_errors)
             .into_iter()
-            .map(|error| error.path)
-            .collect();
+            .map(|error| {
+                let view = failed.remove(&error.path);
+                (error.path, view)
+            });
         self.queue_open_inner(paths, false);
     }
-    fn queue_open_inner(&mut self, paths: Vec<PathBuf>, activate_existing: bool) {
+    fn queue_open_inner(
+        &mut self,
+        paths: impl IntoIterator<Item = (PathBuf, Option<DiskView>)>,
+        activate_existing: bool,
+    ) {
         if !self.opening_files() {
             self.background_io.completed = 0;
             self.background_io.queued_total = 0;
             self.background_io.focus_owner = self.active_id;
             self.background_io.allow_focus = activate_existing;
         }
-        for path in paths {
+        for (path, view) in paths {
             let path = linkage::resolved(&path);
             if let Some(file) = self.files.iter().find(|file| {
                 !file.path.as_os_str().is_empty() && linkage::resolved(&file.path) == path
+                    || file
+                        .scratch_path
+                        .as_deref()
+                        .is_some_and(|scratch| linkage::resolved(scratch) == path)
             }) {
                 if activate_existing {
-                    self.active_id = Some(file.id);
+                    if view.is_some() {
+                        self.focus_opened(file.id, true);
+                    } else {
+                        self.active_id = Some(file.id);
+                    }
                 }
-            } else if !self.background_io.queue.contains(&path)
+            } else if !self
+                .background_io
+                .queue
+                .iter()
+                .any(|(other, _)| other == &path)
                 && self
                     .background_io
                     .opening
                     .as_ref()
                     .is_none_or(|job| job.path != path)
             {
-                self.background_io.queue.push_back(path);
+                self.background_io.queue.push_back((path, view));
                 self.background_io.queued_total += 1;
             }
         }
@@ -580,6 +622,9 @@ impl LiteTextApp {
                 }
             }
         }
+        if self.open_errors.is_empty() {
+            self.background_io.failed_views.clear();
+        }
         if let Some(job) = self.background_io.opening.take() {
             match job.receiver.try_recv() {
                 Ok(result) if !job.cancel.load(Ordering::Relaxed) => {
@@ -602,54 +647,39 @@ impl LiteTextApp {
                                         })
                                 })
                                 .map(|other| other.id);
-                            if let Some(existing) = existing {
-                                if job.activate && self.active_id == job.active_at_start {
-                                    self.active_id = Some(existing);
-                                    self.background_io.focus_owner = Some(existing);
-                                    self.selection = None;
-                                    self.drag_anchor = None;
-                                    self.inspector_popup = None;
-                                    self.focus_editor = Some(existing);
-                                }
+                            let id = if let Some(existing) = existing {
+                                existing
                             } else {
                                 file.id = self.next_file_id;
                                 self.next_file_id += 1;
-                                if crate::markdown::is_markdown(&file) {
+                                if job.view.is_none() && crate::markdown::is_markdown(&file) {
                                     file.markdown_mode = self.markdown_mode;
-                                }
-                                if job.activate && self.active_id == job.active_at_start {
-                                    self.active_id = Some(file.id);
-                                    self.background_io.focus_owner = Some(file.id);
-                                    self.selection = None;
-                                    self.drag_anchor = None;
-                                    self.inspector_popup = None;
-                                    self.focus_editor = Some(file.id);
                                 }
                                 self.recent_files.retain(|path| path != &file.path);
                                 self.recent_files.insert(0, file.path.clone());
                                 self.recent_files.truncate(10);
+                                let id = file.id;
                                 self.files.push(file);
+                                id
+                            };
+                            if job.activate && self.active_id == job.active_at_start {
+                                self.background_io.focus_owner = Some(id);
+                                self.focus_opened(id, job.view.is_some());
                             }
                         }
-                        Err(error) => self.open_errors.push(crate::file_actions::OpenError {
-                            path: job.path,
-                            reason: error.to_string(),
-                        }),
+                        Err(error) => self.open_failed(job, error.to_string()),
                     }
                 }
                 Ok(_) => {}
                 Err(mpsc::TryRecvError::Empty) => self.background_io.opening = Some(job),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.background_io.completed += 1;
-                    self.open_errors.push(crate::file_actions::OpenError {
-                        path: job.path,
-                        reason: "File loading worker stopped".into(),
-                    })
+                    self.open_failed(job, "File loading worker stopped".into());
                 }
             }
         }
         if self.background_io.opening.is_none()
-            && let Some(path) = self.background_io.queue.pop_front()
+            && let Some((path, view)) = self.background_io.queue.pop_front()
         {
             let cancel = Arc::new(AtomicBool::new(false));
             let progress = Arc::new(AtomicU64::new(0));
@@ -664,25 +694,34 @@ impl LiteTextApp {
             );
             let stage = phase.clone();
             let wake = ctx.clone();
+            let restore = view.clone();
             std::thread::spawn(move || {
-                let _ = sender.send(load_with_progress(
-                    &target, &cancelled, &read, &size, &stage, None,
-                ));
+                let encoding = restore.as_ref().and_then(|v| v.encoding);
+                let mut result =
+                    load_with_progress(&target, &cancelled, &read, &size, &stage, encoding);
+                if let (Ok(file), Some(view)) = (&mut result, restore) {
+                    view.restore(file);
+                }
+                let _ = sender.send(result);
                 // The poller only runs on a frame. Wake it as soon as the file
                 // is ready instead of waiting for the 30 ms fallback repaint;
                 // small files then become visible almost immediately.
                 wake.request_repaint();
             });
+            // Retrying a failed reopen with no other tab should leave a usable
+            // editor, without taking focus from a tab chosen during the read.
+            let activate =
+                self.background_io.allow_focus || (view.is_some() && self.active_id.is_none());
             self.background_io.opening = Some(Opening {
                 path,
+                view,
                 cancel,
                 progress,
                 total,
                 receiver,
                 active_at_start: self.active_id,
                 phase,
-                activate: self.background_io.allow_focus
-                    && self.active_id == self.background_io.focus_owner,
+                activate: activate && self.active_id == self.background_io.focus_owner,
             });
         }
         if self.background_io.opening.is_some()
@@ -692,6 +731,18 @@ impl LiteTextApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
+    }
+
+    fn open_failed(&mut self, job: Opening, reason: String) {
+        if let Some(view) = job.view {
+            self.background_io
+                .failed_views
+                .insert(job.path.clone(), view);
+        }
+        self.open_errors.push(crate::file_actions::OpenError {
+            path: job.path,
+            reason,
+        });
     }
 
     pub(crate) fn start_disk_checks(&mut self, force: bool) {

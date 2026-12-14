@@ -54,6 +54,33 @@ fn explicit_encoding_round_trips_bom_and_rejects_invalid_or_mismatched_input() {
 }
 
 #[test]
+fn encoding_only_change_waits_for_enabled_idle_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.txt");
+    std::fs::write(&path, "original").unwrap();
+    let mut app = LiteTextApp {
+        recovery_path_override: Some(dir.path().join("session.json")),
+        ..Default::default()
+    };
+    app.open_paths(vec![path.clone()]);
+    let ctx = egui::Context::default();
+    app.request_encoding(false, Encoding::Utf8Bom);
+    app.begin_encoding();
+    drain(&mut app, &ctx);
+    assert!(app.active().unwrap().has_unsaved_changes());
+    app.auto_save_tick(&ctx);
+    assert!(app.auto_save_state.is_empty());
+    app.auto_save_seconds = 1;
+    app.auto_save_tick(&ctx);
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    let id = app.active_id.unwrap();
+    app.auto_save_state.get_mut(&id).unwrap().1 -= std::time::Duration::from_secs(2);
+    app.auto_save_tick(&ctx);
+    assert_eq!(std::fs::read(&path).unwrap(), b"\xef\xbb\xbforiginal");
+    assert!(!app.active().unwrap().has_unsaved_changes());
+}
+
+#[test]
 fn reopen_rejects_disk_change_before_publish_and_offers_retry_without_touching_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.txt");

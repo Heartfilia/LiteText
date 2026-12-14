@@ -10,7 +10,14 @@ impl crate::LiteTextApp {
             self.auto_save_state.clear();
             return;
         }
-        if self.reload_task.is_some() || self.pending_save.is_some() || self.pending_close.is_some()
+        // Do not commit an edit while its owner is deciding whether to
+        // discard it, or change the baseline of an encoding transaction.
+        if self.reload_task.is_some()
+            || self.pending_save.is_some()
+            || self.pending_close.is_some()
+            || self.pending_window_close
+            || self.encoding_task.is_some()
+            || ctx.input(|input| input.viewport().close_requested())
         {
             return;
         }
@@ -110,6 +117,36 @@ mod tests {
         assert!(app.active().unwrap().has_unsaved_changes());
         assert!(app.auto_save_state.is_empty());
         let _ = id;
+    }
+
+    #[test]
+    fn idle_save_waits_for_window_close_and_encoding_decisions() {
+        let ctx = egui::Context::default();
+        let (_dir, mut app, id, path) = fixture(1);
+        text_tools::replace_range(app.active_mut().unwrap(), &ctx, 0..0, "edit ".into());
+        app.auto_save_tick(&ctx);
+        app.auto_save_state.get_mut(&id).unwrap().1 -= std::time::Duration::from_secs(2);
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let _ = ctx.run(input, |ctx| app.auto_save_tick(ctx));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let _ = ctx.run(Default::default(), |_| {});
+        app.pending_window_close = true;
+        app.auto_save_tick(&ctx);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        app.resolve_window_close(&ctx, 3); // Cancel close, keep editing.
+        app.request_encoding(true, recovery::Encoding::Utf8);
+        assert!(app.encoding_task.is_some());
+        app.auto_save_tick(&ctx);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        app.encoding_task = None;
+        app.auto_save_tick(&ctx);
+        assert_eq!(std::fs::read(&path).unwrap(), b"edit original");
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub(crate) enum Command {
     New,
     Open,
     Save,
+    SaveAs,
+    GoToLine,
     CloseTab,
     ReopenClosed,
     Settings,
@@ -77,6 +79,16 @@ impl LiteTextApp {
             Command::Open,
         );
         push(&l("保存", "Save"), "save 保存", Command::Save);
+        if let Some(file) = self.active() {
+            push(&l("另存为…", "Save As…"), "save as 另存为", Command::SaveAs);
+            if file.view == crate::ViewMode::Text && file.draft_text.is_some() {
+                push(
+                    &l("跳转行", "Go to line"),
+                    "go to line goto jump 跳转行 行号",
+                    Command::GoToLine,
+                );
+            }
+        }
         push(
             &l("关闭标签", "Close tab"),
             "close tab 关闭",
@@ -545,15 +557,16 @@ impl LiteTextApp {
         if let Some(index) = clicked {
             picked = commands.get(index).cloned();
         }
-        if let Some(command) = picked {
-            self.run_palette_command(ctx, command);
-            close = true;
-        }
-        if close {
+        // Close before dispatch: file dialogs and editor focus changes are
+        // intentionally blocked while the palette is open.
+        if close || picked.is_some() {
             self.command_palette.open = false;
             self.command_palette.query.clear();
             self.command_palette.selected = 0;
             ctx.request_repaint();
+        }
+        if let Some(command) = picked {
+            self.run_palette_command(ctx, command);
         }
     }
 
@@ -569,6 +582,8 @@ impl LiteTextApp {
             Command::New => l("新建文件", "New file"),
             Command::Open => l("打开文件…", "Open file…"),
             Command::Save => l("保存", "Save"),
+            Command::SaveAs => l("另存为…", "Save As…"),
+            Command::GoToLine => l("跳转行", "Go to line"),
             Command::CloseTab => l("关闭标签", "Close tab"),
             Command::ReopenClosed => l("恢复最近关闭的标签", "Reopen closed tab"),
             Command::ExportHtml => l("Markdown导出HTML", "Export Markdown as HTML"),
@@ -660,6 +675,10 @@ impl LiteTextApp {
                     self.save_file(id);
                 }
             }
+            Command::SaveAs => {
+                self.save_as();
+            }
+            Command::GoToLine => self.go_to_line(ctx),
             Command::CloseTab => {
                 if let Some(id) = self.active_id {
                     self.request_tab_action(TabAction::Close(id));
@@ -783,6 +802,46 @@ mod tests {
         assert_eq!(app.files.len(), before + 1);
         app.run_palette_command(&ctx, Command::Compare);
         assert!(app.text_diff.open);
+    }
+
+    #[test]
+    fn palette_save_as_and_go_to_line_run_after_dismissing_the_overlay() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let run = |app: &mut LiteTextApp, query: &str| {
+            app.open_command_palette();
+            app.command_palette.query = query.into();
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: [true, false]
+                        .map(|pressed| egui::Event::Key {
+                            key: egui::Key::Enter,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        })
+                        .into(),
+                    ..Default::default()
+                },
+                |ctx| app.command_palette(ctx, &DARK),
+            );
+            assert!(!app.command_palette.open);
+        };
+        app.save_as_target_override = Some(None);
+        run(&mut app, "另存为");
+        assert!(app.save_as_target_override.is_none());
+        run(&mut app, "go to line");
+        assert!(app.active().unwrap().editor_state.tools.find_open);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::draft_editor(ui, app.active_mut().unwrap(), &DARK, false, Lang::En);
+            });
+        });
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(("jump_line", app.active_id.unwrap())))));
+        app.active_mut().unwrap().view = ViewMode::Hex;
+        app.command_palette.query = "跳转行".into();
+        assert!(app.filtered_commands(true).is_empty());
     }
 
     #[test]

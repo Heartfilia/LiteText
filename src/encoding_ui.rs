@@ -1,4 +1,4 @@
-//! Explicit, transactional encoding actions. Disk bytes change only on manual save.
+//! Transactional encoding actions. Conversion takes effect on the next save.
 use crate::{Lang, LiteTextApp, LoadedFile, Palette, recovery::Encoding};
 use eframe::egui;
 use std::sync::{
@@ -68,9 +68,9 @@ pub(crate) fn picker(
     ui.painter()
         .galley(rect.center() - galley.size() * 0.5, galley, pal.text_faint);
     let response = response.on_hover_text(if zh {
-        "编码：指定编码重新打开，或转换下次保存编码（不自动保存）"
+        "编码：指定编码重新打开，或更改下次保存使用的编码（含自动保存）"
     } else {
-        "Encoding: reopen disk bytes or convert the next save; never auto-saved"
+        "Encoding: reopen from disk or change the encoding for the next save, including auto-save"
     });
     ui.ctx()
         .data_mut(|data| data.insert_temp(id.with("rect"), rect));
@@ -305,7 +305,7 @@ impl LiteTextApp {
             else if task.reopen {
                 ui.label(if zh { "从磁盘重新读取并解码，将丢弃当前未保存改动、选区、标记和撤销历史。原文件不会改写；失败保留工作区。" } else { "Reread disk bytes. This discards unsaved edits, selection, marks and undo history. Disk is never rewritten; failure retains the workspace." });
             } else {
-                ui.label(if zh { "保留当前文字和撤销历史，改变下次保存编码。无法表示的字符会报错，不替换为 ?。只在手动保存时修改原文件。" } else { "Keep text and undo history; change the next save encoding. Unrepresentable characters are rejected, never replaced with ?. Disk changes only on manual save." });
+                ui.label(if zh { "保留正文和撤销历史。无法表示的字符会报错，不替换为 ?。新编码将在下次保存时写入，包括已开启的自动保存。" } else { "Keep text and undo history. Unrepresentable characters are rejected, never replaced with ?. The next save uses the new encoding, including auto-save if enabled." });
             }
             ui.horizontal(|ui| {
                 if !waiting {

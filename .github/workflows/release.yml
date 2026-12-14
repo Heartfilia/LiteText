@@ -171,9 +171,18 @@ jobs:
       - name: SHA-256 manifest
         working-directory: dist
         run: find . -maxdepth 1 -type f \( -name '*.zip' -o -name '*.dmg' -o -name '*.exe' \) -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
+      - name: Select release notes for this exact tag
+        id: notes
+        shell: bash
+        run: |
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if [[ -s "$notes" ]]; then
+            printf 'path=%s\n' "$notes" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
           name: LiteText ${{ github.ref_name }}
+          body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
@@ -181,5 +190,4 @@ jobs:
             dist/*.zip
             dist/*.dmg
             dist/*.exe
-            dist/build-info-*.json
             dist/SHA256SUMS

@@ -332,6 +332,184 @@ fn background_open_prepares_indices_batches_failures_and_does_not_steal_focus() 
 }
 
 #[test]
+fn reopen_large_reads_current_disk_and_clamps_unicode_selection_without_losing_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.md");
+    std::fs::write(&path, "中文文档\n".repeat(24_000)).unwrap();
+    let mut app = app(dir.path());
+    let ctx = egui::Context::default();
+    app.queue_open(vec![path.clone()]);
+    drain(&mut app, &ctx);
+    let file = app.active_mut().unwrap();
+    assert!(file.editor_state.large.active);
+    let old = file.id;
+    file.markdown_mode = crate::markdown::Mode::Split;
+    file.editor_state.font_size = 21.0;
+    file.editor_state.tools.whitespace = true;
+    file.editor_state.cursor = Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(1),
+        egui::text::CCursor::new(120_000),
+    ));
+    app.close_tab(old);
+    let current = "中\n🙂";
+    std::fs::write(&path, current).unwrap();
+    app.reopen_closed_tab();
+    assert!(app.opening_files());
+    assert!(app.files.is_empty());
+    drain(&mut app, &ctx);
+    let file = app.active().unwrap();
+    assert_ne!(file.id, old);
+    assert_eq!(file.draft_text.as_deref(), Some(current));
+    assert_eq!(file.saved_bytes, current.as_bytes());
+    assert!(!file.is_modified());
+    assert_eq!(file.markdown_mode, crate::markdown::Mode::Split);
+    assert_eq!(file.editor_state.font_size, 21.0);
+    assert!(file.editor_state.tools.whitespace);
+    assert_eq!(file.editor_state.pending_selection, Some(1..3));
+    assert_eq!(file.editor_state.cursor_line, 1);
+    assert!(!app.can_reopen_closed());
+}
+
+#[test]
+fn reopen_large_binary_redetects_hex_and_uses_current_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blob.bin");
+    std::fs::write(&path, vec![0; crate::large_editor::THRESHOLD]).unwrap();
+    let mut app = app(dir.path());
+    let ctx = egui::Context::default();
+    app.queue_open(vec![path.clone()]);
+    drain(&mut app, &ctx);
+    assert!(app.active().unwrap().is_binary);
+    app.close_tab(app.active_id.unwrap());
+
+    let current = [0, 0xff, 0, 0x80];
+    std::fs::write(&path, current).unwrap();
+    app.reopen_closed_tab();
+    assert!(app.opening_files());
+    drain(&mut app, &ctx);
+    let file = app.active().unwrap();
+    assert!(file.is_binary && file.view == ViewMode::Hex);
+    assert!(file.draft_text.is_none());
+    assert_eq!(file.bytes, current);
+}
+
+#[test]
+fn reopen_large_cancel_preserves_close_order_and_rebuilds_clean_indices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let ctx = egui::Context::default();
+    app.new_document();
+    let keep = app.active_id.unwrap();
+    let paths = ["first.txt", "last.txt"].map(|name| dir.path().join(name));
+    for path in &paths {
+        std::fs::write(path, "x".repeat(crate::large_editor::THRESHOLD)).unwrap();
+    }
+    app.queue_open(paths.to_vec());
+    drain(&mut app, &ctx);
+    app.close_others(keep);
+    app.reopen_closed_tab();
+    app.reopen_closed_tab();
+    app.poll_background_io(&ctx);
+    app.cancel_open();
+    assert_eq!(app.files.len(), 1);
+    assert_eq!(app.active_id, Some(keep));
+    assert!(!app.opening_files());
+    assert!(app.open_errors.is_empty());
+
+    for path in paths.iter().rev() {
+        app.reopen_closed_tab();
+        drain(&mut app, &ctx);
+        let file = app.active().unwrap();
+        assert_eq!(file.path, linkage::resolved(path));
+        assert!(file.editor_state.large.active);
+        assert!(!file.is_modified());
+    }
+    assert!(!app.can_reopen_closed());
+}
+
+#[test]
+fn reopen_large_failure_retry_preserves_explicit_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.txt");
+    let mut app = app(dir.path());
+    let ctx = egui::Context::default();
+    let encoding = recovery::Encoding::Gbk;
+    std::fs::write(&path, encoding.encode(&"汉字".repeat(50_000)).unwrap()).unwrap();
+    let file = load_with_encoding(
+        &path,
+        &AtomicBool::new(false),
+        &AtomicU64::new(0),
+        &AtomicU64::new(0),
+        Some(encoding),
+    )
+    .unwrap();
+    assert!(file.editor_state.large.active);
+    app.remember_closed(&file);
+    std::fs::rename(&path, dir.path().join("moved.txt")).unwrap();
+    app.reopen_closed_tab();
+    drain(&mut app, &ctx);
+    assert_eq!(app.open_errors.len(), 1);
+    assert!(app.files.is_empty());
+    std::fs::write(&path, encoding.encode("最新").unwrap()).unwrap();
+    app.retry_open_errors();
+    drain(&mut app, &ctx);
+    assert!(app.open_errors.is_empty());
+    assert_eq!(app.active_id, Some(app.files[0].id));
+    assert_eq!(app.files[0].draft_text.as_deref(), Some("最新"));
+    assert_eq!(app.files[0].encoding, encoding);
+    assert!(!app.files[0].is_modified());
+}
+
+#[test]
+fn reopen_large_protects_existing_edits_before_and_during_loading_and_skips_discard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.txt");
+    std::fs::write(&path, "x".repeat(crate::large_editor::THRESHOLD)).unwrap();
+    let ctx = egui::Context::default();
+    for racing in [false, true] {
+        let mut app = app(dir.path());
+        app.queue_open(vec![path.clone()]);
+        drain(&mut app, &ctx);
+        app.close_tab(app.active_id.unwrap());
+        if racing {
+            app.reopen_closed_tab();
+            app.poll_background_io(&ctx);
+        }
+        app.open_paths_now(vec![path.clone()]);
+        let file = app.active_mut().unwrap();
+        let id = file.id;
+        file.activate_large(&ctx);
+        file.editor_state.large.external_replace(
+            file.draft_text.as_mut().unwrap(),
+            0..1,
+            "edited".into(),
+        );
+        assert!(file.is_modified());
+        if !racing {
+            app.new_document();
+            app.reopen_closed_tab();
+            assert!(!app.opening_files());
+        }
+        drain(&mut app, &ctx);
+        assert_eq!(app.active_id, Some(id));
+        assert_eq!(app.files.iter().filter(|f| !f.is_untitled()).count(), 1);
+        assert!(
+            app.active()
+                .unwrap()
+                .draft_text
+                .as_ref()
+                .unwrap()
+                .starts_with("edited")
+        );
+        app.request_tab_action(crate::TabAction::Close(id));
+        assert!(app.pending_close.is_some());
+        let discard = app.pending_close.take().unwrap();
+        app.apply_tab_action(discard);
+        assert!(!app.can_reopen_closed());
+    }
+}
+
+#[test]
 fn cancel_loading_ignores_late_result_and_keeps_closed_tabs_closed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.txt");
@@ -479,6 +657,7 @@ fn loading_progress_cancel_button_clears_pending_queue_without_touching_workspac
     let cancelled = Arc::new(AtomicBool::new(false));
     app.background_io.opening = Some(Opening {
         path: dir.path().join("loading.txt"),
+        view: None,
         cancel: cancelled.clone(),
         progress: Arc::new(AtomicU64::new(50)),
         total: Arc::new(AtomicU64::new(100)),
@@ -489,7 +668,7 @@ fn loading_progress_cancel_button_clears_pending_queue_without_touching_workspac
     });
     app.background_io
         .queue
-        .push_back(dir.path().join("queued.txt"));
+        .push_back((dir.path().join("queued.txt"), None));
     app.background_io.queued_total = 2;
     let ctx = egui::Context::default();
     crate::setup_fonts(&ctx);

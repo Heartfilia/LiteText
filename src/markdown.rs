@@ -66,6 +66,7 @@ pub(crate) struct State {
     images: std::collections::HashMap<String, ImageEntry>,
     /// Parsed blocks reused while the source text is unchanged.
     parse_cache: Option<(u64, usize, std::sync::Arc<Vec<Block>>)>,
+    fence_colors: crate::workspace_theme::FenceColors,
 }
 
 #[derive(Clone)]
@@ -671,6 +672,8 @@ pub(crate) fn live_editor(
     let base = image_base(file);
     ensure_images(ui.ctx(), &mut file.markdown.images, &base, &blocks);
     let images = &file.markdown.images;
+    let fence_colors = &mut file.markdown.fence_colors;
+    fence_colors.begin_frame();
     let mut table_picker = file.markdown.table_picker.take();
     let mut lang_change: Option<(usize, String)> = None;
     let mut toc_target = file.markdown.toc_target.take();
@@ -1125,6 +1128,7 @@ pub(crate) fn live_editor(
                                     pal,
                                     body,
                                     images,
+                                    fence_colors,
                                     false,
                                     highlight.clone(),
                                     lang,
@@ -1577,6 +1581,8 @@ pub(crate) fn split_editor(
     let base = image_base(file);
     ensure_images(ui.ctx(), &mut file.markdown.images, &base, &blocks);
     let images = &file.markdown.images;
+    let fence_colors = &mut file.markdown.fence_colors;
+    fence_colors.begin_frame();
     // The preview side never wraps code, tables or HTML, so those blocks are
     // measured at their natural width and can drive horizontal scrolling.
     let widest_content = natural_width(ui, &blocks, &preview, pal, body);
@@ -1719,6 +1725,7 @@ pub(crate) fn split_editor(
                                     pal,
                                     body,
                                     images,
+                                    fence_colors,
                                     true,
                                     highlight.clone(),
                                     lang,
@@ -5407,6 +5414,7 @@ fn render_block(
     pal: &Palette,
     body: f32,
     images: &Images,
+    fence_colors: &mut crate::workspace_theme::FenceColors,
     nowrap: bool,
     highlight: Option<Range<usize>>,
     lang: Lang,
@@ -5572,7 +5580,8 @@ fn render_block(
                         )
                     });
                     let text = code_body(raw);
-                    let mut job = crate::workspace_theme::code_job(
+                    let mut job = fence_colors.job(
+                        ui.ctx(),
                         &text,
                         language.as_deref().unwrap_or(""),
                         FontId::monospace(body - 1.0),
@@ -6662,6 +6671,7 @@ mod tests {
                     &pal,
                     body,
                     &Images::default(),
+                    &mut Default::default(),
                     false,
                     None,
                     Lang::ZhCn,

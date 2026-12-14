@@ -204,9 +204,9 @@ pub(crate) fn picker(
         )
     });
     let response = response.on_hover_text(if zh {
-        format!("LF: {}，CRLF: {}。回车使用 {}；选择格式将转换当前全文，可撤销，不自动保存。", counts.lf, counts.crlf, current.label())
+        format!("LF: {}，CRLF: {}。回车使用 {}；选择格式将转换全文，可撤销，遵循自动保存设置。", counts.lf, counts.crlf, current.label())
     } else {
-        format!("LF: {}, CRLF: {}. Enter uses {}. Choose to convert this document; undoable, never auto-saved.", counts.lf, counts.crlf, current.label())
+        format!("LF: {}, CRLF: {}. Enter uses {}. Conversion is undoable and follows your auto-save setting.", counts.lf, counts.crlf, current.label())
     });
     let open = enabled && ui.memory(|m| m.is_popup_open(id));
     if (response.hovered() || open) && enabled {

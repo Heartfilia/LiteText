@@ -40,6 +40,8 @@ pub(crate) enum Action {
     MarkdownItalic,
     MarkdownCode,
     MarkdownLink,
+    SaveAs,
+    GoToLine,
 }
 
 pub(crate) const ACTIONS: &[Action] = &[
@@ -77,6 +79,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::MarkdownItalic,
     Action::MarkdownCode,
     Action::MarkdownLink,
+    Action::SaveAs,
+    Action::GoToLine,
 ];
 
 impl Action {
@@ -93,6 +97,7 @@ impl Action {
             New => (command, Key::N),
             Open => (command, Key::O),
             Save => (command, Key::S),
+            SaveAs => (shift, Key::S),
             Close => (command, Key::W),
             ReopenClosed => (shift, Key::T),
             Settings => (command, Key::Comma),
@@ -109,6 +114,7 @@ impl Action {
             DeleteLine => (command, if mac { Key::Backspace } else { Key::Y }),
             Comment => (command, Key::Slash),
             Find => (command, Key::F),
+            GoToLine => (command, Key::G),
             FocusReplace => (tool, Key::F),
             NextMatch => (Modifiers::NONE, Key::F3),
             PreviousMatch => (Modifiers::SHIFT, Key::F3),
@@ -133,10 +139,11 @@ impl Action {
     fn group(self) -> usize {
         use Action::*;
         match self {
-            New | Open | Save | Close | NextTab | PreviousTab | ReopenClosed | Settings
-            | ZoomIn | ZoomOut => 0,
+            New | Open | Save | SaveAs | Close | NextTab | PreviousTab | ReopenClosed
+            | Settings | ZoomIn | ZoomOut => 0,
             Undo | Redo | Cut | Copy | Paste | SelectAll | DeleteLine | Comment => 1,
-            Find | FocusReplace | NextMatch | PreviousMatch | Replace | ReplaceAll | Count => 2,
+            Find | FocusReplace | NextMatch | PreviousMatch | Replace | ReplaceAll | Count
+            | GoToLine => 2,
             HexCase | DimZeros | Ascii | Invisible => 3,
             Palette => 0,
             MarkdownBold | MarkdownItalic | MarkdownCode | MarkdownLink => 4,
@@ -151,6 +158,7 @@ impl Action {
             New => t.new_file,
             Open => t.open_file,
             Save => t.save,
+            SaveAs => t.save_as,
             Close => t.close,
             ReopenClosed => {
                 if zh {
@@ -175,6 +183,7 @@ impl Action {
                 }
             }
             Find => t.find_replace,
+            GoToLine => t.go_to_line,
             Replace => t.replace,
             ReplaceAll => t.replace_all,
             Count => t.count_matches,
@@ -314,11 +323,32 @@ impl Action {
     }
 }
 
+type Overrides = std::collections::BTreeMap<Action, Option<KeyboardShortcut>>;
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Keymap {
     // Missing = default, null = unbound; old serialized bindings remain compatible.
-    overrides: std::collections::BTreeMap<Action, Option<KeyboardShortcut>>,
+    #[serde(deserialize_with = "load_overrides")]
+    overrides: Overrides,
+}
+
+fn load_overrides<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Overrides, D::Error> {
+    use serde::Deserialize;
+    let mut overrides = Overrides::deserialize(de)?;
+    // Older preferences may already use a newly introduced default. Leave its
+    // original owner alone and show the new action as unbound in settings.
+    for action in [Action::SaveAs, Action::GoToLine] {
+        if !overrides.contains_key(&action)
+            && overrides
+                .values()
+                .flatten()
+                .any(|&b| equivalent(b, action.binding()))
+        {
+            overrides.insert(action, None);
+        }
+    }
+    Ok(overrides)
 }
 
 impl Keymap {
@@ -437,6 +467,39 @@ pub(crate) fn take_binding(
         }
     });
     found
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SaveRequest {
+    id: u64,
+    save_as: bool,
+}
+
+// Rendered Markdown and search inputs don't share the source editor's
+// composing flag. Remember the IME owner between preedit and commit events.
+fn ime_busy(ctx: &egui::Context) -> bool {
+    let id = egui::Id::new("shortcut_ime_owner");
+    let focus = ctx.memory(|m| m.focused());
+    let mut owner = ctx
+        .data(|d| d.get_temp::<egui::Id>(id))
+        .filter(|&o| Some(o) == focus);
+    let mut busy = owner.is_some();
+    ctx.input(|i| {
+        for event in &i.events {
+            if let egui::Event::Ime(ime) = event {
+                busy = true;
+                owner = match ime {
+                    egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_) => focus,
+                    egui::ImeEvent::Disabled | egui::ImeEvent::Commit(_) => None,
+                };
+            }
+        }
+    });
+    ctx.data_mut(|d| match owner {
+        Some(owner) => d.insert_temp(id, owner),
+        None => d.remove::<egui::Id>(id),
+    });
+    busy
 }
 
 impl LiteTextApp {
@@ -605,8 +668,33 @@ impl LiteTextApp {
             || self.pending_save.is_some()
     }
 
-    /// Returns a deferred save flag so input in this frame is included in the save.
-    pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+    pub(crate) fn go_to_line(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_blocked()
+            && let Some(file) = self.active_mut()
+            && file.view == ViewMode::Text
+            && file.draft_text.is_some()
+        {
+            crate::text_tools::focus_jump_line(file, ctx);
+            self.focus_editor = None;
+        }
+    }
+
+    /// Never apply a deferred shortcut to another tab or over a new dialog.
+    pub(crate) fn finish_shortcut_save(&mut self, ctx: &egui::Context, save: Option<SaveRequest>) {
+        let Some(save) = save else { return };
+        if self.active_id != Some(save.id) || self.shortcuts_blocked() {
+            return;
+        }
+        if save.save_as {
+            self.save_as();
+        } else {
+            self.save_file(save.id);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Defer both save commands so this frame's editor input is included.
+    pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) -> Option<SaveRequest> {
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("app_keymap_managed"), true);
             d.insert_temp(
@@ -614,8 +702,9 @@ impl LiteTextApp {
                 self.shortcut_keys.clone(),
             );
         });
+        let composing = ime_busy(ctx) || self.active().is_some_and(|f| f.editor_state.composing);
         if self.shortcuts_blocked() {
-            return false;
+            return None;
         }
         if self
             .active()
@@ -628,7 +717,7 @@ impl LiteTextApp {
                 file.editor_state.caret_active = false;
             }
             ctx.request_repaint();
-            return false;
+            return None;
         }
         if self.active().is_some_and(|file| {
             file.editor_state.tools.pen.is_some() || file.editor_state.tools.pen_menu
@@ -640,7 +729,7 @@ impl LiteTextApp {
             }
             ctx.request_repaint();
         }
-        let mut save = false;
+        let mut save = None;
         for &action in ACTIONS {
             // These remain owned by the focused TextEdit, including settings inputs.
             if action.native_edit() || action.group() == 4 {
@@ -658,6 +747,11 @@ impl LiteTextApp {
             if action.group() == 3 && !hex {
                 continue;
             }
+            if matches!(action, Action::GoToLine | Action::SaveAs)
+                && (composing || ctx.memory(|m| m.any_popup_open()))
+            {
+                continue;
+            }
             if !take_binding(ctx, self.shortcut_keys.binding(action)) {
                 continue;
             }
@@ -668,7 +762,13 @@ impl LiteTextApp {
                 New => self.new_document(),
                 ReopenClosed => self.reopen_closed_tab(),
                 Open => self.open_dialog(),
-                Save => save = true,
+                Save | SaveAs => {
+                    save = self.active_id.map(|id| SaveRequest {
+                        id,
+                        save_as: action == SaveAs,
+                    });
+                }
+                GoToLine => self.go_to_line(ctx),
                 Close => {
                     if let Some(id) = self.active_id {
                         self.request_tab_action(TabAction::Close(id));
