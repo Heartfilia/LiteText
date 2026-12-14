@@ -163,15 +163,33 @@ fn off_preview_disables_hover_and_releases_wrap_space_in_both_editors() {
         let rect = ctx
             .data(|d| d.get_temp::<egui::Rect>(map.with("minimap_rect")))
             .unwrap();
-        for _ in 0..8 {
-            draw(
-                &mut app,
-                minimap::Mode::Off,
-                vec![egui::Event::PointerMoved(
-                    rect.right_center() - egui::vec2(2.0, 0.0),
-                )],
-            );
-        }
+        let mut measure = |app: &mut LiteTextApp, mode, pointer: egui::Event| {
+            for _ in 0..8 {
+                draw(app, mode, vec![pointer.clone()]);
+            }
+            // Animation uses simulated time, but large-file wrapping uses real
+            // time slices. Don't compare placeholder rows with completed rows.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while app.active().unwrap().editor_state.large.wrapping_pending() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "wrapping did not finish: mode={mode:?}, large={large}"
+                );
+                draw(app, mode, vec![pointer.clone()]);
+            }
+            // The progress label is drawn before wrapping, so the viewport only
+            // regains its full height on the next frame.
+            draw(app, mode, vec![pointer]);
+            let key = egui::Id::new(("editor_content_geometry", id));
+            ctx.data(|d| d.get_temp::<(egui::Rect, egui::Vec2)>(key))
+                .unwrap()
+                .1
+        };
+        let off_size = measure(
+            &mut app,
+            minimap::Mode::Off,
+            egui::Event::PointerMoved(rect.right_center() - egui::vec2(2.0, 0.0)),
+        );
         assert!(!app.active().unwrap().editor_state.minimap_enabled);
         assert!(!app.active().unwrap().editor_state.minimap_persistent);
         assert_eq!(
@@ -186,22 +204,7 @@ fn off_preview_disables_hover_and_releases_wrap_space_in_both_editors() {
             ctx.data(|d| d.get_temp::<std::ops::Range<usize>>(map.with("minimap_sample_range")))
                 .is_none()
         );
-        let geometry_key = egui::Id::new(("editor_content_geometry", id));
-        let off_size = ctx
-            .data(|d| d.get_temp::<(egui::Rect, egui::Vec2)>(geometry_key))
-            .unwrap()
-            .1;
-        for _ in 0..8 {
-            draw(
-                &mut app,
-                minimap::Mode::Dynamic,
-                vec![egui::Event::PointerGone],
-            );
-        }
-        let dynamic_size = ctx
-            .data(|d| d.get_temp::<(egui::Rect, egui::Vec2)>(geometry_key))
-            .unwrap()
-            .1;
+        let dynamic_size = measure(&mut app, minimap::Mode::Dynamic, egui::Event::PointerGone);
         assert_eq!(
             off_size, dynamic_size,
             "disabled preview must not reserve wrap space, large={large}"
