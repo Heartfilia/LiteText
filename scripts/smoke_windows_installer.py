@@ -179,6 +179,33 @@ def smoke(work, arch, tag):
         pass
     else:
         raise RuntimeError("Context menu not removed")
+
+
+def cleanup_workdir(work):
+    # Inno's uninstaller can still be locked briefly after subprocess.run returns.
+    # Retry only cleanup, never the installation, uninstallation or assertions.
+    deadline = time.monotonic() + 20
+    warned = False
+    while True:
+        try:
+            work.cleanup()
+            return
+        except OSError as error:
+            remaining = deadline - time.monotonic()
+            if getattr(error, "winerror", None) not in (5, 32, 33) or remaining <= 0:
+                raise
+            if not warned:
+                print(f"Waiting for Windows to release installer test files: {error}", flush=True)
+                warned = True
+            time.sleep(min(0.5, remaining))
+
+
+def run_smoke(arch, tag):
+    work = tempfile.TemporaryDirectory(prefix="litetext-setup-")
+    try:
+        smoke(Path(work.name), arch, tag)
+    finally:
+        cleanup_workdir(work)
     print(f"Windows installer smoke passed: {arch} {tag}")
 
 
@@ -188,5 +215,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true":
         parser.error("Only run in a disposable Windows Actions user profile")
-    with tempfile.TemporaryDirectory(prefix="litetext-setup-") as directory:
-        smoke(Path(directory), args.arch, os.environ["LITETEXT_VERSION"])
+    run_smoke(args.arch, os.environ["LITETEXT_VERSION"])
