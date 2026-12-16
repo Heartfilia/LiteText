@@ -446,6 +446,8 @@ fn new_defaults_respect_legacy_owners_and_can_be_remapped_or_cleared() {
         .insert(Action::Save, Some(Action::SaveAs.binding()));
     map.overrides
         .insert(Action::Find, Some(Action::GoToLine.binding()));
+    map.overrides
+        .insert(Action::New, Some(Action::SelectNextOccurrence.binding()));
     let roundtrip = |map: &Keymap| {
         serde_json::from_str::<Keymap>(&serde_json::to_string(map).unwrap()).unwrap()
     };
@@ -464,6 +466,7 @@ fn new_defaults_respect_legacy_owners_and_can_be_remapped_or_cleared() {
     for (action, owner) in [
         (Action::SaveAs, Action::Save),
         (Action::GoToLine, Action::Find),
+        (Action::SelectNextOccurrence, Action::New),
     ] {
         assert!(app.shortcut_keys.binding(action).is_none());
         assert_eq!(app.shortcut_keys.set(action, action.binding()), Err(owner));
@@ -491,6 +494,99 @@ fn editor_frame(ctx: &egui::Context, app: &mut LiteTextApp, events: Vec<egui::Ev
         });
         app.finish_shortcut_save(ctx, save);
     });
+}
+
+#[test]
+fn multi_edit_shortcuts_append_wrap_and_commit_across_editor_windows() {
+    for large in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = LiteTextApp::default();
+        app.new_document();
+        let middle = "unchanged\r\n".repeat(if large { 30_000 } else { 1 });
+        let original = format!("词语 词语表\r\n{middle}词语");
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some(original.clone());
+        file.sync_draft();
+        let end = original.chars().count();
+        file.editor_state.pending_selection = Some(end..end);
+        editor_frame(&ctx, &mut app, vec![]);
+        let id = egui::Id::new(if large { "large_editor" } else { "draft_editor" })
+            .with(app.active_id.unwrap());
+        ctx.memory_mut(|m| m.request_focus(id));
+        editor_frame(&ctx, &mut app, vec![]);
+        editor_frame(&ctx, &mut app, vec![key(Action::SelectNextOccurrence)]);
+        assert_eq!(app.active().unwrap().editor_state.selected_characters, 2);
+        editor_frame(&ctx, &mut app, vec![key(Action::SelectNextOccurrence)]);
+        assert_eq!(app.active().unwrap().editor_state.selected_characters, 4);
+        editor_frame(&ctx, &mut app, vec![egui::Event::Text("A".into())]);
+        let once = format!("A 词语表\r\n{middle}A");
+        assert_eq!(app.active().unwrap().draft_text.as_ref(), Some(&once));
+        editor_frame(&ctx, &mut app, vec![egui::Event::Paste("好".into())]);
+        let twice = format!("A好 词语表\r\n{middle}A好");
+        assert_eq!(app.active().unwrap().draft_text.as_ref(), Some(&twice));
+        editor_frame(&ctx, &mut app, vec![key(Action::Undo)]);
+        assert_eq!(app.active().unwrap().draft_text.as_ref(), Some(&once));
+        editor_frame(&ctx, &mut app, vec![key(Action::Undo)]);
+        assert_eq!(app.active().unwrap().draft_text.as_ref(), Some(&original));
+        editor_frame(&ctx, &mut app, vec![key(Action::Redo)]);
+        assert_eq!(app.active().unwrap().draft_text.as_ref(), Some(&once));
+    }
+}
+
+#[test]
+fn multi_edit_explicit_selection_is_literal_and_does_not_steal_other_inputs() {
+    let ctx = egui::Context::default();
+    let mut app = LiteTextApp::default();
+    app.new_document();
+    let file = app.active_mut().unwrap();
+    file.draft_text = Some("aa 你a\r\nA".into());
+    file.sync_draft();
+    file.editor_state.pending_selection = Some(0..1);
+    editor_frame(&ctx, &mut app, vec![]);
+    let id = egui::Id::new("draft_editor").with(app.active_id.unwrap());
+    ctx.memory_mut(|m| m.request_focus(id));
+    editor_frame(&ctx, &mut app, vec![key(Action::SelectAllOccurrences)]);
+    assert_eq!(app.active().unwrap().editor_state.selected_characters, 3);
+    editor_frame(&ctx, &mut app, vec![egui::Event::Ime(egui::ImeEvent::Commit("字".into()))]);
+    assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("字字 你字\r\nA"));
+    editor_frame(&ctx, &mut app, vec![chord(KeyboardShortcut::new(Modifiers::NONE, Key::Backspace))]);
+    assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(" 你\r\nA"));
+    editor_frame(&ctx, &mut app, vec![chord(KeyboardShortcut::new(Modifiers::NONE, Key::Escape))]);
+    assert!(!crate::multi_edit::active(app.active().unwrap()));
+    let _ = ctx.run(input(vec![key(Action::SelectNextOccurrence), key(Action::DuplicateLineDown)]), |ctx| {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("another_input")));
+        app.handle_shortcuts(ctx);
+        assert!(take(ctx, Action::SelectNextOccurrence));
+        assert!(take(ctx, Action::DuplicateLineDown));
+    });
+    assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(" 你\r\nA"));
+}
+
+#[test]
+fn multi_edit_line_shortcuts_preserve_crlf_and_undo() {
+    for large in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = LiteTextApp::default();
+        app.new_document();
+        let prefix = "unchanged\r\n".repeat(if large { 30_000 } else { 0 });
+        let original = format!("{prefix}一\r\n二");
+        let end = original.chars().count();
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some(original.clone());
+        file.sync_draft();
+        file.editor_state.pending_selection = Some(end..end);
+        editor_frame(&ctx, &mut app, vec![]);
+        let id = egui::Id::new(if large { "large_editor" } else { "draft_editor" })
+            .with(app.active_id.unwrap());
+        ctx.memory_mut(|m| m.request_focus(id));
+        editor_frame(&ctx, &mut app, vec![]);
+        for (action, suffix) in [(Action::MoveLineUp, "二\r\n一"), (Action::DuplicateLineDown, "一\r\n二\r\n二")] {
+            editor_frame(&ctx, &mut app, vec![key(action)]);
+            assert_eq!(app.active().unwrap().draft_text.as_ref(), Some(&format!("{prefix}{suffix}")));
+            editor_frame(&ctx, &mut app, vec![key(Action::Undo)]);
+            assert_eq!(app.active().unwrap().draft_text.as_ref(), Some(&original));
+        }
+    }
 }
 
 #[test]

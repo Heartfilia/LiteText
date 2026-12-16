@@ -561,6 +561,9 @@ impl LiteTextApp {
             match receiver.try_recv() {
                 Ok(results) => {
                     for result in results {
+                        if self.data_tools.following(result.id) {
+                            continue;
+                        }
                         if let Some(file) = self.files.iter_mut().find(|file| {
                             file.id == result.id
                                 && file.path == result.path
@@ -753,7 +756,11 @@ impl LiteTextApp {
         for file in self
             .files
             .iter()
-            .filter(|file| !file.path.as_os_str().is_empty() && file.disk.pending.is_none())
+            .filter(|file| {
+                !file.path.as_os_str().is_empty()
+                    && file.disk.pending.is_none()
+                    && !self.data_tools.following(file.id)
+            })
         {
             let baseline = self
                 .background_io

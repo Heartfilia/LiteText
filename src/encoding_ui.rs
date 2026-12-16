@@ -127,6 +127,7 @@ impl LiteTextApp {
             return;
         };
         if self.status_controls_blocked()
+            || file.editor_state.read_only
             || file.draft_text.is_none()
             || encoding == Encoding::Lossy
             || reopen && file.path.as_os_str().is_empty()
@@ -239,6 +240,7 @@ impl LiteTextApp {
                     if let Some(file) = self.files.iter_mut().find(|file| {
                         file.id == task.id
                             && file.path == task.path
+                            && !file.editor_state.read_only
                             && (
                                 file.content_revision,
                                 file.editor_state.large.revision,
@@ -257,8 +259,11 @@ impl LiteTextApp {
                                 loaded.content_revision = file.content_revision + 1;
                                 loaded.saved_generation = file.saved_generation + 1;
                                 loaded.editor_state.tools.wrap = file.editor_state.tools.wrap;
+                                loaded.editor_state.no_pairs = file.editor_state.no_pairs;
                                 loaded.editor_state.tools.whitespace =
                                     file.editor_state.tools.whitespace;
+                                loaded.editor_state.tools.highlight_selection =
+                                    file.editor_state.tools.highlight_selection;
                                 loaded.language_override = file.language_override.clone();
                                 *file = *loaded;
                                 for name in ["draft_editor", "large_editor"] {

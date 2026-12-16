@@ -132,7 +132,7 @@ impl LiteTextApp {
         let Some(file) = self
             .files
             .iter()
-            .find(|file| file.id == id && !file.path.as_os_str().is_empty())
+            .find(|file| file.id == id && !file.editor_state.read_only && !file.path.as_os_str().is_empty())
         else {
             return;
         };
@@ -218,6 +218,7 @@ impl LiteTextApp {
                 Ok(result) => {
                     if !self.files.iter().any(|file| {
                         file.id == task.id
+                            && !file.editor_state.read_only
                             && file.path == task.path
                             && revision(file) == task.revision
                     }) {
@@ -248,11 +249,13 @@ impl LiteTextApp {
                             // query/replace/regex/wrap/whitespace/pen preferences.
                             tools.apply_edit(0..file.byte_len(), loaded.byte_len());
                             tools.marks.clear();
+                            tools.bookmarks.clear();
                             tools.focus_find = None;
                             tools.pending_action = None;
                             tools.search_error = None;
                             tools.not_found = false;
                             loaded.editor_state.tools = tools;
+                            loaded.editor_state.no_pairs = file.editor_state.no_pairs;
                             loaded.editor_state.font_size = file.editor_state.font_size;
                             loaded.language_override = file.language_override.clone();
                             // Reload content, not the tab's Markdown presentation.

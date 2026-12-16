@@ -8,7 +8,7 @@ use std::{
     time::SystemTime,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum External {
     Changed,
     Missing,

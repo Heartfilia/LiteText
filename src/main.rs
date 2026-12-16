@@ -8,18 +8,23 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod advanced_search;
+mod data_tools;
+mod navigation;
 mod auto_save;
 mod background_io;
 mod block_select;
 mod cache_center;
 mod cache_cleanup;
 mod changes;
+mod clipboard_diff;
 mod command_palette;
 mod conflict_ui;
 mod curl_plugin;
 mod diagnostics;
 mod draft_labels;
 mod editor;
+mod editing;
 #[cfg(test)]
 mod editor_regressions;
 mod encoding_ui;
@@ -32,14 +37,17 @@ mod external_save_tests;
 mod file_actions;
 mod file_open;
 mod fonts;
+mod hex_search;
 mod i18n;
 mod ime;
 mod indentation;
 mod insert_time;
 mod json_plugin;
+mod json_tools;
 mod large_editor;
 mod line_commands;
 mod line_endings;
+mod line_tools;
 mod linkage;
 mod markdown;
 mod markdown_export;
@@ -53,6 +61,7 @@ mod minimap;
 mod minimap_hex_tests;
 #[cfg(test)]
 mod minimap_text_tests;
+mod multi_edit;
 mod multiline_tabs;
 mod new_window;
 mod notebook;
@@ -65,20 +74,27 @@ mod recovery;
 mod reload;
 mod rename_draft;
 mod scratch;
+mod search_history;
 #[cfg(test)]
 #[path = "settings_popup_tests.rs"]
 mod settings_popup_tests;
 mod shortcuts;
 mod smoke;
+mod split;
 mod sql_plugin;
 #[cfg(test)]
 #[path = "status_bar_tests.rs"]
 mod status_bar_tests;
 mod tab_clicks;
 mod tab_close_button;
+mod tab_drag;
+mod tab_transfer;
 mod terminal;
+#[cfg(any(target_os = "macos", windows, test))]
+mod title_bar;
 mod text_conversion;
 mod text_diff;
+mod text_processing;
 mod text_tools;
 mod timing;
 mod typing_effects;
@@ -141,14 +157,23 @@ fn main() -> eframe::Result {
     let paths = file_open::argument_paths(std::env::args_os().skip(1));
     #[cfg(target_os = "macos")]
     let _file_open_handler = file_open::macos::install();
+    let drop_pos = tab_transfer::startup_position();
+    let transfer = drop_pos.map(|_| tab_transfer::State::for_drop());
+    #[cfg(not(test))]
+    std::thread::spawn(crate::workspace_theme::preload_syntaxes);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("LiteText")
+        // The tab preview shares the root GL context on macOS.
+        .with_transparent(cfg!(target_os = "macos"))
         .with_icon(app_icon())
         .with_min_inner_size([640.0, 420.0])
         .with_inner_size([1080.0, 720.0]);
     // 恢复上次关闭时的窗口大小与位置
     if let Some(ws) = load_window_state() {
         viewport = viewport.with_inner_size(ws.size).with_position(ws.pos);
+    }
+    if let Some(pos) = drop_pos {
+        viewport = viewport.with_position(pos);
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -163,10 +188,6 @@ fn main() -> eframe::Result {
             ime::install(&cc.egui_ctx);
             #[cfg(target_os = "macos")]
             file_open::macos::bind(&cc.egui_ctx);
-            {
-                let _timing = timing::phase("startup.fonts");
-                setup_fonts(&cc.egui_ctx);
-            }
             let mut app: LiteTextApp = {
                 let _timing = timing::phase("startup.load_state");
                 cc.storage
@@ -188,14 +209,16 @@ fn main() -> eframe::Result {
             app.initialize_diagnostics();
             {
                 let _timing = timing::phase("startup.restore_session");
-                app.restore_session();
+                if let Some(transfer) = transfer {
+                    app.tab_transfer = transfer;
+                } else {
+                    app.restore_session();
+                }
             }
             {
                 let _timing = timing::phase("startup.queue_open");
                 app.open_paths(paths);
             }
-            #[cfg(not(test))]
-            std::thread::spawn(crate::workspace_theme::preload_syntaxes);
             Ok(Box::new(app))
         }),
     )
@@ -457,7 +480,7 @@ fn build_font_definitions() -> egui::FontDefinitions {
     let mut symbols_ok = false;
     for path in SYMBOL_CANDIDATES {
         if let Ok(bytes) = std::fs::read(path)
-            && let Ok(font) = ab_glyph::FontVec::try_from_vec_and_index(bytes.clone(), 0)
+            && let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, 0)
             && ab_glyph::Font::glyph_id(&font, '␀').0 != 0
         {
             fonts.font_data.insert(
@@ -540,7 +563,7 @@ fn build_font_definitions() -> egui::FontDefinitions {
 fn load_validated_cjk(path: &str) -> Option<egui::FontData> {
     const CJK_Y_OFFSET_FACTOR: f32 = 0.04;
     let mut bytes = std::fs::read(path).ok()?;
-    let font = ab_glyph::FontVec::try_from_vec_and_index(bytes.clone(), 0).ok()?;
+    let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, 0).ok()?;
     if ab_glyph::Font::glyph_id(&font, '中').0 == 0 {
         return None;
     }
@@ -747,6 +770,20 @@ struct LiteTextApp {
     #[serde(skip)]
     text_diff: text_diff::State,
     #[serde(skip)]
+    clipboard_diff: clipboard_diff::State,
+    #[serde(skip)]
+    on_top: bool,
+    #[serde(skip)]
+    text_processing: text_processing::State,
+    #[serde(skip)]
+    advanced_search: advanced_search::State,
+    #[serde(skip)]
+    data_tools: data_tools::State,
+    #[serde(skip)]
+    navigation: navigation::History,
+    #[serde(skip)]
+    hex_search: hex_search::State,
+    #[serde(skip)]
     external_diff: external_diff::State,
     #[cfg(test)]
     #[serde(skip)]
@@ -770,12 +807,11 @@ struct LiteTextApp {
     /// 弹窗打开时刻（用于"点击外部关闭"的防误触）
     #[serde(skip)]
     popup_opened_at: Option<f64>,
-    /// 正在拖拽排序的标签 id
+    /// 当前拖动的标签及按下时的抓取位置。
     #[serde(skip)]
-    tab_drag_id: Option<u64>,
-    /// 拖拽开始时指针相对标签左缘的偏移
+    tab_drag: Option<tab_drag::Drag>,
     #[serde(skip)]
-    tab_grab_dx: f32,
+    tab_transfer: tab_transfer::State,
     #[serde(skip)]
     reveal_tab: Option<u64>,
     /// 右侧工具栏实测宽度（上一帧），用于标签区自适应
@@ -901,6 +937,13 @@ impl Default for LiteTextApp {
             recent_closed: Default::default(),
             rename_draft: None,
             text_diff: Default::default(),
+            clipboard_diff: Default::default(),
+            on_top: false,
+            text_processing: Default::default(),
+            advanced_search: Default::default(),
+            data_tools: Default::default(),
+            navigation: Default::default(),
+            hex_search: Default::default(),
             external_diff: Default::default(),
             #[cfg(test)]
             new_window_requested: false,
@@ -913,8 +956,8 @@ impl Default for LiteTextApp {
             recent_files: Vec::new(),
             active_id: None,
             popup_opened_at: None,
-            tab_drag_id: None,
-            tab_grab_dx: 0.0,
+            tab_drag: None,
+            tab_transfer: Default::default(),
             reveal_tab: None,
             right_controls_w: 105.0,
             popup_pos: None,
@@ -1026,7 +1069,7 @@ impl LoadedFile {
         let saved = self.saved_encoding.decode_as(&self.saved_bytes);
         self.saved_large_revision = self.editor_state.large.import_history(
             ctx,
-            self.id,
+            self.editor_key(),
             text,
             self.editor_state.cursor,
             saved.as_deref(),
@@ -1034,9 +1077,10 @@ impl LoadedFile {
         self.editor_state.large.active = true;
         self.editor_state.large.set_encoding(text, self.encoding);
         // Transfer focus without changing the document cursor or selection.
-        let old = egui::Id::new("draft_editor").with(self.id);
+        let key = self.editor_key();
+        let old = egui::Id::new("draft_editor").with(key);
         if ctx.memory(|m| m.has_focus(old)) {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("large_editor").with(self.id)));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("large_editor").with(key)));
         }
     }
     fn prepare_changes(&mut self) {
@@ -1211,6 +1255,8 @@ enum ViewMode {
 
 /// 标签页右键菜单动作。
 enum TabAction {
+    Editing(u64, editing::Command, egui::Context),
+    Split(u64, Option<split::Direction>, egui::Context),
     Close(u64),
     CloseOthers(u64),
     CloseLeft(u64),
@@ -1227,6 +1273,7 @@ enum MenuAction {
     ExportHtml,
     NewWindow,
     ReopenClosed,
+    TextProcessing,
     CompareText,
     Recent(PathBuf),
     Settings,
@@ -1435,7 +1482,16 @@ impl LiteTextApp {
         }
     }
 
+    fn reject_locked_save(&mut self, id: u64) -> bool {
+        if let Some(f) = self.files.iter().find(|f| f.id == id && f.editor_state.read_only) {
+            self.io_error = Some(format!("{}: {}", f.name, if self.lang == Lang::ZhCn {"请先取消只读模式再保存"} else {"Turn off read-only mode before saving"}));
+            return true;
+        }
+        false
+    }
+
     fn save_file(&mut self, id: u64) -> bool {
+        if self.reject_locked_save(id) {return false;}
         if let Some(file) = self.files.iter_mut().find(|f| f.id == id) {
             linkage::check(file, true);
             if file.disk.pending.is_some() {
@@ -1465,6 +1521,7 @@ impl LiteTextApp {
     }
 
     fn commit_save(&mut self, id: u64, target: &std::path::Path, expected: Option<&[u8]>) -> bool {
+        if self.reject_locked_save(id) {return false;}
         if self.files.iter().any(|f| {
             f.id != id
                 && !f.path.as_os_str().is_empty()
@@ -1516,7 +1573,8 @@ impl LiteTextApp {
             | TabAction::CloseOthers(id)
             | TabAction::CloseLeft(id)
             | TabAction::CloseRight(id) => *id,
-            TabAction::OpenFolder(_)
+            TabAction::Editing(..) | TabAction::Split(..)
+            | TabAction::OpenFolder(_)
             | TabAction::Reload(_)
             | TabAction::Pin(_)
             | TabAction::Rename(_) => return Vec::new(),
@@ -1534,7 +1592,8 @@ impl LiteTextApp {
                         TabAction::CloseOthers(_) => f.id != target,
                         TabAction::CloseLeft(_) => *i < pos,
                         TabAction::CloseRight(_) => *i > pos,
-                        TabAction::OpenFolder(_)
+                        TabAction::Editing(..) | TabAction::Split(..)
+                        | TabAction::OpenFolder(_)
                         | TabAction::Reload(_)
                         | TabAction::Pin(_)
                         | TabAction::Rename(_) => false,
@@ -1546,6 +1605,16 @@ impl LiteTextApp {
 
     fn apply_tab_action(&mut self, action: TabAction) {
         match action {
+            TabAction::Editing(id,cmd,ctx) => return self.editing_command(&ctx,id,cmd),
+            TabAction::Split(id, direction, ctx) => {
+                if let Some(file) = self.files.iter_mut().find(|file| file.id == id) {
+                    file.set_split(&ctx, direction);
+                    if self.active_id == Some(id) {
+                        self.focus_editor = Some(id);
+                    }
+                    ctx.request_repaint();
+                }
+            }
             TabAction::Pin(id) => {
                 self.toggle_pin(id);
                 self.backup_or_report();
@@ -2048,7 +2117,7 @@ fn tab_slot_for_pointer(pointer_x: f32, origin_x: f32, tab_step: f32, others_len
     (((pointer_x - origin_x) / tab_step).floor() as isize).clamp(0, others_len as isize) as usize
 }
 
-/// 非拖拽标签的槽位 x 坐标：在动画间隙位置腾出一个槽位。
+/// 非拖拽标签的槽位 x 坐标：在预览落点腾出一个槽位。
 fn layout_tab_xs(others_len: usize, origin_x: f32, tab_step: f32, gap_x: Option<f32>) -> Vec<f32> {
     let mut xs = Vec::with_capacity(others_len);
     let mut x = origin_x;
@@ -2093,24 +2162,40 @@ fn elide_tab_title(title: &str, max_width: f32, measure: impl Fn(&str) -> f32) -
     format!("{}...", &title[..starts[lo]])
 }
 
-fn paint_tab_title(painter: &egui::Painter, rect: egui::Rect, title: &str, color: Color32) {
+fn paint_tab_title(
+    painter: &egui::Painter,
+    tab: egui::Rect,
+    available: egui::Rect,
+    title: &str,
+    color: Color32,
+) {
+    // Padding belongs to the tab edges, not to the inside of the split button.
+    let padded = tab.shrink2(egui::vec2(TAB_TITLE_PADDING, 0.0));
+    paint_tab_label(painter, tab, padded.intersect(available), title, color);
+}
+
+fn paint_tab_label(
+    painter: &egui::Painter,
+    tab: egui::Rect,
+    text_rect: egui::Rect,
+    title: &str,
+    color: Color32,
+) {
+    if text_rect.width() <= 0.0 {
+        return;
+    }
     let font = FontId::proportional(12.0);
-    let text_rect = rect.shrink2(egui::vec2(TAB_TITLE_PADDING, 0.0));
-    let title = elide_tab_title(title, text_rect.width().max(0.0), |text| {
+    let title = elide_tab_title(title, text_rect.width(), |text| {
         painter
             .layout_no_wrap(text.to_owned(), font.clone(), color)
             .size()
             .x
     });
-    painter
-        .with_clip_rect(painter.clip_rect().intersect(text_rect))
-        .text(
-            text_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            title,
-            font,
-            color,
-        );
+    let galley = painter.layout_no_wrap(title, font, color);
+    // Center on the whole tab. Only move as far as a control requires.
+    let mut pos = tab.center() - galley.size() * 0.5;
+    pos.x = pos.x.min(text_rect.right() - galley.size().x).max(text_rect.left());
+    painter.with_clip_rect(text_rect).galley(pos, galley, color);
 }
 
 /// 落位：把拖拽标签插入目标槽位。
@@ -2277,6 +2362,18 @@ fn format_size(size: u64) -> String {
 // ---------------------------------------------------------------------------
 
 impl eframe::App for LiteTextApp {
+    #[cfg(target_os = "macos")]
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // Only the immediate drag viewport needs a transparent background.
+        visuals.panel_fill.to_opaque().to_normalized_gamma_f32()
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "macos")]
+        title_bar::sync_system_theme(raw, &self.workspace_theme);
+        self.tab_drag_input(ctx, raw);
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.scratch_flush(None, true);
         #[cfg(test)]
@@ -2358,6 +2455,7 @@ impl eframe::App for LiteTextApp {
         #[cfg(not(test))]
         self.schedule_update_check(ctx);
         self.poll_background_io(ctx);
+        self.poll_tab_transfer(ctx, frame);
         self.poll_search(ctx);
         // 跟踪窗口几何（外框），供退出时持久化
         if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
@@ -2365,6 +2463,7 @@ impl eframe::App for LiteTextApp {
             self.window_pos = Some([rect.left(), rect.top()]);
         }
 
+        self.poll_clipboard_diff(ctx);
         let pending_shortcut = self.handle_shortcuts(ctx);
         #[cfg(target_os = "macos")]
         {
@@ -2398,6 +2497,8 @@ impl eframe::App for LiteTextApp {
         self.migrate_legacy_theme();
         let palette = self.workspace_theme.palette(system_theme);
         let pal = &palette;
+        #[cfg(any(target_os = "macos", windows))]
+        title_bar::sync(ctx, frame, &self.workspace_theme, pal);
         if self.applied.as_ref() != Some(pal) {
             apply_style(ctx, pal);
             self.applied = Some(palette);
@@ -2454,6 +2555,8 @@ impl eframe::App for LiteTextApp {
         self.status_bar(ctx, pal);
         if in_hex {
             self.hex_toolbar(ctx, pal);
+        } else {
+            self.hex_search.reset();
         }
 
         // 右侧 Data Inspector：在顶栏之后添加，标题与 Address 表头同一水平线对齐
@@ -2461,6 +2564,7 @@ impl eframe::App for LiteTextApp {
             self.data_inspector(ctx, pal);
         }
 
+        let explicit_jump = self.active().is_some_and(|file| file.editor_state.pending_selection.is_some());
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -2502,10 +2606,14 @@ impl eframe::App for LiteTextApp {
                 }
             });
 
+        self.record_location(explicit_jump || ctx.input(|i| i.pointer.primary_pressed()));
         self.execute_context_plugin(ctx);
         self.observe_diagnostics();
         self.command_palette(ctx, pal);
         self.settings_window(ctx, pal);
+        self.text_processing_window(ctx);
+        self.advanced_search_window(ctx, pal);
+        self.data_window(ctx, pal);
         self.plugin_error_window(ctx);
         self.curl_target_menu(ctx, pal);
         self.text_diff_window(ctx, pal);
@@ -2613,6 +2721,7 @@ impl LiteTextApp {
             "Text conversion"
         });
         let plugins_label = submenu_label(t.plugins);
+        let processing_label = text_processing::title(self.lang);
         let whitespace_label = submenu_label(if self.lang == Lang::ZhCn {
             "空白符处理"
         } else {
@@ -2649,6 +2758,7 @@ impl LiteTextApp {
                             export_width_label,
                             new_window_label,
                             &recent_label,
+                            processing_label,
                             &plugins_label,
                             t.settings,
                             if self.lang == Lang::ZhCn {
@@ -2666,7 +2776,7 @@ impl LiteTextApp {
                             action = Some(MenuAction::Open);
                         }
                         app_menu_separator(ui, pal);
-                        let enabled = self.active().is_some() && !self.shortcuts_blocked();
+                        let enabled = self.active().is_some_and(|f| !f.editor_state.read_only) && !self.shortcuts_blocked();
                         let save_as = ui
                             .add_enabled_ui(enabled, |ui| app_menu_row(ui, t.save_as, false, pal))
                             .inner;
@@ -2723,6 +2833,14 @@ impl LiteTextApp {
                             self.recent_files.retain(|p| p.is_file());
                         }
                         app_menu_separator(ui, pal);
+                        let processing = ui
+                            .add_enabled_ui(!self.shortcuts_blocked(), |ui| {
+                                app_menu_row(ui, processing_label, self.text_processing.open, pal)
+                            })
+                            .inner;
+                        if processing.clicked() {
+                            action = Some(MenuAction::TextProcessing);
+                        }
                         let plugins = app_menu_row(ui, &plugins_label, self.menu_plugins_open, pal);
                         plugins_row = plugins.rect;
                         if plugins.hovered() || plugins.clicked() {
@@ -3091,6 +3209,7 @@ impl LiteTextApp {
             Some(MenuAction::ExportHtml) => self.export_markdown_html(),
             Some(MenuAction::NewWindow) => self.open_new_window(),
             Some(MenuAction::ReopenClosed) => self.reopen_closed_tab(),
+            Some(MenuAction::TextProcessing) => self.text_processing.open = true,
             Some(MenuAction::CompareText) => self.text_diff.open = true,
             Some(MenuAction::Recent(path)) => self.open_paths(vec![path]),
             Some(MenuAction::Settings) => {
@@ -3121,6 +3240,10 @@ impl LiteTextApp {
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, pal: &Palette) {
+        for file in &mut self.files {
+            file.check_split(ctx);
+        }
+        self.update_tab_drag(ctx, pal);
         if !self.vertical_tabs && self.multiline_tabs {
             self.multiline_tab_bar(ctx, pal);
             return;
@@ -3201,7 +3324,7 @@ impl LiteTextApp {
                                     let origin_x = ui.cursor().left();
                                     let content_top = ui.cursor().top();
                                     let pointer = ui.input(|i| i.pointer.interact_pos());
-                                    let dragging_id = self.tab_drag_id;
+                                    let dragging_id = self.tab_drag.map(|drag| drag.id);
 
                                     let ids: Vec<u64> = self
                                         .files
@@ -3216,40 +3339,28 @@ impl LiteTextApp {
                                         .copied()
                                         .collect();
 
-                                    // 拖拽时计算目标槽位，间隙位置做平滑动画
-                                    let hover_slot = dragging_id.and_then(|_| {
-                                        pointer.map(|p| {
-                                            tab_slot_for_pointer(
-                                                p.x,
-                                                origin_x,
-                                                tab_step,
-                                                others.len(),
-                                            )
-                                        })
+                                    // 以浮动标签中心计算落点，预览和松手使用同一个槽位。
+                                    let hover_slot = self.tab_drag.and_then(|drag| {
+                                        let pos = pointer.filter(|p| ui.clip_rect().contains(*p))?;
+                                        Some(tab_slot_for_pointer(
+                                            drag.rect(pos).center().x, origin_x, tab_step, others.len(),
+                                        ))
                                     });
-                                    let gap_x = hover_slot.map(|s| {
-                                        origin_x
-                                            + ui.ctx().animate_value_with_time(
-                                                egui::Id::new("tab_gap"),
-                                                s as f32 * tab_step,
-                                                0.15,
-                                            )
-                                    });
+                                    let gap_x = hover_slot.or_else(|| {
+                                        ids.iter().position(|&id| Some(id) == dragging_id)
+                                    }).map(|slot| origin_x + slot as f32 * tab_step);
 
-                                    // 非拖拽标签：跳过动画间隙后的槽位 x 坐标
+                                    // 非拖拽标签：跳过落点槽位
                                     let xs = layout_tab_xs(others.len(), origin_x, tab_step, gap_x);
 
                                     // 间隙槽位可视化（含末尾间隙）
-                                    if let Some(gx) = gap_x {
+                                    if let (Some(gx), Some(drag)) = (gap_x, self.tab_drag) {
                                         let gap_rect = egui::Rect::from_min_size(
                                             egui::pos2(gx, content_top + 6.0),
-                                            egui::vec2(tab_w, 26.0),
+                                            egui::vec2(tab_w, drag.size.y),
                                         );
-                                        ui.painter().rect_filled(
-                                            gap_rect,
-                                            6.0,
-                                            pal.accent.gamma_multiply(0.15),
-                                        );
+                                        ui.interact(gap_rect, self.tab_widget_id(drag.id), egui::Sense::click_and_drag());
+                                        tab_drag::placeholder(ui, gap_rect, pal);
                                     }
 
                                     // 非拖拽标签
@@ -3272,15 +3383,8 @@ impl LiteTextApp {
                                                 egui::pos2(xs[i] + tab_w, content_top + 32.0),
                                             )
                                         };
-                                        let (rect, mut resp) = (
-                                            rect,
-                                            ui.interact(
-                                                rect,
-                                                egui::Id::new("file_tab").with(id),
-                                                egui::Sense::click_and_drag(),
-                                            ),
-                                        );
-                                        resp = resp.on_hover_ui(|ui| self.tab_hover_ui(ui, id));
+                                        let resp = ui.interact(rect, self.tab_widget_id(id), egui::Sense::click_and_drag())
+                                            .on_hover_ui(|ui| self.tab_hover_ui(ui, id));
                                         ui.ctx().data_mut(|data| {
                                             data.insert_temp(
                                                 egui::Id::new(("normal_tab_rect", id)),
@@ -3349,13 +3453,15 @@ impl LiteTextApp {
                                         let title_rect = if self.tab_close_mode.allows_button() {
                                             egui::Rect::from_min_max(
                                                 rect.min,
-                                                rect.max - egui::vec2(22.0, 0.0),
+                                                rect.max - egui::vec2(23.0, 0.0),
                                             )
                                         } else {
                                             rect
                                         };
+                                        let (title_rect, split_action) = self.split_icon(ui, id, title_rect, pal);
                                         paint_tab_title(
                                             &p,
+                                            rect,
                                             title_rect,
                                             &title,
                                             if active {
@@ -3366,15 +3472,15 @@ impl LiteTextApp {
                                         );
 
                                         let mut switch = false;
-                                        let mut action: Option<TabAction> = None;
-                                        if resp.clicked() && !active {
+                                        let mut action = split_action;
+                                        if resp.clicked() && !active && action.is_none() {
                                             switch = true;
                                         }
                                         let close_by_double = self.tab_close_mode.allows_double()
-                                            && resp.double_clicked();
+                                            && split::double_close(&resp, id);
                                         let close_by_middle = self.tab_close_mode.allows_middle()
                                             && resp.clicked_by(egui::PointerButton::Middle);
-                                        if button_close || close_by_double || close_by_middle {
+                                        if action.is_none() && (button_close || close_by_double || close_by_middle) {
                                             action = Some(TabAction::Close(id));
                                         }
                                         resp.context_menu(|menu| {
@@ -3389,81 +3495,15 @@ impl LiteTextApp {
                                             self.inspector_popup = None;
                                         }
 
-                                        if resp.drag_started() && self.tab_drag_id.is_none() {
-                                            self.tab_drag_id = Some(id);
-                                            if let Some(p) = resp.interact_pointer_pos() {
-                                                self.tab_grab_dx = p.x - rect.left();
-                                            }
-                                        }
-                                        if self.tab_drag_id == Some(id) {
-                                            resp = resp.on_hover_cursor(egui::CursorIcon::Move);
-                                        }
-                                        if resp.drag_stopped() {
-                                            self.tab_drag_id = None;
-                                        }
-
                                         if let Some(action) = action {
                                             pending_tab_action = Some(action);
                                         }
                                     }
 
-                                    // 拖拽中的标签：跟随指针悬浮显示
-                                    if let (Some(drag_id), Some(p)) = (dragging_id, pointer) {
-                                        let title = self.tab_title(drag_id);
-                                        let float_rect = egui::Rect::from_min_size(
-                                            egui::pos2(p.x - self.tab_grab_dx, content_top + 2.0),
-                                            egui::vec2(tab_w, 26.0),
-                                        );
-                                        let resp = ui.interact(
-                                            float_rect,
-                                            egui::Id::new("file_tab").with(drag_id),
-                                            egui::Sense::click_and_drag(),
-                                        );
-                                        let p2 = ui.painter_at(float_rect);
-                                        p2.rect_filled(
-                                            float_rect,
-                                            egui::CornerRadius {
-                                                nw: 6,
-                                                ne: 6,
-                                                sw: 6,
-                                                se: 6,
-                                            },
-                                            pal.bg_elevated,
-                                        );
-                                        p2.rect_stroke(
-                                            float_rect,
-                                            egui::CornerRadius {
-                                                nw: 6,
-                                                ne: 6,
-                                                sw: 6,
-                                                se: 6,
-                                            },
-                                            Stroke::new(1.2_f32, pal.accent),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        if self
-                                            .files
-                                            .iter()
-                                            .any(|f| f.id == drag_id && f.has_unsaved_changes())
-                                        {
-                                            p2.rect_filled(
-                                                float_rect.shrink(1.0),
-                                                6.0,
-                                                pal.accent.gamma_multiply(0.15),
-                                            );
-                                        }
-                                        paint_tab_title(&p2, float_rect, &title, pal.text_main);
-                                        let _ = resp;
-
-                                        // 松手落位：插入目标槽位
-                                        if resp.drag_stopped() {
-                                            if let Some(slot) = hover_slot {
-                                                let order = insert_id(&others, drag_id, slot);
-                                                self.reorder_normal_tabs(&order);
-                                            }
-                                            self.tab_drag_id = None;
-                                            self.tab_grab_dx = 0.0;
-                                        }
+                                    if let (Some(drag_id), Some(slot)) = (dragging_id, hover_slot)
+                                        && ui.input(|i| i.pointer.primary_released())
+                                    {
+                                        self.reorder_normal_tabs(&insert_id(&others, drag_id, slot));
                                     }
                                     // 手动绘制也要声明内容宽度，标签超出视口时才能横向滚动。
                                     let content_w =
@@ -3480,7 +3520,7 @@ impl LiteTextApp {
                                     let blank_right =
                                         (origin_x + tabs_width).min(ui.clip_rect().right());
                                     if blank_right - blank_left >= 24.0
-                                        && self.tab_drag_id.is_none()
+                                        && self.tab_drag.is_none()
                                         && !self.shortcuts_blocked()
                                     {
                                         let blank = egui::Rect::from_min_max(
@@ -3523,6 +3563,9 @@ impl LiteTextApp {
                     }
                 });
             });
+        if !self.vertical_tabs {
+            self.finish_tab_drag(ctx);
+        }
         if let Some(action) = pending_tab_action {
             self.request_tab_action(action);
             ctx.request_repaint();
@@ -3605,6 +3648,7 @@ impl LiteTextApp {
                     } else {
                         ViewMode::Text
                     };
+                    f.check_split(ui.ctx());
                 }
                 self.selection = None;
                 self.drag_anchor = None;
@@ -3687,6 +3731,9 @@ impl LiteTextApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    if file.editor_state.read_only {
+                        ui.colored_label(pal.accent, if self.lang == Lang::ZhCn {"只读"} else {"Read only"});
+                    }
                     language_change = workspace_theme::language_picker(
                         ui,
                         file,
@@ -3701,7 +3748,7 @@ impl LiteTextApp {
                     ui.separator();
                     if file.draft_text.is_some() {
                         encoding_change =
-                            encoding_ui::picker(ui, file, self.lang, pal, language_enabled);
+                            encoding_ui::picker(ui, file, self.lang, pal, language_enabled && !file.editor_state.read_only);
                     } else {
                         ui.add(
                             egui::Label::new(
@@ -3737,7 +3784,7 @@ impl LiteTextApp {
                     if file.view == ViewMode::Text && !file.is_binary {
                         ui.separator();
                         ending_change =
-                            line_endings::picker(ui, file, self.lang, pal, language_enabled);
+                            line_endings::picker(ui, file, self.lang, pal, language_enabled && !file.editor_state.read_only);
                     }
                     if markdown_picker {
                         ui.separator();
@@ -3777,6 +3824,7 @@ impl LiteTextApp {
             let theme = self.workspace_theme.clone();
             if let Some(file) = self.active_mut() {
                 file.language_override = language;
+                file.check_split(ctx);
                 workspace_theme::configure(file, &theme, pal.dark);
             }
             ctx.request_repaint();
@@ -3958,7 +4006,7 @@ impl LiteTextApp {
                                         ) {
                                             self.vertical_tabs = value == 1;
                                             self.multiline_tabs = value == 2;
-                                            self.tab_drag_id = None;
+                                            self.tab_drag = None;
                                             self.reveal_tab = self.active_id;
                                             ui.ctx().request_repaint();
                                         }
@@ -4842,7 +4890,7 @@ fn settings_icon_button(
 // ---------------------------------------------------------------------------
 
 impl LiteTextApp {
-    /// HEX 模式底部工具栏：全部为图标开关。
+    /// HEX 模式底部工具栏：显示选项、只读查找与偏移跳转。
     fn hex_toolbar(&mut self, ctx: &egui::Context, pal: &Palette) {
         let t = tr(self.lang);
         egui::TopBottomPanel::bottom("hex_toolbar")
@@ -4852,7 +4900,7 @@ impl LiteTextApp {
                     .inner_margin(egui::Margin::symmetric(14, 4)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let upper = self.hex_upper;
                     if toolbar_toggle(ui, self.hex_upper, t.hex_case, pal, move |p, r, c| {
                         let label = if upper { "AA" } else { "aa" };
@@ -4926,6 +4974,7 @@ impl LiteTextApp {
                     {
                         self.show_invisible = !self.show_invisible;
                     }
+                    self.hex_navigation(ui, pal);
                 });
             });
     }
@@ -5653,6 +5702,7 @@ fn welcome_screen(ui: &mut egui::Ui, app: &mut LiteTextApp, pal: &Palette) {
 }
 
 fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: bool, lang: Lang) {
+    file.check_split(ui.ctx());
     let preview_mode = ui
         .ctx()
         .data(|d| d.get_temp::<minimap::Mode>(egui::Id::new("editor_preview_mode")))
@@ -5672,7 +5722,10 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
     }
     file.prepare_changes();
     text_tools::find_bar(ui, file, pal, tr(lang));
-    if ui.is_enabled() {
+    let panes = split::layout(ui, file, pal);
+    if ui.is_enabled() && !file.editor_state.read_only {
+        editing::pair_input(file, ui.ctx());
+        multi_edit::handle_input(file, ui.ctx(), focus);
         text_tools::bulk_paste(file, ui.ctx(), focus);
     }
     // The rendered modes parse the whole buffer; huge documents keep the
@@ -5728,15 +5781,7 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
         file.editor_state.cursor_line,
     );
     let editor_timing = timing::phase("editor.show");
-    let changed = editor::show(
-        ui,
-        file.draft_text.as_mut().expect("草稿编辑器需要文本缓冲区"),
-        &mut file.editor_state,
-        file.id,
-        pal,
-        focus,
-        tr(lang),
-    );
+    let changed = split::show(ui, file, panes, pal, focus, tr(lang));
     drop(editor_timing);
     if let Some(action) = file.editor_state.block_action.take() {
         use block_select::Command::*;
@@ -5749,7 +5794,7 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
             ui.ctx()
                 .copy_text(block_select::copy_edits(&current, &edits));
         }
-        if !matches!(action, Copy) {
+        if !file.editor_state.read_only && !matches!(action, Copy) {
             let replacement = if action == Insert {
                 input.clone()
             } else {
@@ -6027,9 +6072,23 @@ fn hex_view(
             bottom: 0,
         })
         .show(ui, |ui| {
-            let scroll_output = egui::ScrollArea::both()
+            let mut scroll = egui::ScrollArea::both()
                 .id_salt(("hex_rows", file.id))
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
+            // Only a successful command requests scrolling. A retained selection
+            // must not pin the viewport against manual scrolling or the minimap.
+            if let Some(byte) = ui.ctx().data_mut(|d| {
+                d.remove_temp::<usize>(hex_search::reveal_id(file.id))
+            }) {
+                let row = byte / HEX_BYTES_PER_ROW;
+                let col = hex_col_char_x(byte % HEX_BYTES_PER_ROW);
+                let stride = row_height + ui.spacing().item_spacing.y;
+                let y = row as f32 * stride - (ui.available_height() - stride) * 0.5;
+                let width = ui.available_width() - if minimap_enabled { minimap::WIDTH } else { 0.0 };
+                let x = 14.0 + hex_x + (col + 2) as f32 * char_w - (width - 24.0).max(0.0);
+                scroll = scroll.scroll_offset(egui::vec2(x.max(0.0), y.max(0.0)));
+            }
+            let scroll_output = scroll
                 .auto_shrink([false, false])
                 .show_rows(ui, row_height, total_rows, |ui, range| {
                     egui::Frame::new()
@@ -6724,7 +6783,6 @@ mod tests {
                     }
                     let ctx = egui::Context::default();
                     let tinted = |app: &mut LiteTextApp| {
-                        app.tab_drag_id = (mode == "dragging").then_some(id);
                         let output = ctx.run(
                             egui::RawInput {
                                 screen_rect: Some(egui::Rect::from_min_size(
@@ -6734,7 +6792,14 @@ mod tests {
                                 events: vec![egui::Event::PointerMoved(egui::pos2(220.0, 24.0))],
                                 ..Default::default()
                             },
-                            |ctx| app.top_bar(ctx, pal),
+                            |ctx| {
+                                if mode == "dragging" {
+                                    let rect = egui::Rect::from_min_size(egui::pos2(220.0, 24.0), egui::vec2(160.0, 26.0));
+                                    app.paint_dragged_tab(ctx, pal, id, rect);
+                                } else {
+                                    app.top_bar(ctx, pal);
+                                }
+                            },
                         );
                         output.shapes.iter().any(|shape| matches!(&shape.shape,
                             egui::Shape::Rect(rect) if rect.fill == pal.accent.gamma_multiply(if mode == "inactive" { 0.05 } else { 0.15 })

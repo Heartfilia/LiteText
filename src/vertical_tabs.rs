@@ -114,10 +114,9 @@ impl LiteTextApp {
                                     )))
                                 })
                                 .unwrap();
-                            if let Some(drag) =
-                                self.tab_drag_id.filter(|drag| normal.contains(drag))
+                            if let Some(drag) = self.tab_drag.map(|drag| drag.id)
                                 && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
-                                && rect.contains(pos)
+                                && rect.expand2(egui::vec2(0.0, ui.spacing().item_spacing.y * 0.5)).contains(pos)
                                 && ui.clip_rect().contains(pos)
                                 && drag != id
                             {
@@ -128,7 +127,7 @@ impl LiteTextApp {
                                     y,
                                     egui::Stroke::new(2.0_f32, pal.accent),
                                 );
-                                if ui.input(|i| i.pointer.any_released()) {
+                                if ui.input(|i| i.pointer.primary_released()) {
                                     let mut order: Vec<_> = normal
                                         .iter()
                                         .copied()
@@ -173,9 +172,7 @@ impl LiteTextApp {
                     egui::Stroke::new(1.0_f32, pal.text_faint.gamma_multiply(0.35)),
                 );
             });
-        if ctx.input(|i| i.pointer.any_released()) {
-            self.tab_drag_id = None;
-        }
+        self.finish_tab_drag(ctx);
         if let Some(order) = reorder {
             self.reorder_normal_tabs(&order);
         }
@@ -204,7 +201,7 @@ impl LiteTextApp {
         let (_, rect) = ui.allocate_space(egui::vec2(width, 30.0));
         let response = ui.interact(
             rect,
-            egui::Id::new(("vertical_tab", id)),
+            self.tab_widget_id(id),
             if pinned {
                 egui::Sense::click()
             } else {
@@ -213,6 +210,10 @@ impl LiteTextApp {
         );
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new(("vertical_tab_rect", id)), rect));
+        if self.tab_drag.is_some_and(|drag| drag.id == id) {
+            crate::tab_drag::placeholder(ui, rect, pal);
+            return None;
+        }
         let response = response.on_hover_ui(|ui| self.tab_hover_ui(ui, id));
         let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
         painter.rect_filled(
@@ -252,8 +253,10 @@ impl LiteTextApp {
             rect.min + egui::vec2(6.0, 0.0),
             rect.max - egui::vec2(inset, 0.0),
         );
+        let (title_rect, mut action) = self.split_icon(ui, id, title_rect, pal);
         crate::paint_tab_title(
             &painter,
+            rect,
             title_rect,
             &title,
             if active {
@@ -262,18 +265,13 @@ impl LiteTextApp {
                 pal.text_faint
             },
         );
-        let mut action = None;
-        if !pinned {
-            if button_close
-                || (self.tab_close_mode.allows_double() && response.double_clicked())
+        if !pinned && action.is_none()
+            && (button_close
+                || (self.tab_close_mode.allows_double() && crate::split::double_close(&response, id))
                 || (self.tab_close_mode.allows_middle()
-                    && response.clicked_by(egui::PointerButton::Middle))
-            {
-                action = Some(TabAction::Close(id));
-            }
-            if response.drag_started() {
-                self.tab_drag_id = Some(id);
-            }
+                    && response.clicked_by(egui::PointerButton::Middle)))
+        {
+            action = Some(TabAction::Close(id));
         }
         if response.clicked() && action.is_none() && !active {
             self.active_id = Some(id);

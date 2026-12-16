@@ -19,7 +19,7 @@ enum Entry {
 }
 
 /// No text, undo stack, line index or disk baseline survives a large tab close.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DiskView {
     pub(crate) encoding: Option<recovery::Encoding>,
     view: ViewMode,
@@ -29,10 +29,11 @@ pub(crate) struct DiskView {
     font_size: f32,
     wrap: bool,
     whitespace: bool,
+    highlight_selection: bool,
 }
 
 impl DiskView {
-    fn capture(file: &LoadedFile) -> Self {
+    pub(crate) fn capture(file: &LoadedFile) -> Self {
         let editor = &file.editor_state;
         Self {
             encoding: (!file.is_binary && file.encoding != recovery::Encoding::Lossy)
@@ -49,6 +50,7 @@ impl DiskView {
             font_size: editor.font_size,
             wrap: editor.tools.wrap,
             whitespace: editor.tools.whitespace,
+            highlight_selection: editor.tools.highlight_selection,
         }
     }
 
@@ -64,6 +66,7 @@ impl DiskView {
         editor.font_size = self.font_size;
         editor.tools.wrap = self.wrap;
         editor.tools.whitespace = self.whitespace;
+        editor.tools.highlight_selection = self.highlight_selection;
         if let Some(range) = self.selection {
             let start = range.start.min(file.character_count);
             let end = range.end.min(file.character_count);
@@ -112,6 +115,7 @@ impl LiteTextApp {
         };
         editor.tools.wrap = file.editor_state.tools.wrap;
         editor.tools.whitespace = file.editor_state.tools.whitespace;
+        editor.tools.highlight_selection = file.editor_state.tools.highlight_selection;
         let snapshot = LoadedFile {
             pinned: false,
             id: file.id,

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from release_names import installer_name, package_name
 
 SILENT = ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-")
 EXE = "LiteText.exe"
@@ -34,7 +35,7 @@ def smoke_updater(work, arch, helper, launcher, logs):
     # Two small binaries make the running version (and a byte-for-byte restore)
     # observable independently of the helper's own status and log messages.
     old, new = "v1.0.0", "v1.1.0-rc.1+Smoke"
-    target = {"x64": "x86_64", "arm64": "aarch64"}[arch] + "-pc-windows-msvc"
+    target = {"amd64": "x86_64", "arm64": "aarch64"}[arch] + "-pc-windows-msvc"
     probes = {}
     for version in [old, new]:
         probes[version] = work / f"{version}.exe"
@@ -96,8 +97,8 @@ def smoke_updater(work, arch, helper, launcher, logs):
 def smoke(work, arch, tag):
     import winreg
 
-    setup = Path(f"dist/LiteText-Setup-{arch}.exe").resolve(strict=True)
-    portable = Path(f"dist/LiteText-windows-{arch}.exe").resolve(strict=True)
+    setup = Path("dist", installer_name(tag, arch)).resolve(strict=True)
+    portable = Path("dist", package_name(tag, "windows", arch)).resolve(strict=True)
     logs = Path("smoke-results").resolve()
     logs.mkdir(exist_ok=True)
     menu = r"Software\Classes\*\shell\LiteText\command"
@@ -211,7 +212,7 @@ def run_smoke(arch, tag):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=["x64", "arm64"], required=True)
+    parser.add_argument("--arch", choices=["amd64", "arm64"], required=True)
     args = parser.parse_args()
     if os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true":
         parser.error("Only run in a disposable Windows Actions user profile")

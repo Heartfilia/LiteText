@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import zipfile
 from macos_documents import document_types
+from release_names import installer_name, package_name
 
 
 def build_windows_setup(portable, staging, arch, target, tag):
@@ -24,20 +25,21 @@ def build_windows_setup(portable, staging, arch, target, tag):
                     "-o", str(launcher), "-C", f"link-arg={resource.resolve()}"], check=True)
     (staging / ".litetext-version").write_bytes(tag.encode("ascii"))
     core = re.split(r"[-+]", tag.removeprefix("v"))[0]
-    architecture = {"x64": "x64compatible", "arm64": "arm64"}[arch]
+    architecture = {"amd64": "x64compatible", "arm64": "arm64"}[arch]
+    installer = portable.parent / installer_name(tag, arch)
     messages = os.getenv("LITETEXT_CHINESE_ISL", r"compiler:Languages\ChineseSimplified.isl")
     subprocess.run([
         os.getenv("LITETEXT_ISCC", "ISCC.exe"), f"/O{portable.parent.resolve()}",
         f"/DStage={staging.resolve()}", f"/DPortable={portable.resolve()}",
         f"/DReleaseTag={tag}", f"/DCoreVersion={core}", f"/DChineseMessages={messages}",
-        f"/DArchitecture={architecture}", f"/DPackageArch={arch}", "scripts/windows_setup.iss",
+        f"/DArchitecture={architecture}", f"/DSetupName={installer.stem}", "scripts/windows_setup.iss",
     ], check=True)
-    return portable.parent / f"LiteText-Setup-{arch}.exe"
+    return installer
 
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--os", choices=["macos", "linux", "windows"], required=True)
-parser.add_argument("--arch", choices=["arm64", "x64"], required=True)
+parser.add_argument("--arch", choices=["arm64", "amd64"], required=True)
 parser.add_argument("--target", required=True)
 parser.add_argument("--profile", choices=["debug", "release"], default="release")
 args = parser.parse_args()
@@ -49,6 +51,9 @@ commit = os.environ.get("LITETEXT_COMMIT") or os.environ.get("GITHUB_SHA", "")
 if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
     raise SystemExit("LITETEXT_COMMIT or GITHUB_SHA must contain a full commit SHA")
 out = pathlib.Path("dist")
+artifact = out / package_name(tag, args.os, args.arch)
+if len(artifact.name) > 255:
+    raise SystemExit("Release tag is too long for the package filename")
 out.mkdir(exist_ok=True)
 staging = out / f"stage-{args.os}-{args.arch}"
 staging.mkdir(exist_ok=False)
@@ -74,11 +79,10 @@ if args.os == "macos":
     # This is NOT Developer ID signing/notarization and does not bypass Gatekeeper.
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(bundle)], check=True)
 elif args.os == "windows":
-    shutil.copy2(binary, out / f"LiteText-windows-{args.arch}.exe")
+    shutil.copy2(binary, artifact)
 else:
     shutil.copy2(binary, staging / binary.name)
-    archive = out / f"LiteText-{args.os}-{args.arch}.zip"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
+    with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as zipped:
         for path in sorted(staging.rglob("*")):
             if path.is_file():
                 zipped.write(path, path.relative_to(staging))
@@ -99,10 +103,8 @@ if args.os == "macos":
     )
     os.symlink("/Applications", staging / "Applications")
     subprocess.run(["hdiutil", "create", "-volname", "LiteText", "-srcfolder", str(staging),
-                    "-format", "UDZO", str(out / f"LiteText-macos-{args.arch}.dmg")], check=True)
+                    "-format", "UDZO", str(artifact)], check=True)
 
-extension = {"macos": "dmg", "windows": "exe", "linux": "zip"}[args.os]
-artifact = out / f"LiteText-{args.os}-{args.arch}.{extension}"
 metadata = {
     "version": tag, "tag": tag, "commit": commit,
     "os": args.os, "arch": args.arch, "target": args.target,

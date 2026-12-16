@@ -234,47 +234,41 @@ fn client(settings: &Settings, timeout: Duration) -> Result<Client> {
     }
     Ok(builder.build()?)
 }
-fn asset_name() -> Result<String> {
-    let os = match std::env::consts::OS {
-        "macos" => "macos",
-        "linux" => "linux",
-        "windows" => "windows",
-        _ => return Err("Unsupported OS".into()),
-    };
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
+// The updater consumes the portable executable for both Windows layouts.
+// Never probe Setup, even when it is the only EXE in a release.
+fn package_names(tag: &str, os: &str, cpu: &str) -> Result<Vec<String>> {
+    let (arch, old_arch) = match cpu {
+        "aarch64" => ("arm64", "arm64"),
+        "x86_64" => ("amd64", "x64"),
         _ => return Err("Unsupported CPU".into()),
     };
-    Ok(package_name(os, arch))
-}
-
-fn package_name(os: &str, arch: &str) -> String {
-    let extension = match os {
-        "macos" => "dmg",
-        "windows" => "exe",
-        _ => "zip",
+    let (kind, extension) = match os {
+        "macos" => ("", "dmg"),
+        "windows" => ("-portable", "exe"),
+        "linux" => ("", "zip"),
+        _ => return Err("Unsupported OS".into()),
     };
-    format!("LiteText-{os}-{arch}.{extension}")
+    let old = format!("LiteText-{os}-{old_arch}");
+    let mut names = vec![
+        format!("LiteText-{tag}-{os}-{arch}{kind}.{extension}"),
+        format!("{old}.{extension}"),
+    ];
+    if extension != "zip" {
+        names.push(format!("{old}.zip"));
+    }
+    Ok(names)
 }
 
-fn legacy_asset_name() -> Result<String> {
-    Ok(Path::new(&asset_name()?)
-        .with_extension("zip")
-        .to_string_lossy()
-        .into_owned())
+fn asset_names(tag: &str) -> Result<Vec<String>> {
+    package_names(tag, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 fn release_package(release: &Release) -> Result<String> {
-    let preferred = asset_name()?;
-    if release.assets.iter().any(|a| a.name == preferred) {
-        return Ok(preferred);
-    }
-    let legacy = legacy_asset_name()?;
-    if release.assets.iter().any(|a| a.name == legacy) {
-        return Ok(legacy);
-    }
-    Err("Release asset missing for this platform".into())
+    version(&release.tag_name)?;
+    asset_names(&release.tag_name)?
+        .into_iter()
+        .find(|name| release.assets.iter().any(|a| a.name == *name))
+        .ok_or_else(|| "Release asset missing for this platform".into())
 }
 fn validate_asset_url(asset: &Asset) -> Result<()> {
     let url = reqwest::Url::parse(&asset.browser_download_url)?;
@@ -306,99 +300,61 @@ fn includes_prereleases(current: &str) -> Result<bool> {
 fn select_release(
     releases: Vec<Release>,
     current: &str,
-    packages: &[&str],
+    mut probe: impl FnMut(&str, &str) -> Result<Option<u64>>,
 ) -> Result<Option<Release>> {
     let include_pre = includes_prereleases(current)?;
-    Ok(releases
+    let mut candidates: Vec<_> = releases
         .into_iter()
         .filter_map(|release| {
             let parsed = version(&release.tag_name).ok()?;
-            if release.draft
-                || (!include_pre && (release.prerelease || !parsed.pre.is_empty()))
-                || !release
-                    .assets
-                    .iter()
-                    .any(|a| packages.contains(&a.name.as_str()))
-                || !release.assets.iter().any(|a| a.name == "SHA256SUMS")
-            {
+            if release.draft || (!include_pre && (release.prerelease || !parsed.pre.is_empty())) {
                 return None;
             }
             Some((parsed, release))
         })
-        .max_by(|(a, _), (b, _)| a.cmp(b))
-        .map(|(_, release)| release))
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, mut release) in candidates {
+        let tag = &release.tag_name;
+        let Some(manifest_size) = probe(tag, "SHA256SUMS")? else {
+            continue;
+        };
+        for name in asset_names(tag)? {
+            let Some(size) = probe(tag, &name)? else {
+                continue;
+            };
+            release.assets = [(name, size), ("SHA256SUMS".into(), manifest_size)]
+                .into_iter()
+                .map(|(name, size)| Asset {
+                    browser_download_url: download_url(tag, &name),
+                    name,
+                    size,
+                })
+                .collect();
+            return Ok(Some(release));
+        }
+    }
+    Ok(None)
 }
 
 fn check(settings: &Settings) -> Result<Option<Release>> {
     let http = client(settings, Duration::from_secs(15))?;
-    let preferred = asset_name()?;
-    let legacy = legacy_asset_name()?;
     // The feed lists the newest releases, prereleases included, newest first.
     // Drafts are private and never appear here.
     let feed = String::from_utf8(read_limited(
         http.get(FEED).send()?.error_for_status()?,
         1024 * 1024,
     )?)?;
-    let mut candidates = release_tags(&feed);
-    loop {
-        // Candidate tags carry the platform package and checksums until the
-        // probe below decides which release actually published them.
-        let releases: Vec<Release> = candidates
-            .iter()
-            .map(|tag| Release {
-                tag_name: tag.clone(),
-                draft: false,
-                prerelease: version(tag)
-                    .map(|parsed| !parsed.pre.is_empty())
-                    .unwrap_or(false),
-                assets: [preferred.clone(), "SHA256SUMS".to_owned()]
-                    .into_iter()
-                    .map(|name| Asset {
-                        browser_download_url: download_url(tag, &name),
-                        name,
-                        size: 0,
-                    })
-                    .collect(),
-            })
-            .collect();
-        let Some(release) = select_release(releases, VERSION, &[&preferred, &legacy])? else {
-            return Ok(None);
-        };
-        let tag = release.tag_name;
-        let mut package: Option<(String, u64)> = None;
-        for name in [&preferred, &legacy] {
-            if let Some(size) = probe_asset(&http, &tag, name)? {
-                package = Some((name.clone(), size));
-                break;
-            }
-        }
-        let manifest = probe_asset(&http, &tag, "SHA256SUMS")?;
-        if package.is_none() || manifest.is_none() {
-            // A tag whose assets are still uploading (or which never shipped
-            // for this platform) is skipped in favour of the previous release.
-            candidates.retain(|candidate| candidate != &tag);
-            continue;
-        }
-        let (package_name, package_size) = package.expect("checked above");
-        let package_url = download_url(&tag, &package_name);
-        return Ok(Some(Release {
-            prerelease: release.prerelease,
-            tag_name: tag.clone(),
+    let releases = release_tags(&feed)
+        .into_iter()
+        .map(|tag_name| Release {
+            prerelease: version(&tag_name).is_ok_and(|v| !v.pre.is_empty()),
+            tag_name,
             draft: false,
-            assets: vec![
-                Asset {
-                    name: package_name,
-                    browser_download_url: package_url,
-                    size: package_size,
-                },
-                Asset {
-                    name: "SHA256SUMS".into(),
-                    browser_download_url: download_url(&tag, "SHA256SUMS"),
-                    size: manifest.unwrap_or(0),
-                },
-            ],
-        }));
-    }
+            assets: Vec::new(),
+        })
+        .collect();
+    select_release(releases, VERSION, |tag, name| probe_asset(&http, tag, name))
 }
 
 /// Extract the release tags from the Atom feed, in feed order (newest first).
@@ -2578,12 +2534,37 @@ mod tests {
 
     #[test]
     fn package_formats_match_release_artifacts_and_legacy_zips_are_accepted() {
-        assert_eq!(package_name("macos", "arm64"), "LiteText-macos-arm64.dmg");
-        assert_eq!(package_name("macos", "x64"), "LiteText-macos-x64.dmg");
-        assert_eq!(package_name("windows", "x64"), "LiteText-windows-x64.exe");
-        assert_eq!(package_name("linux", "x64"), "LiteText-linux-x64.zip");
-        let preferred = asset_name().unwrap();
-        let legacy = legacy_asset_name().unwrap();
+        let tag = "v1.0.0-rc.1+Build.2";
+        for (os, cpu, new, old) in [
+            ("macos", "aarch64", "macos-arm64.dmg", "macos-arm64.dmg"),
+            ("macos", "x86_64", "macos-amd64.dmg", "macos-x64.dmg"),
+            (
+                "windows",
+                "x86_64",
+                "windows-amd64-portable.exe",
+                "windows-x64.exe",
+            ),
+            (
+                "windows",
+                "aarch64",
+                "windows-arm64-portable.exe",
+                "windows-arm64.exe",
+            ),
+            ("linux", "x86_64", "linux-amd64.zip", "linux-x64.zip"),
+        ] {
+            let names = package_names(tag, os, cpu).unwrap();
+            assert_eq!(names[0], format!("LiteText-{tag}-{new}"));
+            assert_eq!(names[1], format!("LiteText-{old}"));
+            assert_eq!(
+                names.last().unwrap(),
+                &format!("LiteText-{}.zip", old.split('.').next().unwrap())
+            );
+            assert!(!names.iter().any(|n| n.contains("setup")));
+            assert_eq!(names.len(), if os == "linux" { 2 } else { 3 });
+        }
+        let names = asset_names("v1.0.0").unwrap();
+        let preferred = names[0].clone();
+        let legacy = names.last().unwrap().clone();
         let mut release = release_for_test("v1.0.0", false);
         release.assets[0].name = legacy.clone();
         assert_eq!(release_package(&release).unwrap(), legacy);
@@ -2593,10 +2574,47 @@ mod tests {
             size: 1,
         });
         assert_eq!(release_package(&release).unwrap(), preferred);
+        let selected = select_fixture(vec![release], "v0.1.0").unwrap().unwrap();
+        assert_eq!(release_package(&selected).unwrap(), preferred);
+    }
+
+    #[test]
+    fn update_probes_each_candidate_tag_and_falls_back_only_for_missing_assets() {
+        let tag = "v0.4.0-beta.3";
+        let names = asset_names(tag).unwrap();
+        let candidates = || {
+            vec![
+                release_for_test(tag, true),
+                release_for_test("v0.5.0", false),
+            ]
+        };
+        let release = select_release(candidates(), "dev", |candidate, name| {
+            Ok((name == "SHA256SUMS" || candidate == tag && name == names[0]).then_some(123))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(release.tag_name, tag);
+        assert_eq!(
+            release.assets[0].browser_download_url,
+            download_url(tag, &names[0])
+        );
+        assert_eq!(release.assets[0].size, 123);
+        let old = select_release(candidates(), "dev", |_, name| {
+            Ok((name == "SHA256SUMS" || name == names[1]).then_some(45))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(old.tag_name, "v0.5.0");
+        assert_eq!(release_package(&old).unwrap(), names[1]);
         assert!(
-            select_release(vec![release], "v0.1.0", &[&preferred, &legacy])
-                .unwrap()
-                .is_some()
+            select_release(candidates(), "dev", |_, name| {
+                if name == "SHA256SUMS" {
+                    Ok(Some(1))
+                } else {
+                    Err("offline".into())
+                }
+            })
+            .is_err()
         );
     }
 
@@ -2622,7 +2640,7 @@ mod tests {
         fs::write(&package, "MZ-test").unwrap();
         let stage = temp.path().join("stage");
         fs::create_dir(&stage).unwrap();
-        let target = stage_package(&package, "LiteText-windows-x64.exe", &stage).unwrap();
+        let target = stage_package(&package, &asset_names("v1.0.0").unwrap()[0], &stage).unwrap();
         assert_eq!(fs::read(target).unwrap(), b"MZ-test");
         assert_eq!(fs::read(package).unwrap(), b"MZ-test");
     }
@@ -2660,11 +2678,11 @@ mod tests {
         );
         let stage = temp.path().join("stage");
         fs::create_dir(&stage).unwrap();
-        let name = asset_name().unwrap();
+        let name = asset_names("v1.0.0").unwrap().remove(0);
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(name, "LiteText-macos-x64.dmg");
+        assert_eq!(name, "LiteText-v1.0.0-macos-amd64.dmg");
         #[cfg(target_arch = "aarch64")]
-        assert_eq!(name, "LiteText-macos-arm64.dmg");
+        assert_eq!(name, "LiteText-v1.0.0-macos-arm64.dmg");
         let staged = stage_package(&package, &name, &stage).unwrap();
         assert!(binary_in(&staged).is_file());
         assert!(!stage.join("Applications").exists());
@@ -2722,7 +2740,7 @@ mod tests {
         if VERSION == "dev" {
             assert!(installed_target(Path::new("/some/program")).is_err());
         }
-        assert!(asset_name().unwrap().starts_with("LiteText-"));
+        assert!(asset_names("v1.0.0").unwrap()[0].starts_with("LiteText-v1.0.0-"));
     }
 
     fn release_for_test(tag: &str, prerelease: bool) -> Release {
@@ -2730,15 +2748,25 @@ mod tests {
             tag_name: tag.into(),
             draft: false,
             prerelease,
-            assets: ["package.zip", "SHA256SUMS"]
+            assets: [asset_names(tag).unwrap().remove(0), "SHA256SUMS".to_owned()]
                 .into_iter()
                 .map(|name| Asset {
-                    name: name.into(),
+                    name,
                     browser_download_url: String::new(),
                     size: 1,
                 })
                 .collect(),
         }
+    }
+
+    fn select_fixture(releases: Vec<Release>, current: &str) -> Result<Option<Release>> {
+        select_release(releases.clone(), current, |tag, name| {
+            Ok(releases
+                .iter()
+                .find(|r| r.tag_name == tag)
+                .and_then(|r| r.assets.iter().find(|a| a.name == name))
+                .map(|asset| asset.size))
+        })
     }
 
     #[test]
@@ -2748,18 +2776,14 @@ mod tests {
                 release_for_test("v0.1.1-beta.10", true),
                 release_for_test("v0.1.1-beta.9", true),
             ];
-            let latest = select_release(releases, current, &["package.zip"])
-                .unwrap()
-                .unwrap();
+            let latest = select_fixture(releases, current).unwrap().unwrap();
             assert_eq!(latest.tag_name, "v0.1.1-beta.10");
         }
         let releases = vec![
             release_for_test("v0.1.1-beta.10", true),
             release_for_test("v0.1.1", false),
         ];
-        let latest = select_release(releases, "v0.1.1-beta.3", &["package.zip"])
-            .unwrap()
-            .unwrap();
+        let latest = select_fixture(releases, "v0.1.1-beta.3").unwrap().unwrap();
         assert_eq!(latest.tag_name, "v0.1.1");
         assert!(is_newer(&latest.tag_name, "v0.1.1-beta.3").unwrap());
     }
@@ -2778,32 +2802,20 @@ mod tests {
             release_for_test("not-semver", false),
             release_for_test("v0.1.1", false),
         ];
-        let latest = select_release(releases, "v0.1.0", &["package.zip"])
-            .unwrap()
-            .unwrap();
+        let latest = select_fixture(releases, "v0.1.0").unwrap().unwrap();
         assert_eq!(latest.tag_name, "v0.1.1");
         assert!(
-            select_release(
-                vec![release_for_test("v0.1.1-beta.3", true)],
-                "v0.1.0",
-                &["package.zip"]
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert!(
-            select_release(vec![], "dev", &["package.zip"])
+            select_fixture(vec![release_for_test("v0.1.1-beta.3", true)], "v0.1.0",)
                 .unwrap()
                 .is_none()
         );
+        assert!(select_fixture(vec![], "dev").unwrap().is_none());
+        let mut wrong_package = release_for_test("v0.1.1", false);
+        wrong_package.assets[0].name = "LiteText-v0.1.1-windows-amd64-setup.exe".into();
         assert!(
-            select_release(
-                vec![release_for_test("v0.1.1", false)],
-                "dev",
-                &["other-platform.zip"]
-            )
-            .unwrap()
-            .is_none()
+            select_fixture(vec![wrong_package], "dev")
+                .unwrap()
+                .is_none()
         );
     }
 

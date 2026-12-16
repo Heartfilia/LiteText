@@ -4,6 +4,10 @@ use eframe::egui;
 use std::ops::Range;
 #[path = "background_search.rs"]
 pub(crate) mod background_search;
+#[path = "selection_matches.rs"]
+pub(crate) mod selection_matches;
+
+const HIGHLIGHT_SELECTION: usize = 11;
 
 pub(crate) fn toolbar(
     ui: &mut egui::Ui,
@@ -19,9 +23,10 @@ pub(crate) fn toolbar(
         file.editor_state.tools.pen_menu = false;
     }
     // Keep the text-tool group in the same visual order in both layouts:
-    // wrap, whitespace, pen, find. Only the surrounding toolbar is mirrored.
+    // wrap, whitespace, pen, selection matches, find.
     let mut tools = [
         (t.find_replace, file.editor_state.tools.find_open, 0),
+        (t.highlight_selection, file.editor_state.tools.highlight_selection, HIGHLIGHT_SELECTION),
         (t.mark, file.editor_state.tools.pen.is_some(), 1),
         (t.whitespace, file.editor_state.tools.whitespace, 2),
         (t.word_wrap, file.editor_state.tools.wrap, 3),
@@ -30,7 +35,9 @@ pub(crate) fn toolbar(
         tools.reverse();
     }
     for (hint, active, action) in tools {
-        let disabled = rendered && action != 0;
+        // Split Markdown still has a selectable source pane.
+        let disabled = rendered && action != 0
+            && !(action == HIGHLIGHT_SELECTION && file.markdown_mode == crate::markdown::Mode::Split);
         let response = if disabled {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
@@ -79,6 +86,10 @@ pub(crate) fn toolbar(
                 }
                 1 => file.editor_state.tools.pen_menu = !file.editor_state.tools.pen_menu,
                 2 => file.editor_state.tools.whitespace = !file.editor_state.tools.whitespace,
+                HIGHLIGHT_SELECTION => {
+                    let tools = &mut file.editor_state.tools;
+                    tools.highlight_selection = !tools.highlight_selection;
+                }
                 _ => file.editor_state.tools.wrap = !file.editor_state.tools.wrap,
             }
         }
@@ -211,6 +222,15 @@ fn paint_icon_scaled(
         p.line_segment([point(a[0], a[1]), point(b[0], b[1])], stroke);
     };
     match icon {
+        HIGHLIGHT_SELECTION => {
+            // A filled selection and its outlined counterpart on the next line.
+            let size = egui::vec2(10.0, 5.0) * scale;
+            p.rect_filled(egui::Rect::from_center_size(point(-2.0, -4.0), size), 1.0, color);
+            p.rect_stroke(egui::Rect::from_center_size(point(2.0, 4.0), size),
+                1.0, stroke, egui::StrokeKind::Middle);
+            line([5.0, -4.0], [7.0, -4.0]);
+            line([-7.0, 4.0], [-5.0, 4.0]);
+        }
         0 => {
             // Magnifier + replace arrow.
             p.circle_stroke(point(-2.0, -2.0), 4.5 * scale, stroke);
@@ -535,6 +555,7 @@ pub(crate) fn replace_range_with_cursor(
     replacement: String,
     after: Option<egui::text::CCursorRange>,
 ) {
+    if file.editor_state.read_only { return; }
     file.prepare_changes();
     if !file.editor_state.large.active
         && file.draft_text.as_ref().is_some_and(|text| {
@@ -547,6 +568,7 @@ pub(crate) fn replace_range_with_cursor(
     {
         file.activate_large(ctx);
     }
+    let key = file.editor_key();
     let text = file.draft_text.as_mut().expect("text document");
     if text
         .len()
@@ -571,13 +593,16 @@ pub(crate) fn replace_range_with_cursor(
             file.editor_state.tools.apply_edit(range, inserted);
         }
     } else {
-        let id = egui::Id::new("draft_editor").with(file.id);
+        let id = egui::Id::new("draft_editor").with(key);
         let mut edit = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         let cursor = edit.cursor.char_range().unwrap_or_default();
         let mut undoer = edit.undoer();
         undoer.add_undo(&(cursor, text.clone()));
         let start = text[..range.start].chars().count();
         let end = start + replacement.chars().count();
+        if let Some(split) = &mut file.editor_state.split {
+            split.adjust(start, &text[range.clone()], &replacement);
+        }
         file.editor_state
             .tools
             .apply_edit(range.clone(), replacement.len());
@@ -754,6 +779,27 @@ pub(crate) fn find_bar(
                     .show(ui, |ui| {
                         ui.set_width((width - 12.0).max(200.0));
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                        let zh = t.encoding_binary == "二进制";
+                        ui.horizontal(|ui| {
+                            let tools = &mut file.editor_state.tools;
+                            if let Some(item) = crate::search_history::menu(ui, zh, false) {
+                                tools.query = item.query;
+                                tools.ignore_case = item.ignore_case;
+                                tools.regex = item.regex;
+                                if let Some(value) = item.replacement {
+                                    tools.replacement = value;
+                                    tools.replace_open = true;
+                                }
+                                tools.search_key = None;
+                                tools.invalidate_search_if_changed((file.content_revision, file.editor_state.large.revision));
+                            }
+                            if tools.replace_open && !file.editor_state.read_only && ui.add_enabled(!tools.query.is_empty(), egui::Button::new(if zh {"预览替换…"} else {"Preview replacement…"})).clicked() {
+                                // The find overlay is a foreground Area; hide it so it cannot
+                                // obscure the preview window or intercept its controls.
+                                tools.find_open = false;
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("preview_search"), file.id));
+                            }
+                        });
                         ui.allocate_ui_with_layout(
                             egui::vec2(ui.available_width(), 32.0),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -1037,6 +1083,12 @@ pub(crate) fn find_bar(
         file.editor_state.tools.replace_open = false;
     }
     if action != 0 {
+        let tools = &file.editor_state.tools;
+        crate::search_history::remember(ui.ctx(), &tools.query, matches!(action,3|4).then_some(tools.replacement.as_str()), tools.regex, tools.ignore_case, false);
+        if file.editor_state.read_only && matches!(action,3|4) {
+            file.editor_state.tools.search_error = Some("只读模式 / Read-only mode".into());
+            return;
+        }
         if file
             .draft_text
             .as_ref()
@@ -1062,6 +1114,10 @@ fn jump_to_line(file: &mut crate::LoadedFile, ctx: &egui::Context) {
     let Ok(line) = file.editor_state.tools.jump_line.parse::<usize>() else {
         return;
     };
+    reveal_line(file, ctx, line);
+}
+
+pub(crate) fn reveal_line(file: &mut crate::LoadedFile, ctx: &egui::Context, line: usize) {
     if line == 0 {
         return;
     }
@@ -1101,7 +1157,7 @@ pub(crate) fn bulk_paste(file: &mut crate::LoadedFile, ctx: &egui::Context, focu
     } else {
         "draft_editor"
     })
-    .with(file.id);
+    .with(file.editor_key());
     if !focus && !ctx.memory(|m| m.has_focus(id)) {
         return false;
     }
@@ -1150,6 +1206,7 @@ pub(crate) fn bulk_paste(file: &mut crate::LoadedFile, ctx: &egui::Context, focu
 }
 
 fn search_action(file: &mut crate::LoadedFile, ctx: &egui::Context, action: usize) {
+    if file.editor_state.read_only && matches!(action, 3 | 4) { return; }
     if file
         .draft_text
         .as_ref()
@@ -1248,12 +1305,14 @@ fn search_action(file: &mut crate::LoadedFile, ctx: &egui::Context, action: usiz
 
 #[derive(Clone, Default)]
 pub(crate) struct Tools {
+    pub(crate) bookmarks: std::collections::BTreeSet<usize>,
     pub(crate) workspace: Option<crate::workspace_theme::Render>,
     pub focus_find: Option<bool>,
     focus_jump: bool,
     pub pending_action: Option<usize>,
     pub wrap: bool,
     pub whitespace: bool,
+    pub highlight_selection: bool,
     pub pen: Option<usize>,
     pub pen_menu: bool,
     marker_anchor: Option<usize>,
@@ -1277,7 +1336,7 @@ pub(crate) struct Tools {
     pub search_error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Mark {
     pub range: Range<usize>,
     pub color: usize,
@@ -1382,6 +1441,13 @@ impl Tools {
 
     pub(crate) fn apply_edit(&mut self, removed: Range<usize>, inserted: usize) {
         let delta = inserted as isize - removed.len() as isize;
+        if !self.bookmarks.is_empty() {
+            self.bookmarks = self.bookmarks.iter().map(|&pos| {
+                if pos < removed.start {pos} else if pos >= removed.end {
+                    pos.saturating_add_signed(delta)
+                } else {removed.start}
+            }).collect();
+        }
         self.marks.retain_mut(|mark| {
             if mark.range.end <= removed.start {
                 return true;
@@ -1688,8 +1754,10 @@ fn replace_all(file: &mut crate::LoadedFile, ctx: &egui::Context) {
         tools.apply_edit(range, replacement.len());
     }
     let marks = std::mem::take(&mut tools.marks);
+    let bookmarks = std::mem::take(&mut tools.bookmarks);
     replace_range(file, ctx, old, inserted);
     file.editor_state.tools.marks = marks;
+    file.editor_state.tools.bookmarks = bookmarks;
 }
 
 pub(crate) fn byte_at(text: &str, character: usize) -> usize {
@@ -3992,16 +4060,17 @@ mod tests {
             ..Default::default()
         };
         app.new_document();
-        let mut wrap_pos = None;
-        for frame in 0..4 {
+        assert!(!app.active().unwrap().editor_state.tools.highlight_selection);
+        let mut button_pos = None;
+        for frame in 0..8 {
             let events = if frame >= 2 {
-                let pos = wrap_pos.unwrap();
+                let pos = button_pos.unwrap();
                 vec![
                     egui::Event::PointerMoved(pos),
                     egui::Event::PointerButton {
                         pos,
                         button: egui::PointerButton::Primary,
-                        pressed: frame == 2,
+                        pressed: frame % 2 == 0,
                         modifiers: Default::default(),
                     },
                 ]
@@ -4020,8 +4089,8 @@ mod tests {
                 |ctx| app.top_bar(ctx, &crate::DARK),
             );
             let mut positions = std::collections::HashMap::new();
-            for shape in output.shapes {
-                if let egui::Shape::Text(text) = shape.shape {
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
                     positions.insert(text.galley.text().to_owned(), text.pos.x);
                 }
             }
@@ -4035,7 +4104,14 @@ mod tests {
                 })
                 .unwrap()
             };
-            wrap_pos = Some(rect(3).center());
+            let highlight = rect(HIGHLIGHT_SELECTION as i32);
+            button_pos = Some(if frame < 3 { rect(3).center() } else { highlight.center() });
+            assert!(rect(1).right() < highlight.left() && highlight.right() < rect(0).left());
+            assert_eq!(app.active().unwrap().editor_state.tools.highlight_selection, (5..7).contains(&frame));
+            if frame == 6 {
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(r) if r.rect == highlight && r.fill == crate::DARK.accent.gamma_multiply(0.25))));
+            }
             assert!(
                 rect(3).center().x < rect(2).center().x && rect(2).center().x < rect(1).center().x
             );
@@ -4243,6 +4319,8 @@ mod tests {
         );
 
         let (whitespace_button, pen_button, find_button) = (rect(2), rect(1), rect(0));
+        click(&mut app, rect(HIGHLIGHT_SELECTION as i32).center());
+        assert!(!app.active().unwrap().editor_state.tools.highlight_selection);
         click(&mut app, wrap_button.center());
         assert!(
             !app.active().unwrap().editor_state.tools.wrap,
@@ -4263,6 +4341,11 @@ mod tests {
         click(&mut app, find_button.center());
         assert!(app.active().unwrap().editor_state.tools.find_open);
 
+        app.active_mut().unwrap().markdown_mode = crate::markdown::Mode::Split;
+        draw(&mut app, vec![]);
+        click(&mut app, rect(HIGHLIGHT_SELECTION as i32).center());
+        assert!(app.active().unwrap().editor_state.tools.highlight_selection);
+
         app.active_mut().unwrap().markdown_mode = crate::markdown::Mode::Source;
         draw(&mut app, vec![]);
         click(&mut app, wrap_button.center());
@@ -4270,5 +4353,7 @@ mod tests {
             app.active().unwrap().editor_state.tools.wrap,
             "source mode must restore the wrap toggle"
         );
+        app.new_document();
+        assert!(!app.active().unwrap().editor_state.tools.highlight_selection);
     }
 }

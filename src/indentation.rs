@@ -11,7 +11,7 @@ pub(crate) fn handle_tab(file: &mut LoadedFile, ctx: &egui::Context, mode: TabMo
     } else {
         "draft_editor"
     })
-    .with(file.id);
+    .with(file.editor_key());
     if !ctx.memory(|memory| memory.has_focus(id)) || file.editor_state.composing {
         return;
     }

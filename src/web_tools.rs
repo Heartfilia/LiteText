@@ -458,11 +458,17 @@ pub(crate) fn tool_input_range(
     file: &crate::LoadedFile,
     text: &str,
 ) -> Result<std::ops::Range<usize>, String> {
+    if crate::multi_edit::active(file) {
+        return Err("此工具需要单个连续选区，请按 Esc 退出多选。 / Press Esc to leave multiple selections before using this tool.".into());
+    }
     if crate::markdown::is_markdown(file) && file.markdown_mode == crate::markdown::Mode::Live {
         return Err("Markdown Live/Rendered 暂不支持选区工具；请切换到 Source/Split / Switch to Source/Split to use text tools".into());
     }
     let range = crate::line_commands::selected_bytes(file, text);
     if range.is_empty() {
+        if crate::text_processing::selected(file) {
+            return Err("选区为空或已失效，请重新选择。 / Selection empty or no longer valid. Select again.".into());
+        }
         Ok(0..text.len())
     } else {
         Ok(range)
@@ -517,7 +523,7 @@ impl crate::LiteTextApp {
         language: &str,
         range: Option<std::ops::Range<usize>>,
     ) {
-        let Some(file) = self.active_mut() else {
+        let Some(file) = self.active_mut().filter(|f| !f.editor_state.read_only) else {
             return;
         };
         let Some(text) = file.draft_text.as_deref() else {
@@ -556,7 +562,8 @@ mod tests {
         use eframe::egui;
         let mut cases: Vec<(String, String, usize)> = vec![(
             "{\"中文\":[1,2]}".into(),
-            "{\n  \"中文\": [\n    1,\n    2\n  ]\n}".into(),
+            // A single-line JSON selection inherits the surrounding document's CRLF.
+            "{\r\n  \"中文\": [\r\n    1,\r\n    2\r\n  ]\r\n}".into(),
             0,
         )];
         for action in [Action::Html, Action::Header, Action::Cookie] {

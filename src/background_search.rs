@@ -233,6 +233,7 @@ impl crate::LiteTextApp {
                             file.editor_state.tools.search_error = None;
                         }
                         Ok(Output::Replace(edits, prepared, advance)) => {
+                            if file.editor_state.read_only { return; }
                             if !file.editor_state.large.active {
                                 file.activate_large(ctx);
                             }
@@ -269,7 +270,7 @@ impl crate::LiteTextApp {
                                 file.editor_state.focus_requested = true;
                                 ctx.memory_mut(|memory| {
                                     memory
-                                        .request_focus(egui::Id::new("large_editor").with(file.id))
+                                        .request_focus(egui::Id::new("large_editor").with(file.editor_key()))
                                 });
                             }
                         }

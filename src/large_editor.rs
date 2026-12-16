@@ -46,6 +46,7 @@ pub(crate) struct State {
     visible_lines: Vec<usize>,
     fingerprints: Vec<u64>,
     tool_edits: Vec<(Range<usize>, usize)>,
+    pub(crate) split_edits: Option<Vec<(usize, usize, usize)>>,
     ime_selection: Option<egui::text::CCursorRange>,
     layout_limited: bool,
     wrap_incomplete: bool,
@@ -56,6 +57,53 @@ pub(crate) struct State {
 }
 
 const HISTORY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Only display caches and cursor state vary with the pane. In particular, the
+/// byte/character indexes and the edit history never move out of State.
+#[derive(Clone, Default)]
+pub(crate) struct Viewport {
+    window: String,
+    window_lines: Range<usize>,
+    window_bytes: Range<usize>,
+    projection: Vec<ProjectedLine>,
+    projection_generation: Option<u64>,
+    char_start: usize,
+    cursor: Option<egui::text::CCursorRange>,
+    wrap_key: Option<(u32, usize)>,
+    visual_starts: Vec<usize>,
+    visual_rows: Vec<usize>,
+    visual_width: Option<u32>,
+    font_key: Option<(u32, u32)>,
+    fold_generation: Option<u64>,
+    visible_lines: Vec<usize>,
+    ime_selection: Option<egui::text::CCursorRange>,
+    layout_limited: bool,
+    wrap_incomplete: bool,
+}
+
+impl Viewport {
+    pub(crate) fn invalidate(&mut self, cursor: Option<egui::text::CCursorRange>) {
+        self.cursor = cursor;
+        // A deletion can put the entire old window beyond EOF. The reuse
+        // check runs before projection_generation is inspected.
+        self.window_lines = 0..0;
+        self.window_bytes = 0..0;
+        self.projection_generation = None;
+        self.wrap_key = None;
+        self.visual_width = None;
+    }
+}
+
+impl State {
+    pub(crate) fn swap_view(&mut self, view: &mut Viewport) {
+        macro_rules! exchange {
+            ($($field:ident),+) => { $(std::mem::swap(&mut self.$field, &mut view.$field);)+ };
+        }
+        exchange!(window, window_lines, window_bytes, projection, projection_generation,
+            char_start, cursor, wrap_key, visual_starts, visual_rows, visual_width,
+            font_key, fold_generation, visible_lines, ime_selection, layout_limited, wrap_incomplete);
+    }
+}
 // A small navigation cushion, not hundreds of potentially long JSONL rows.
 const OVERSCAN_LINES: usize = 12;
 const LAYOUT_BYTES: usize = 64 * 1024;
@@ -92,7 +140,7 @@ fn project_cursor(
     egui::text::CCursorRange::two(map(cursor.secondary), map(cursor.primary))
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Edit {
     start: usize,
     removed: String,
@@ -101,6 +149,32 @@ struct Edit {
     after: u64,
     cursor_before: Option<egui::text::CCursorRange>,
     cursor_after: Option<egui::text::CCursorRange>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct History {
+    revision: u64,
+    next_revision: u64,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+}
+
+impl State {
+    pub(crate) fn history(&self) -> History {
+        History {
+            revision: self.revision,
+            next_revision: self.next_revision,
+            undo: self.undo.clone(),
+            redo: self.redo.clone(),
+        }
+    }
+
+    pub(crate) fn restore_history(&mut self, history: History) {
+        self.revision = history.revision;
+        self.next_revision = history.next_revision;
+        self.undo = history.undo;
+        self.redo = history.redo;
+    }
 }
 
 fn columns(text: &str) -> usize {
@@ -148,6 +222,14 @@ impl State {
     /// Keep the existing delta history, with precisely one new undo point.
     pub(crate) fn commit_prepared(&mut self, text: &mut String, mut prepared: PreparedReplacement) {
         let _timing = crate::timing::phase("batch.publish");
+        if let Some(mut edits) = self.split_edits.take() {
+            edits.push((
+                text[..prepared.edit.start].chars().count(),
+                prepared.edit.removed.chars().count(),
+                prepared.edit.inserted.chars().count(),
+            ));
+            prepared.state.split_edits = Some(edits);
+        }
         self.next_revision += 1;
         prepared.edit.before = self.revision;
         prepared.edit.after = self.next_revision;
@@ -166,6 +248,10 @@ impl State {
         self.index(text);
         self.active = true;
     }
+
+    pub(crate) fn line_fingerprints(&self) -> &[u64] {
+        &self.fingerprints
+    }
     /// Import native undo points once when switching renderers; retain bounded
     /// deltas afterwards, not the native editor's full document snapshots.
     pub(crate) fn import_history(
@@ -178,6 +264,7 @@ impl State {
     ) -> Option<u64> {
         let id = egui::Id::new("draft_editor").with(id);
         let mut native = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let split_edits = self.split_edits.take();
         *self = Self::default();
         let mut undoer = native.undoer();
         let mut current = (cursor.unwrap_or_default(), text.to_owned());
@@ -209,6 +296,7 @@ impl State {
         self.index(text);
         self.cursor = cursor;
         self.tool_edits.clear(); // These edits already happened in the native editor.
+        self.split_edits = split_edits;
         native.clear_undoer();
         native.store(ctx, id);
         saved_revision
@@ -255,20 +343,31 @@ impl State {
         self.fingerprints = crate::changes::lines(text);
         self.visual_rows.clear();
         self.char_starts.clear();
-        let mut chars = 0;
-        for (i, range) in self.ranges.iter().enumerate() {
-            self.char_starts.push(chars);
-            let end = self.ranges.get(i + 1).map_or(text.len(), |r| r.start);
-            chars += text[range.start..end].chars().count();
+        let ascii = text.is_ascii();
+        if ascii {
+            self.char_starts.extend(self.ranges.iter().map(|r| r.start));
+            self.characters = text.len();
+            self.utf16_units = text.len();
+        } else {
+            let mut chars = 0;
+            for (i, range) in self.ranges.iter().enumerate() {
+                self.char_starts.push(chars);
+                let end = self.ranges.get(i + 1).map_or(text.len(), |r| r.start);
+                chars += text[range.start..end].chars().count();
+            }
+            self.characters = chars;
+            self.utf16_units = text.chars().map(char::len_utf16).sum();
         }
-        self.characters = chars;
         self.newlines = crate::line_endings::Counts::of(text);
-        self.utf16_units = text.chars().map(char::len_utf16).sum();
-        self.widths = self
-            .ranges
-            .iter()
-            .map(|r| columns(&text[r.clone()]))
-            .collect();
+        // Tabs still occupy four columns; ranges already exclude CR/LF.
+        self.widths = if ascii && !text.as_bytes().contains(&b'\t') {
+            self.ranges.iter().map(Range::len).collect()
+        } else {
+            self.ranges
+                .iter()
+                .map(|r| columns(&text[r.clone()]))
+                .collect()
+        };
         self.max_columns = self.widths.iter().copied().max().unwrap_or(0);
         self.indexed_len = Some(text.len());
         self.wrap_key = None;
@@ -533,8 +632,13 @@ impl State {
         let old_end = self.ranges.get(last + 1).map_or(text.len(), |r| r.start);
         let has_suffix = last + 1 < self.ranges.len();
         let byte_delta = replacement.len() as isize - range.len() as isize;
-        let char_delta =
-            replacement.chars().count() as isize - text[range.clone()].chars().count() as isize;
+        let inserted = replacement.chars().count();
+        let removed = text[range.clone()].chars().count();
+        let char_delta = inserted as isize - removed as isize;
+        if let Some(edits) = &mut self.split_edits {
+            let at = self.char_starts[first] + text[start..range.start].chars().count();
+            edits.push((at, removed, inserted));
+        }
         let units_delta = replacement.chars().map(char::len_utf16).sum::<usize>() as isize
             - text[range.clone()]
                 .chars()
@@ -692,6 +796,15 @@ impl State {
 
     pub(crate) fn line_count(&self) -> usize {
         self.ranges.len()
+    }
+
+    pub(crate) fn bookmark_bounds(&self, line: usize, len: usize) -> (usize, usize) {
+        (self.ranges.get(line).map_or(len, |r| r.start),
+         self.ranges.get(line + 1).map_or(len + 1, |r| r.start))
+    }
+
+    pub(crate) fn line_for_byte(&self, byte: usize) -> usize {
+        self.ranges.partition_point(|r| r.start <= byte).saturating_sub(1)
     }
 
     pub(crate) fn set_encoding(&mut self, text: &str, encoding: crate::recovery::Encoding) {
@@ -869,6 +982,7 @@ pub(crate) fn show(
         state.large.redo.drain(..excess);
     }
     let id = egui::Id::new("large_editor").with(file_id);
+    if state.read_only { crate::editing::protect_input(ui.ctx(), id, focus); }
     let typing_input = crate::typing_effects::input(ui.ctx(), id, state.composing);
     if ui.is_enabled() {
         state
@@ -947,7 +1061,7 @@ pub(crate) fn show(
     ui.painter().rect_filled(gutter, 0.0, gutter_bg);
     let mut changed = false;
     // Document-level undo remains valid even after the visible text window moves.
-    if ui.is_enabled() && ui.memory(|m| m.has_focus(id)) {
+    if !state.read_only && ui.is_enabled() && ui.memory(|m| m.has_focus(id)) {
         let (undo, redo) = ui.input_mut(|i| {
             let redo = i.consume_key(
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -1302,7 +1416,7 @@ pub(crate) fn show(
                 egui::pos2(gutter.right() + 1.0, viewport_clip.top()), viewport_clip.max);
             let rule_painter = ui.painter().with_clip_rect(rule_viewport);
             let rule_slot = crate::notebook::slot(&rule_painter, tools.workspace.as_ref());
-            let block_allowed = !tools.wrap;
+            let block_allowed = !tools.wrap && !state.split_peer;
             if !block_allowed {
                 state.block = None;
                 state.block_carets.clear();
@@ -1359,7 +1473,9 @@ pub(crate) fn show(
                         egui::pos2(gutter.right() + 1.0, bounds.top()),
                         viewport_clip.max,
                     )));
-                    let mut output = egui::TextEdit::multiline(&mut state.large.window)
+                    let mut frozen = state.large.window.as_str();
+                    let buffer: &mut dyn egui::TextBuffer = if state.read_only { &mut frozen } else { &mut state.large.window };
+                    let mut output = egui::TextEdit::multiline(buffer)
                         .id(id)
                         .interactive(state.block.is_none() && !state.caret_active)
                         .font(font.clone())
@@ -1523,11 +1639,13 @@ pub(crate) fn show(
             if tools.whitespace && !state.large.layout_limited {
                 crate::text_tools::paint_whitespace(ui, &output.galley, output.galley_pos, pal, &text[bytes.end..]);
             }
+            let mut folded_after = Vec::new();
             if projected {
                 let mut logical = 0;
-                for row in &output.galley.rows {
+                for (index, row) in output.galley.rows.iter().enumerate() {
                     if let Some(line) = state.large.projection.get(logical)
                         && folds.collapsed(line.line) && row.ends_with_newline {
+                        if tools.highlight_selection { folded_after.push(index); }
                         ui.painter().text(output.galley_pos + row.rect.right_center().to_vec2() + egui::vec2(8.0, 0.0),
                             egui::Align2::LEFT_CENTER, "…", FontId::monospace(13.5), pal.text_faint);
                     }
@@ -1552,7 +1670,7 @@ pub(crate) fn show(
             {
                 state.large.laid_out_bytes = state.large.window.len();
             }
-            if output.response.changed() {
+            if !state.read_only && output.response.changed() {
                 let before = projected_before.as_deref().unwrap_or(&text[bytes.clone()]);
                 let (old, new) = difference(before, &state.large.window);
                 let inserted = state.large.window[new].to_owned();
@@ -1578,10 +1696,20 @@ pub(crate) fn show(
                 state.selection = None;
             }
             state.cursor = state.large.cursor;
-            state.tools.handle_marker_mapped(ui, &output, text, |index| {
-                if projected { project_cursor(egui::text::CCursorRange::one(egui::text::CCursor::new(index)), &state.large.projection, true).primary.index }
-                else { index + char_start }
-            });
+            if !projected && !state.multi.active() { crate::editing::highlight(&rule_painter, &output, pal.accent); }
+            if state.multi.active() && !projected {
+                state.multi.paint(&rule_painter, &output, colors.map_or(pal.accent, |c| c.cursor), char_start);
+            } else if tools.highlight_selection && state.block.is_none() && !state.caret_active {
+                crate::text_tools::selection_matches::paint(
+                    &rule_painter, &output, colors.map_or(pal.accent, |c| c.cursor),
+                    Some((&state.large, text)), &folded_after);
+            }
+            if !state.split_peer {
+                state.tools.handle_marker_mapped(ui, &output, text, |index| {
+                    if projected { project_cursor(egui::text::CCursorRange::one(egui::text::CCursor::new(index)), &state.large.projection, true).primary.index }
+                    else { index + char_start }
+                });
+            }
             ui.expand_to_include_rect(egui::Rect::from_min_size(origin, egui::vec2(
                 content_w.max(if state.minimap_enabled && !tools.wrap {
                     let columns = if long_lines { columns(&state.large.window) } else { state.large.max_columns };
@@ -1610,7 +1738,9 @@ pub(crate) fn show(
                     .saturating_sub(1);
                 state.large.visible_lines.get(at).copied().unwrap_or(0)
             };
-            if (response.clicked() || response.drag_started())
+            let bookmark = crate::editing::gutter_click(&response);
+            let bookmark_line = response.interact_pointer_pos().filter(|_| bookmark).map(line_at);
+            if (!bookmark && response.clicked() || response.drag_started())
                 && let Some(p) = if response.drag_started() {
                     ui.input(|i| i.pointer.press_origin())
                 } else {
@@ -1668,6 +1798,10 @@ pub(crate) fn show(
                         [rect.left_top(), rect.left_bottom()],
                         Stroke::new(2.0_f32, pal.accent),
                     );
+                }
+                if bookmark || !tools.bookmarks.is_empty() {
+                    let (a,b) = state.large.bookmark_bounds(line, text.len());
+                    crate::editing::bookmark_row(&mut state.tools.bookmarks, a..b, bookmark_line == Some(line), &painter, rect, pal.accent);
                 }
                 painter.text(
                     egui::pos2(number_gutter.right() - editor::GUTTER_NUMBER_GAP, rect.center().y),
@@ -1753,12 +1887,12 @@ pub(crate) fn show(
                     ui.ctx().copy_text(copied());
                     ui.close_menu();
                 }
-                if editor::line_menu_button(ui, t.cut).clicked() {
+                if !state.read_only && editor::line_menu_button(ui, t.cut).clicked() {
                     ui.ctx().copy_text(copied());
                     line_action = Some(selection);
                     ui.close_menu();
                 }
-                if editor::line_menu_button(ui, t.paste).clicked() {
+                if !state.read_only && editor::line_menu_button(ui, t.paste).clicked() {
                     ui.ctx().memory_mut(|memory| memory.request_focus(id));
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -1773,7 +1907,7 @@ pub(crate) fn show(
                     ui.close_menu();
                 }
                 ui.separator();
-                if editor::line_menu_button(ui, t.clear_content).clicked() {
+                if !state.read_only && editor::line_menu_button(ui, t.clear_content).clicked() {
                     line_action = Some(selection);
                     ui.close_menu();
                 }
@@ -1804,7 +1938,7 @@ pub(crate) fn show(
                     ui.ctx().copy_text(copied());
                     ui.close_menu();
                 }
-                if editor::line_menu_button(ui, t.cut).clicked() {
+                if !state.read_only && editor::line_menu_button(ui, t.cut).clicked() {
                     ui.ctx().copy_text(copied());
                     if has_selection {
                         let range = state.large.byte_for_char(text, start)
@@ -1820,7 +1954,7 @@ pub(crate) fn show(
                     }
                     ui.close_menu();
                 }
-                if editor::line_menu_button(ui, t.paste).clicked() {
+                if !state.read_only && editor::line_menu_button(ui, t.paste).clicked() {
                     ui.ctx().memory_mut(|memory| memory.request_focus(id));
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -1835,7 +1969,7 @@ pub(crate) fn show(
                     ui.close_menu();
                 }
                 ui.separator();
-                if let Some(stamp) = crate::insert_time::submenu(ui, t.insert_time, t.unix_timestamp) {
+                if !state.read_only && let Some(stamp) = crate::insert_time::submenu(ui, t.insert_time, t.unix_timestamp) {
                     // Insert the local time at the caret, replacing any
                     // selection, as one undoable edit of the large buffer.
                     ui.ctx().memory_mut(|memory| memory.request_focus(id));
@@ -1849,7 +1983,7 @@ pub(crate) fn show(
                     changed = true;
                     ui.close_menu();
                 }
-                if !text.is_empty() && let Some(action) = crate::plugin_menu::submenu(ui, file_id, true, t.plugins == "插件") {
+                if !state.read_only && !text.is_empty() && let Some(action) = crate::plugin_menu::submenu(ui, file_id, true, t.plugins == "插件") {
                     state.context_plugin = Some(action);
                     state.cursor = state.large.cursor;
                     ui.close_menu();
@@ -2047,7 +2181,9 @@ pub(crate) fn show(
         [gutter.right_top(), gutter.right_bottom()],
         Stroke::new(1.0_f32, pal.text_faint.gamma_multiply(0.55)),
     );
-    state.selected_characters = if let Some((a, b)) = state.selection {
+    state.selected_characters = if state.multi.active() {
+        state.multi.selected_characters()
+    } else if let Some((a, b)) = state.selection {
         let a = a.min(state.large.ranges.len() - 1);
         let b = b.min(state.large.ranges.len() - 1);
         (a..=b)
@@ -2417,6 +2553,15 @@ mod tests {
             assert_eq!(state.char_starts[i], text[..range.start].chars().count());
             assert_eq!(state.widths[i], columns(&text[range.clone()]));
             assert_eq!(state.line_for_char(state.char_starts[i]), i);
+        }
+    }
+
+    #[test]
+    fn ascii_log_index_matches_character_scan_with_tabs_and_crlf() {
+        for text in ["", "abc\r\n\n123\n", "\t\t\r\nabc\tdef\r", "a\r\nb🙂\t\n"] {
+            let mut state = State::default();
+            state.prepare_loaded(text);
+            assert_index(&state, text);
         }
     }
 

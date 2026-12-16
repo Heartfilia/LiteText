@@ -64,15 +64,17 @@ impl LiteTextApp {
                 });
                 let (blank,response) = ui.allocate_exact_size(ui.available_size(),egui::Sense::click());
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("tab_blank_new_rect"),blank));
-                create |= crate::tab_clicks::new_tab_double_click(&response, !self.shortcuts_blocked() && self.tab_drag_id.is_none());
+                create |= crate::tab_clicks::new_tab_double_click(&response, !self.shortcuts_blocked() && self.tab_drag.is_none());
             });
         let ids: Vec<_> = self.files.iter().filter(|f| f.pinned).chain(self.files.iter().filter(|f| !f.pinned)).map(|f| f.id).collect();
         let available = (ctx.available_rect().width()-16.0).max(40.0);
         let preferred: Vec<_> = ids.iter().map(|&id| {
-            let pinned = self.files.iter().find(|f| f.id==id).is_some_and(|f| f.pinned);
+            let file = self.files.iter().find(|f| f.id == id);
+            let pinned = file.is_some_and(|f| f.pinned);
             let title = self.tab_title(id);
             let text = ctx.fonts(|fonts| fonts.layout_no_wrap(title,egui::FontId::proportional(13.0),pal.text_main).size().x);
-            (text + if !pinned && self.tab_close_mode.allows_button() {40.0} else {20.0}).clamp(if pinned {65.0} else {100.0},240.0)
+            let icon = if file.is_some_and(|f| f.editor_state.split.is_some()) { 22.0 } else { 0.0 };
+            (text + icon + if !pinned && self.tab_close_mode.allows_button() {40.0} else {20.0}).clamp(if pinned {65.0} else {100.0},240.0)
         }).collect();
         let rows = tab_rows(&preferred,available);
         let height = rows.len().max(1) as f32 * (ROW_HEIGHT+3.0) + 6.0;
@@ -91,12 +93,12 @@ impl LiteTextApp {
                         let pinned = self.files.iter().find(|f| f.id==id).is_some_and(|f| f.pinned);
                         let rect = egui::Rect::from_min_size(egui::pos2(x,y),egui::vec2(width,ROW_HEIGHT));
                         if let Some(action) = self.multiline_tab(ui,pal,id,pinned,rect) {pending=Some(action);}
-                        if !pinned && let Some(drag) = self.tab_drag_id
-                            && drag != id && self.files.iter().any(|f| f.id==drag && !f.pinned)
-                            && let Some(pos) = ctx.pointer_interact_pos() && rect.contains(pos) {
+                        if !pinned && let Some(drag) = self.tab_drag.map(|drag| drag.id)
+                            && drag != id && let Some(pos) = ctx.pointer_interact_pos()
+                            && rect.expand2(egui::vec2(GAP * 0.5, 1.5)).contains(pos) {
                             let after = pos.x>=rect.center().x;
                             ui.painter().vline(if after {rect.right()} else {rect.left()},rect.y_range(),egui::Stroke::new(2.0_f32,pal.accent));
-                            if ctx.input(|i| i.pointer.any_released()) {
+                            if ctx.input(|i| i.pointer.primary_released()) {
                                 let mut order: Vec<_> = ids.iter().copied().filter(|&other|other!=drag && self.files.iter().any(|f|f.id==other && !f.pinned)).collect();
                                 if let Some(at)=order.iter().position(|&other|other==id) {order.insert(at+usize::from(after),drag);reorder=Some(order);}
                             }
@@ -106,11 +108,11 @@ impl LiteTextApp {
                     let blank = egui::Rect::from_min_max(egui::pos2((x-GAP).min(ui.max_rect().right()),y),egui::pos2(ui.max_rect().right(),y+ROW_HEIGHT));
                     let response=ui.interact(blank,egui::Id::new(("multiline_blank",row_index)),egui::Sense::click());
                     ctx.data_mut(|d|d.insert_temp(egui::Id::new(("multiline_blank",row_index)),blank));
-                    create|=crate::tab_clicks::new_tab_double_click(&response, !self.shortcuts_blocked() && self.tab_drag_id.is_none());
+                    create|=crate::tab_clicks::new_tab_double_click(&response, !self.shortcuts_blocked() && self.tab_drag.is_none());
                 }
                 if rows.is_empty() {
                     let response=ui.interact(ui.max_rect(),egui::Id::new("multiline_empty"),egui::Sense::click());
-                    create|=crate::tab_clicks::new_tab_double_click(&response, !self.shortcuts_blocked() && self.tab_drag_id.is_none());
+                    create|=crate::tab_clicks::new_tab_double_click(&response, !self.shortcuts_blocked() && self.tab_drag.is_none());
                 }
                 // One shared hint rail for all rows, rather than an icon in
                 // each row's differently-sized trailing whitespace.
@@ -126,7 +128,7 @@ impl LiteTextApp {
                     d.insert_temp(egui::Id::new("multiline_header_height"),height);
                 });
             });
-        if ctx.input(|i|i.pointer.any_released()) {self.tab_drag_id=None;}
+        self.finish_tab_drag(ctx);
         if let Some(order)=reorder {self.reorder_normal_tabs(&order);}
         if let Some(action)=pending {self.request_tab_action(action);ctx.request_repaint();}
         if create && !self.shortcuts_blocked() {self.new_document();ctx.request_repaint();}
@@ -144,7 +146,7 @@ impl LiteTextApp {
         let active = self.active_id == Some(id);
         let dirty = file.has_unsaved_changes();
         let title = self.tab_title(id);
-        let response = ui.interact(rect,egui::Id::new(("multiline_tab",id)), if pinned {egui::Sense::click()} else {egui::Sense::click_and_drag()});
+        let response = ui.interact(rect,self.tab_widget_id(id), if pinned {egui::Sense::click()} else {egui::Sense::click_and_drag()});
         ui.ctx().data_mut(|d| {
             d.insert_temp(
                 egui::Id::new((
@@ -158,6 +160,10 @@ impl LiteTextApp {
                 rect,
             )
         });
+        if self.tab_drag.is_some_and(|drag| drag.id == id) {
+            crate::tab_drag::placeholder(ui, rect, pal);
+            return None;
+        }
         let response = response.on_hover_ui(|ui| self.tab_hover_ui(ui, id));
         let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
         let fill = if active {
@@ -196,12 +202,15 @@ impl LiteTextApp {
         } else {
             6.0
         };
+        let title_rect = egui::Rect::from_min_max(
+            rect.min + egui::vec2(6.0, 0.0),
+            rect.max - egui::vec2(inset, 0.0),
+        );
+        let (title_rect, mut action) = self.split_icon(ui, id, title_rect, pal);
         crate::paint_tab_title(
             &painter,
-            egui::Rect::from_min_max(
-                rect.min + egui::vec2(6.0, 0.0),
-                rect.max - egui::vec2(inset, 0.0),
-            ),
+            rect,
+            title_rect,
             &title,
             if active {
                 pal.text_main
@@ -209,18 +218,13 @@ impl LiteTextApp {
                 pal.text_faint
             },
         );
-        let mut action = None;
-        if !pinned {
-            if close
-                || (self.tab_close_mode.allows_double() && response.double_clicked())
+        if !pinned && action.is_none()
+            && (close
+                || (self.tab_close_mode.allows_double() && crate::split::double_close(&response, id))
                 || (self.tab_close_mode.allows_middle()
-                    && response.clicked_by(egui::PointerButton::Middle))
-            {
-                action = Some(TabAction::Close(id));
-            }
-            if response.drag_started() {
-                self.tab_drag_id = Some(id);
-            }
+                    && response.clicked_by(egui::PointerButton::Middle)))
+        {
+            action = Some(TabAction::Close(id));
         }
         if response.clicked() && action.is_none() && !active {
             self.active_id = Some(id);

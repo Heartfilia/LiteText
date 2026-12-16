@@ -42,6 +42,17 @@ pub(crate) enum Action {
     MarkdownLink,
     SaveAs,
     GoToLine,
+    SelectNextOccurrence,
+    SelectAllOccurrences,
+    MoveLineUp,
+    MoveLineDown,
+    DuplicateLineUp,
+    DuplicateLineDown,
+    ToggleBookmark,
+    PreviousBookmark,
+    NextBookmark,
+    NavigateBack,
+    NavigateForward,
 }
 
 pub(crate) const ACTIONS: &[Action] = &[
@@ -81,6 +92,17 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::MarkdownLink,
     Action::SaveAs,
     Action::GoToLine,
+    Action::SelectNextOccurrence,
+    Action::SelectAllOccurrences,
+    Action::MoveLineUp,
+    Action::MoveLineDown,
+    Action::DuplicateLineUp,
+    Action::DuplicateLineDown,
+    Action::ToggleBookmark,
+    Action::PreviousBookmark,
+    Action::NextBookmark,
+    Action::NavigateBack,
+    Action::NavigateForward,
 ];
 
 impl Action {
@@ -113,10 +135,21 @@ impl Action {
             SelectAll => (command, Key::A),
             DeleteLine => (command, if mac { Key::Backspace } else { Key::Y }),
             Comment => (command, Key::Slash),
+            SelectNextOccurrence => (command, Key::D),
+            SelectAllOccurrences => (shift, Key::L),
+            MoveLineUp => (Modifiers::ALT, Key::ArrowUp),
+            MoveLineDown => (Modifiers::ALT, Key::ArrowDown),
+            DuplicateLineUp => (Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp),
+            DuplicateLineDown => (Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown),
             Find => (command, Key::F),
             GoToLine => (command, Key::G),
             FocusReplace => (tool, Key::F),
             NextMatch => (Modifiers::NONE, Key::F3),
+            ToggleBookmark => (command, Key::F2),
+            PreviousBookmark => (Modifiers::SHIFT, Key::F2),
+            NextBookmark => (Modifiers::NONE, Key::F2),
+            NavigateBack => (tool, Key::ArrowLeft),
+            NavigateForward => (tool, Key::ArrowRight),
             PreviousMatch => (Modifiers::SHIFT, Key::F3),
             Replace => (tool, Key::Enter),
             ReplaceAll => (tool | Modifiers::SHIFT, Key::Enter),
@@ -141,11 +174,13 @@ impl Action {
         match self {
             New | Open | Save | SaveAs | Close | NextTab | PreviousTab | ReopenClosed
             | Settings | ZoomIn | ZoomOut => 0,
-            Undo | Redo | Cut | Copy | Paste | SelectAll | DeleteLine | Comment => 1,
+            Undo | Redo | Cut | Copy | Paste | SelectAll | DeleteLine | Comment
+            | SelectNextOccurrence | SelectAllOccurrences | MoveLineUp | MoveLineDown
+            | DuplicateLineUp | DuplicateLineDown => 1,
             Find | FocusReplace | NextMatch | PreviousMatch | Replace | ReplaceAll | Count
-            | GoToLine => 2,
+            | GoToLine | ToggleBookmark | PreviousBookmark | NextBookmark => 2,
             HexCase | DimZeros | Ascii | Invisible => 3,
-            Palette => 0,
+            Palette | NavigateBack | NavigateForward => 0,
             MarkdownBold | MarkdownItalic | MarkdownCode | MarkdownLink => 4,
         }
     }
@@ -155,6 +190,10 @@ impl Action {
         let t = tr(lang);
         let zh = lang == Lang::ZhCn;
         let label = match self {
+            ToggleBookmark => crate::editing::Command::Bookmark.label(zh),
+            PreviousBookmark => crate::editing::Command::Previous.label(zh),
+            NextBookmark => crate::editing::Command::Next.label(zh),
+            NavigateBack | NavigateForward => crate::navigation::label(zh, self == NavigateForward),
             New => t.new_file,
             Open => t.open_file,
             Save => t.save,
@@ -276,6 +315,12 @@ impl Action {
                     "Select all"
                 }
             }
+            SelectNextOccurrence => if zh { "追加选中下一处相同内容" } else { "Add next occurrence" },
+            SelectAllOccurrences => if zh { "选中全部相同内容" } else { "Select all occurrences" },
+            MoveLineUp => if zh { "上移行" } else { "Move line up" },
+            MoveLineDown => if zh { "下移行" } else { "Move line down" },
+            DuplicateLineUp => if zh { "向上复制行" } else { "Duplicate line up" },
+            DuplicateLineDown => if zh { "向下复制行" } else { "Duplicate line down" },
             DeleteLine => {
                 if zh {
                     "整行删除"
@@ -338,7 +383,7 @@ fn load_overrides<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Overrides, 
     let mut overrides = Overrides::deserialize(de)?;
     // Older preferences may already use a newly introduced default. Leave its
     // original owner alone and show the new action as unbound in settings.
-    for action in [Action::SaveAs, Action::GoToLine] {
+    for action in [Action::SaveAs, Action::GoToLine].into_iter().chain(crate::multi_edit::ACTIONS) {
         if !overrides.contains_key(&action)
             && overrides
                 .values()
@@ -695,6 +740,13 @@ impl LiteTextApp {
 
     /// Defer both save commands so this frame's editor input is included.
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) -> Option<SaveRequest> {
+        if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("multi_paste_limit"))).is_some() {
+            self.io_error = Some(if self.lang == Lang::ZhCn {
+                "多光标粘贴总量超过 128 MiB，未更改文档。"
+            } else {
+                "Multi-cursor paste exceeds 128 MiB. Document unchanged."
+            }.into());
+        }
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("app_keymap_managed"), true);
             d.insert_temp(
@@ -747,7 +799,27 @@ impl LiteTextApp {
             if action.group() == 3 && !hex {
                 continue;
             }
-            if matches!(action, Action::GoToLine | Action::SaveAs)
+            if matches!(action, Action::DeleteLine | Action::Comment)
+                && (composing || ctx.memory(|m| m.any_popup_open())
+                    || !self.active().is_some_and(|file| {
+                        crate::multi_edit::focused(file, ctx)
+                            || (file.editor_state.selection.is_some()
+                                && ctx.memory(|m| m.focused().is_none()))
+                    }))
+            {
+                continue;
+            }
+            if crate::multi_edit::ACTIONS.contains(&action) {
+                if !composing && !ctx.memory(|m| m.any_popup_open())
+                    && self.active().is_some_and(|file| crate::multi_edit::focused(file, ctx))
+                    && take_binding(ctx, self.shortcut_keys.binding(action))
+                {
+                    self.run_multi_edit(ctx, action);
+                }
+                continue;
+            }
+            if matches!(action, Action::GoToLine | Action::SaveAs | Action::PreviousBookmark
+                | Action::NextBookmark | Action::ToggleBookmark | Action::NavigateBack | Action::NavigateForward)
                 && (composing || ctx.memory(|m| m.any_popup_open()))
             {
                 continue;
@@ -769,6 +841,15 @@ impl LiteTextApp {
                     });
                 }
                 GoToLine => self.go_to_line(ctx),
+                NavigateBack | NavigateForward => self.navigate(ctx, action == NavigateForward),
+                ToggleBookmark | PreviousBookmark | NextBookmark => {
+                    let cmd = match action {
+                        ToggleBookmark => crate::editing::Command::Bookmark,
+                        PreviousBookmark => crate::editing::Command::Previous,
+                        _ => crate::editing::Command::Next,
+                    };
+                    if let Some(id) = self.active_id {self.editing_command(ctx, id, cmd);}
+                }
                 Close => {
                     if let Some(id) = self.active_id {
                         self.request_tab_action(TabAction::Close(id));
@@ -796,16 +877,7 @@ impl LiteTextApp {
                 }
                 DeleteLine | Comment => {
                     if let Some(file) = self.active_mut() {
-                        let id = egui::Id::new(if file.editor_state.large.active {
-                            "large_editor"
-                        } else {
-                            "draft_editor"
-                        })
-                        .with(file.id);
-                        if ctx.memory(|m| m.has_focus(id)) || file.editor_state.selection.is_some()
-                        {
-                            crate::line_commands::apply(file, ctx, action == Comment);
-                        }
+                        crate::line_commands::apply(file, ctx, action == Comment);
                     }
                 }
                 Palette => self.open_command_palette(),
@@ -866,7 +938,7 @@ impl LiteTextApp {
         if !self.shortcuts_blocked() {
             self.remap_edit_keys(ctx);
             let mode = self.tab_mode;
-            if let Some(file) = self.active_mut() {
+            if let Some(file) = self.active_mut().filter(|f| !f.editor_state.read_only && !f.editor_state.multi.active()) {
                 crate::indentation::handle_tab(file, ctx, mode);
             }
             if let Some(file) = self
@@ -878,7 +950,7 @@ impl LiteTextApp {
                 } else {
                     "draft_editor"
                 })
-                .with(file.id);
+                .with(file.editor_key());
                 if !file.editor_state.caret_active && file.editor_state.block.is_none() {
                     self.tab_mode.remap(ctx, id);
                 }

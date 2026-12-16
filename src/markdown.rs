@@ -569,9 +569,20 @@ pub(crate) fn live_editor(
     _focus: bool,
     lang: Lang,
 ) -> bool {
+    let locked = file.editor_state.read_only;
+    if locked {
+        // Inline edits are committed on each change. Discard transient UI,
+        // including a pending platform paste, before rendering locked blocks.
+        file.markdown.editing = None;
+        file.markdown.cell_editing = None;
+        file.markdown.table_picker = None;
+        file.markdown.paste_at = None;
+        file.markdown.link_editor = Default::default();
+    }
     let Some(mut text) = file.draft_text.take() else {
         return false;
     };
+    let before = (!locked && !file.editor_state.tools.bookmarks.is_empty()).then(|| text.clone());
     // A paste requested from the rendered right-click menu has no focused
     // text box to land in: consume the platform's paste event here and insert
     // it as a new block after the one that opened the menu.
@@ -745,7 +756,7 @@ pub(crate) fn live_editor(
                         if inside_edit {
                             continue;
                         }
-                        if matches!(block.kind, Kind::Table) && !is_editing {
+                        if !locked && matches!(block.kind, Kind::Table) && !is_editing {
                             let response = live_table(ui, block, raw, block.range.start, content, body, pal,
                                 file_id, lang, highlight.as_ref().and_then(|range| block_highlight(block, raw, range)).as_ref(),
                                 &mut cell_editing, &mut pending);
@@ -1132,7 +1143,7 @@ pub(crate) fn live_editor(
                                     false,
                                     highlight.clone(),
                                     lang,
-                                    true,
+                                    !locked,
                                     file_id,
                                 );
                             if lang_row.changed.is_some() {
@@ -1170,6 +1181,9 @@ pub(crate) fn live_editor(
                                     response.rect,
                                 )
                             });
+                            if locked {
+                                continue;
+                            }
                             if rendered_block_clicked(ui, response.rect) && !lang_row.used {
                                 let pos = ui.input(|input| input.pointer.interact_pos())
                                     .unwrap_or_else(|| response.rect.center());
@@ -1464,6 +1478,10 @@ pub(crate) fn live_editor(
     file.markdown.toc_target = toc_target;
     file.markdown.outline = outline;
     file.markdown.paste_at = paste_at;
+    if (changed || paste_changed) && let Some(before) = before {
+        let (removed, inserted) = crate::large_editor::difference(&before, &text);
+        file.editor_state.tools.apply_edit(removed, inserted.len());
+    }
     file.draft_text = Some(text);
     changed || paste_changed
 }
@@ -5438,7 +5456,7 @@ fn render_block(
             // Selection is scoped to live rendering. Split mode's source
             // TextEdit owns keyboard focus/clipboard; don't create a second
             // independent selection in its preview pane.
-            ui.style_mut().interaction.selectable_labels = editable;
+            ui.style_mut().interaction.selectable_labels = !nowrap;
             ui.style_mut().interaction.multi_widget_text_select = true;
             ui.set_min_size(egui::vec2(width, height));
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);

@@ -94,7 +94,8 @@ fn retire_inactive_snapshots(root: &std::path::Path, keep: &[String]) -> std::io
 /// unrecognized (drafts, archives, damaged snapshots, symlinks) keeps the
 /// whole directory.
 fn prune_window_directories(root: &std::path::Path, keep: &[String]) -> std::io::Result<()> {
-    const ALLOWED: [&str; 5] = [
+    const ALLOWED: [&str; 6] = [
+        "tab-window-v1",
         ".DS_Store",
         "app.ron",
         "initial-settings.json",
@@ -551,15 +552,21 @@ impl crate::LiteTextApp {
             self.new_window_requested = true;
         }
         #[cfg(not(test))]
-        if let Err(error) = self.spawn_new_window() {
+        if let Err(error) = serde_json::to_vec(self)
+            .map_err(std::io::Error::from)
+            .and_then(|settings| Self::spawn_new_window(settings, None))
+        {
             self.io_error = Some(format!("Unable to open new window: {error}"));
         }
     }
 
     #[cfg(not(test))]
-    fn spawn_new_window(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn spawn_new_window(
+        settings: Vec<u8>,
+        drop_pos: Option<[f32; 2]>,
+    ) -> std::io::Result<PathBuf> {
         let root = eframe::storage_dir("LiteText")
-            .ok_or("Application storage unavailable")?
+            .ok_or_else(|| std::io::Error::other("Application storage unavailable"))?
             .join("windows");
         std::fs::create_dir_all(&root)?;
         let directory = tempfile::Builder::new()
@@ -568,12 +575,13 @@ impl crate::LiteTextApp {
         let id = directory
             .path()
             .file_name()
-            .ok_or("Invalid window directory")?;
-        std::fs::write(
-            directory.path().join("initial-settings.json"),
-            serde_json::to_vec(self)?,
-        )?;
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| std::io::Error::other("Invalid window directory"))?;
+        std::fs::write(directory.path().join("initial-settings.json"), settings)?;
         let mut command = std::process::Command::new(std::env::current_exe()?);
+        if let Some(pos) = drop_pos {
+            command.env("LITETEXT_TAB_DROP", serde_json::to_string(&(id, pos))?);
+        }
         command
             .arg("--litetext-window")
             .arg(id)
@@ -582,8 +590,7 @@ impl crate::LiteTextApp {
             .stderr(std::process::Stdio::null());
         crate::windows::hide_console(&mut command);
         command.spawn()?;
-        let _ = directory.keep();
-        Ok(())
+        Ok(directory.keep())
     }
 }
 

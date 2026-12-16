@@ -131,7 +131,7 @@ impl LineEnding {
 }
 
 pub(crate) fn convert(file: &mut LoadedFile, ctx: &egui::Context, ending: LineEnding) {
-    if file.is_binary || file.view != crate::ViewMode::Text {
+    if file.editor_state.read_only || file.is_binary || file.view != crate::ViewMode::Text {
         return;
     }
     let Some(text) = file.draft_text.as_deref() else {

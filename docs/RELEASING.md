@@ -5,7 +5,8 @@
 - `cargo run`、普通 `cargo build --release` 均显示 **dev**，不读取 Cargo 包版本或任意本地 Git tag。
 - 发布通过 `LITETEXT_VERSION` 注入 tag（例如 `v1.2.3`），构建时验证 SemVer。
 - 版本 tag 由维护者手动创建和推送，助手不代建、不移动既有 tag。推送 `v*` tag 触发 `.github/workflows/release.yml`；普通 main 推送不发布。每个平台先测试、Clippy，再构建；全部成功才发布 GitHub Release。
-- 公开附件：macOS arm64（Apple Silicon）与 x64（Intel）各一份 DMG、Windows x64／arm64 各一份 `LiteText-Setup-<arch>.exe` 安装包和 `LiteText-windows-<arch>.exe` 便携版、Linux x64 ZIP，共七份二进制产物和统一 `SHA256SUMS`。五份 `build-info-*.json` 仍由各构建任务上传供 CI 汇总验证版本、提交、架构和哈希，不再附到 Release。Windows 元数据同时记录两份 EXE；安装包内的编辑器与便携版字节一致，应用内更新下载后者，不执行 Setup。
+- 七份主包统一使用完整 tag（如 `v0.4.0-beta.3`）：`LiteText-<tag>-macos-<arch>.dmg`、`LiteText-<tag>-windows-<arch>-setup.exe`、`LiteText-<tag>-windows-<arch>-portable.exe` 和 `LiteText-<tag>-linux-amd64.zip`。`<arch>` 为 `amd64` 或 `arm64`，对应 Rust 的 `x86_64` 或 `aarch64`。Windows 安装包内的编辑器与便携版字节一致，应用内更新下载后者，不执行 Setup。
+- 过渡期：各构建任务只上传主包与内部 `build-info-*.json`。发布任务执行 `scripts/verify_release.py --prepare-publication --version <tag> --commit <sha>`，先校验五平台的目标、版本、提交和七份文件的哈希，再复制五份旧更新器需要的附件：`LiteText-macos-{x64,arm64}.dmg`、`LiteText-windows-{x64,arm64}.exe`、`LiteText-linux-x64.zip`。核验副本后生成覆盖全部 12 个文件的 `SHA256SUMS`。Release 共 13 个项目附件，不公开 build-info。停止提供副本前须确认旧客户端升级路径。
 - 发布说明：随待发布提交准备 `docs/releases/<完整 tag>.md`，如 [v0.4.0](releases/v0.4.0.md)。按用户视角写清相对上一稳定版的变化、附件选择、升级和限制。工作流仅使用精确匹配的非空文件，并保留 GitHub 自动变更记录；不存在对应说明的 beta／rc 等版本仍只生成自动记录。推 tag 前核对所有陈述与实际候选版本一致。
 - macOS 分别在 `macos-15`（`aarch64-apple-darwin`）和 `macos-15-intel`（`x86_64-apple-darwin`）上原生测试和打包，应用内更新按运行程序的架构选择 DMG。[GitHub 公告](https://github.com/actions/runner-images/issues/13045) 预计 Intel 托管镜像提供至 2027 年 8 月，届时需迁移构建和测试环境。
 - Windows 构建由 `build.rs` 使用 winresource 将 `assets/app-icon.ico` 的多尺寸图像嵌入 EXE（资源管理器图标），不是仅设置运行时窗口图标；Windows 测试检查图标组与图像资源。macOS DMG 根目录附 `安装后打开失败查看.txt`，不自动执行隔离标记移除命令。
@@ -38,7 +39,7 @@ python3 scripts/smoke_binary.py --binary target/debug/litetext --output /tmp/lit
 ## Windows 安装包
 
 - 在 Windows 上安装 MSVC／SDK、Rust 和 Python。CI 的 `scripts/setup_windows_installer.ps1` 固定 Inno Setup 6 和简中翻译的来源与摘要，为后续步骤提供 `LITETEXT_ISCC`、`LITETEXT_CHINESE_ISL`、`LITETEXT_RC`。本地可分别指定编译器、中文 `.isl` 和资源编译器的绝对路径。
-- 设置与应用构建一致的 `LITETEXT_VERSION`、`LITETEXT_COMMIT` 后，在仓库根目录先 `cargo build --locked --release --target x86_64-pc-windows-msvc`，再 `python scripts/package_release.py --os windows --arch x64 --target x86_64-pc-windows-msvc`。ARM64 替换为 `arm64`、`aarch64-pc-windows-msvc`。打包需要干净的对应 staging 目录。
+- 设置与应用构建一致的 `LITETEXT_VERSION`、`LITETEXT_COMMIT` 后，在仓库根目录先 `cargo build --locked --release --target x86_64-pc-windows-msvc`，再 `python scripts/package_release.py --os windows --arch amd64 --target x86_64-pc-windows-msvc`。ARM64 替换为 `arm64`、`aarch64-pc-windows-msvc`。打包需要干净的对应 staging 目录。
 - 安装为当前用户创建开始菜单项，可选桌面和文件右键；默认根目录 `%LOCALAPPDATA%\Programs\LiteText`。快捷方式指向 `windows/launcher.rs` 编译的固定启动器，启动器验证 `current.txt`、`versions/<原始 tag>/.litetext-version`，转发参数到同目录 `LiteText.exe`。卸载按标记清理程序文件，不递归清空安装目录，不删除外部偏好与草稿。
 - CI 使用测试 tag，Release 使用实际 tag。`scripts/smoke_windows_installer.py` 仅在一次性 Windows Actions 环境运行，验证非空目录保护、两种语言、带空格和中文的路径、右键菜单、启动器版本查询、模拟指针切换、覆盖安装及卸载保留无关文件。
 - 同一检查还会用 `windows/update_probe.rs` 编译两个版本的测试程序，作为旧窗口和新版编辑器。它使用真实交接代码和已打包的 LiteText 更新助手，分别在安装版、便携版中验证授权后仍等待旧进程退出、新版确认、启动失败回退和旧版重开，并在 `smoke-results/` 保存各场景的日志。这不替代两个真实 Release 间的下载、编辑器首帧和会话恢复验收。
@@ -53,7 +54,7 @@ python3 scripts/smoke_binary.py --binary target/debug/litetext --output /tmp/lit
 
 开发构建仅能检查版本，不自动覆盖 `target/` 中的程序。只读安装目录会报错，不自动提权。macOS 磁盘映像和 App Translocation 位置拒绝原位更新。
 
-**格式迁移：旧版更新器只接受 ZIP，无法从仅有 DMG/EXE 的新 Release 自动升级。用户需要手动安装此新版一次；此后支持新格式更新。** 新更新器兼容旧 ZIP，用于检查历史版本，但不绕过版本和哈希校验。不要为了迁移移动旧 tag 或添加不匹配的伪 ZIP。
+**格式迁移：** 新更新器按候选发行版的完整 tag 优先探测带版本号的主包，再尝试旧的固定名称和历史 ZIP。仅在附件缺失时回退；下载后按选中文件名校验哈希与内置版本。过渡副本适用于已识别 DMG/EXE 的旧更新器。更早的仅支持 ZIP 的 macOS / Windows 客户端仍需手动安装一次。不要为了迁移移动旧 tag 或添加不匹配的伪 ZIP。
 
 代理只用于本模块的发布订阅（Atom feed）、资产探测与下载请求。关闭代理时明确不读取 `HTTP_PROXY` 等环境变量。填写 `http://127.0.0.1:7890` 或 `socks5h://127.0.0.1:1080`，**不是** GitHub 镜像 URL 前缀。输入框明文显示地址，随设置持久化，不做加密；建议使用本机无凭据代理，不在共享机器的配置里保存密码。
 
@@ -81,12 +82,12 @@ python3 scripts/smoke_binary.py --binary target/debug/litetext --output /tmp/lit
 | 环境 | A 首装与升级 | B 安装前失败 | C 启动失败回退 | D 数据恢复 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | macOS arm64 · DMG | 待测 | 待测 | 待测 | 待测 | — |
-| macOS x64 · DMG | 待测 | 待测 | 待测 | 待测 | — |
-| Windows x64 · Setup | 待测 | 待测 | 待测 | 待测 | — |
-| Windows x64 · 便携 | 待测 | 待测 | 待测 | 待测 | — |
+| macOS amd64 · DMG | 待测 | 待测 | 待测 | 待测 | — |
+| Windows amd64 · Setup | 待测 | 待测 | 待测 | 待测 | — |
+| Windows amd64 · 便携 | 待测 | 待测 | 待测 | 待测 | — |
 | Windows ARM64 · Setup | 待测 | 待测 | 待测 | 待测 | — |
 | Windows ARM64 · 便携 | 待测 | 待测 | 待测 | 待测 | — |
-| Linux x64 · ZIP | 待测 | 待测 | 待测 | 待测 | — |
+| Linux amd64 · ZIP | 待测 | 待测 | 待测 | 待测 | — |
 
 1. **准备**：使用两个真实、同架构且通道兼容的 Release。候选期从较早的兼容 beta 升级到较高的 beta／rc；仅有稳定版时不能用稳定版发现 beta 来验收。Intel Mac 和 Windows Setup 从已有该产物的版本起测。正式版可用后追加旧稳定版（有对应产物时）／预发布版到正式版的验证。关闭自动保存，开启会话恢复；记录测试文件哈希，修改后不保存，另建草稿并改一项偏好。
 2. **A**：验证首装、启动、直连及代理检查、对应产物与校验、其他窗口未关时阻止安装、用户确认和重启。核对新版本、架构、二次启动及更新结果。Windows 安装版检查快捷方式和 `current.txt`，便携版仍从原位置启动；另测跨盘暂存。

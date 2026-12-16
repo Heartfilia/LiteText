@@ -4,6 +4,7 @@ use egui::{FontId, Stroke};
 use std::ops::Range;
 
 pub(crate) const GUTTER_NUMBER_GAP: f32 = 3.0;
+pub(crate) const BOOKMARK_WIDTH: f32 = 9.0;
 const EDITOR_LEFT_PADDING: f32 = 4.0;
 
 /// Keep the number/fold lane distinct without changing the workspace hue.
@@ -17,14 +18,14 @@ pub(crate) fn gutter_background(background: egui::Color32) -> egui::Color32 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WordClass {
+pub(crate) enum WordClass {
     Han,
     Word,
     Space,
     Other,
 }
 
-fn word_class(c: char) -> WordClass {
+pub(crate) fn word_class(c: char) -> WordClass {
     if matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
         | 0x20000..=0x2FA1F | 0x30000..=0x3347F)
         || c == '〇'
@@ -109,7 +110,7 @@ pub(crate) fn select_word_on_double_click(
             .all_entries()
             .enumerate()
             .filter_map(|(index, shape)| match &shape.shape {
-                egui::Shape::Text(t) if std::sync::Arc::ptr_eq(&t.galley, &old) => Some(index),
+                egui::Shape::Text(t) if t.pos == output.galley_pos && std::sync::Arc::ptr_eq(&t.galley, &old) => Some(index),
                 _ => None,
             })
             .collect();
@@ -155,7 +156,7 @@ pub(crate) fn paint_unfocused_selection(
             .all_entries()
             .enumerate()
             .filter_map(|(index, shape)| match &shape.shape {
-                egui::Shape::Text(text) if std::sync::Arc::ptr_eq(&text.galley, &old) => {
+                egui::Shape::Text(text) if text.pos == output.galley_pos && std::sync::Arc::ptr_eq(&text.galley, &old) => {
                     Some(index)
                 }
                 _ => None,
@@ -283,6 +284,10 @@ pub(crate) fn reveal_cursor(
 
 #[derive(Clone, Default)]
 pub(crate) struct EditorState {
+    pub(crate) read_only: bool,
+    pub(crate) no_pairs: bool,
+    pub(crate) split: Option<Box<crate::split::Split>>,
+    pub(crate) split_peer: bool,
     /// Inclusive logical line indices, independent of the text editor's character selection.
     pub(crate) selection: Option<(usize, usize)>,
     pub(crate) anchor: Option<usize>,
@@ -309,6 +314,7 @@ pub(crate) struct EditorState {
     pub(crate) block_edits: Vec<(usize, usize)>,
     pub(crate) block_input: String,
     pub(crate) block_carets: Vec<usize>,
+    pub(crate) multi: crate::multi_edit::State,
     /// Alt-clicked cursors that are not tied to a column block.
     pub(crate) caret_active: bool,
     pub(crate) minimap: crate::minimap::Preview,
@@ -435,7 +441,7 @@ pub(crate) fn gutter_columns(line_count: usize) -> usize {
 /// Reserve digits for original logical line numbers, not the visible row count.
 /// The fold lane is allocated separately and must not also become left padding.
 pub(crate) fn gutter_number_width(line_count: usize, digit_width: f32) -> f32 {
-    let left_padding = GUTTER_NUMBER_GAP;
+    let left_padding = BOOKMARK_WIDTH;
     left_padding + gutter_columns(line_count) as f32 * digit_width + GUTTER_NUMBER_GAP
 }
 
@@ -556,10 +562,11 @@ fn show_impl(
     }
     let bounds = ui.available_rect_before_wrap();
     let editor_id = egui::Id::new("draft_editor").with(file_id);
+    if state.read_only { crate::editing::protect_input(ui.ctx(), editor_id, focus); }
     let typing_input = crate::typing_effects::input(ui.ctx(), editor_id, state.composing);
     // Block selection is only meaningful where one galley row is one document
     // line; soft-wrapped and Markdown-synchronised editors keep normal selection.
-    let block_allowed = !state.tools.wrap && line_layout.is_none();
+    let block_allowed = !state.tools.wrap && line_layout.is_none() && !state.split_peer;
     if !block_allowed {
         state.block = None;
         state.block_carets.clear();
@@ -667,7 +674,7 @@ fn show_impl(
     }
     let colors = tools.workspace.as_ref().map(|r| r.colors);
     let gutter_bg = gutter_background(colors.map_or(pal.bg_window, |c| c.background));
-    let before_layout = (!tools.marks.is_empty() || tools.current.is_some()).then(|| text.clone());
+    let before_layout = (state.split.is_some() || !tools.marks.is_empty() || !tools.bookmarks.is_empty() || tools.current.is_some()).then(|| text.clone());
     let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
     // Use the rounded glyph advance from a multi-digit galley, not a single glyph's width.
     let probe = ui.painter().layout_no_wrap(
@@ -757,7 +764,9 @@ fn show_impl(
                 edit.store(ui.ctx(), editor_id);
             }
             select_all_input(ui, editor_id, text);
-            crate::undo_settings::configure(ui.ctx(), editor_id, text);
+            if state.split.is_none() && !state.split_peer {
+                crate::undo_settings::configure(ui.ctx(), editor_id, text);
+            }
             let previous = egui::TextEdit::load_state(ui.ctx(), editor_id)
                 .and_then(|edit| edit.cursor.char_range());
             let rule_viewport = egui::Rect::from_min_max(
@@ -771,7 +780,9 @@ fn show_impl(
                         egui::pos2(gutter.right() + 1.0, bounds.top()),
                         viewport_clip.max,
                     )));
-                    let mut output = egui::TextEdit::multiline(&mut *text)
+                    let mut frozen = text.as_str();
+                    let buffer: &mut dyn egui::TextBuffer = if state.read_only { &mut frozen } else { text };
+                    let mut output = egui::TextEdit::multiline(buffer)
                         .id(editor_id)
                         .interactive(state.block.is_none() && !state.caret_active)
                         .font(font.clone())
@@ -943,10 +954,17 @@ fn show_impl(
                     .filter(|&c| c == '\n')
                     .count()
             });
-            state.tools.handle_marker(ui, &output, text, 0);
+            if !state.split_peer { state.tools.handle_marker(ui, &output, text, 0); }
+            if !state.multi.active() { crate::editing::highlight(&rule_painter, &output, pal.accent); }
             if !fold_selection { reveal_cursor(ui, &output, previous, gutter_w, reveal); }
             if tools.whitespace {
                 crate::text_tools::paint_whitespace(ui, &output.galley, output.galley_pos, pal, "");
+            }
+            if state.multi.active() {
+                state.multi.paint(&rule_painter, &output, colors.map_or(pal.accent, |c| c.cursor), 0);
+            } else if tools.highlight_selection && state.block.is_none() && !state.caret_active {
+                crate::text_tools::selection_matches::paint(
+                    &rule_painter, &output, colors.map_or(pal.accent, |c| c.cursor), None, &[]);
             }
             folds.paint_summaries(ui, &output.galley, output.galley_pos, 0, pal);
             let mut logical = 0;
@@ -1002,7 +1020,8 @@ fn show_impl(
             } else {
                 pointer_line
             };
-            if (response.clicked() || response.drag_started())
+            let bookmark = crate::editing::gutter_click(&response);
+            if (!bookmark && response.clicked() || response.drag_started())
                 && let Some(line) = start_line
             {
                 let anchor = if ui.input(|i| i.modifiers.shift) {
@@ -1031,8 +1050,13 @@ fn show_impl(
             let painter = ui.painter().with_clip_rect(gutter_clip);
             let line_box = row_height(ui, &font);
             let top_aligned = line_layout.is_some();
+            let mut starts = std::iter::once(0).chain(text.match_indices('\n').map(|(p,_)|p+1)).peekable();
             for (row_index, row) in output.galley.rows.iter().enumerate() {
                 let line = row_lines[row_index];
+                let first = row_index == 0 || row_lines[row_index-1] != line;
+                let line_range = if first && (bookmark || !tools.bookmarks.is_empty()) {
+                    starts.next().map(|a|a..starts.peek().copied().unwrap_or(text.len()+1))
+                } else {None};
                 if folds.hidden(line) {
                     continue;
                 }
@@ -1065,7 +1089,10 @@ fn show_impl(
                     );
                 }
                 // Painted numbers are never part of a selectable text widget.
-                if row_index == 0 || row_lines[row_index - 1] != line {
+                if first {
+                    if let Some(bytes) = line_range {
+                        crate::editing::bookmark_row(&mut state.tools.bookmarks, bytes, bookmark && pointer_line == Some(line), &painter, row_rect, pal.accent);
+                    }
                     painter.text(
                         egui::pos2(
                             number_gutter.right() - GUTTER_NUMBER_GAP,
@@ -1167,7 +1194,7 @@ fn show_impl(
                     menu.ctx().copy_text(copy_lines(text, selection));
                     menu.close_menu();
                 }
-                if line_menu_button(menu, t.cut).clicked() {
+                if !state.read_only && line_menu_button(menu, t.cut).clicked() {
                     menu.ctx().copy_text(copy_lines(text, selection));
                     let before = text.clone();
                     let cursor = output.state.cursor.char_range().unwrap_or_default();
@@ -1182,7 +1209,7 @@ fn show_impl(
                     changed |= *text != before;
                     menu.close_menu();
                 }
-                if line_menu_button(menu, t.paste).clicked() {
+                if !state.read_only && line_menu_button(menu, t.paste).clicked() {
                     // Ask the platform for the clipboard contents and deliver
                     // them as a paste event to the (re-focused) editor.
                     menu.ctx().memory_mut(|memory| memory.request_focus(editor_id));
@@ -1203,7 +1230,7 @@ fn show_impl(
                     menu.close_menu();
                 }
                 menu.separator();
-                if line_menu_button(menu, t.clear_content).clicked() {
+                if !state.read_only && line_menu_button(menu, t.clear_content).clicked() {
                     let before = text.clone();
                     let cursor = output.state.cursor.char_range().unwrap_or_default();
                     let mut undoer = output.state.undoer();
@@ -1245,7 +1272,7 @@ fn show_impl(
                     menu.ctx().copy_text(copied);
                     menu.close_menu();
                 }
-                if line_menu_button(menu, t.cut).clicked() {
+                if !state.read_only && line_menu_button(menu, t.cut).clicked() {
                     let before = text.clone();
                     let cursor = output.state.cursor.char_range().unwrap_or_default();
                     let mut undoer = output.state.undoer();
@@ -1270,7 +1297,7 @@ fn show_impl(
                     changed = true;
                     menu.close_menu();
                 }
-                if line_menu_button(menu, t.paste).clicked() {
+                if !state.read_only && line_menu_button(menu, t.paste).clicked() {
                     menu.ctx().memory_mut(|memory| memory.request_focus(editor_id));
                     menu.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -1289,7 +1316,7 @@ fn show_impl(
                     menu.close_menu();
                 }
                 menu.separator();
-                if let Some(stamp) = crate::insert_time::submenu(menu, t.insert_time, t.unix_timestamp) {
+                if !state.read_only && let Some(stamp) = crate::insert_time::submenu(menu, t.insert_time, t.unix_timestamp) {
                     // Insert the local time at the caret, replacing any
                     // selection, as one undoable edit. The menu holds focus,
                     // so hand it back for the caret to be painted.
@@ -1315,7 +1342,7 @@ fn show_impl(
                     changed = true;
                     menu.close_menu();
                 }
-                if line_layout.is_none() && !text.is_empty()
+                if !state.read_only && line_layout.is_none() && !text.is_empty()
                     && let Some(action) = crate::plugin_menu::submenu(menu, file_id, true, t.plugins == "插件") {
                     state.context_plugin = Some(action);
                     state.cursor = output.state.cursor.char_range();
@@ -1500,7 +1527,9 @@ fn show_impl(
     });
     #[cfg(not(test))]
     let _ = scroll_output;
-    state.selected_characters = if let Some(selection) = state.selection {
+    state.selected_characters = if state.multi.active() {
+        state.multi.selected_characters()
+    } else if let Some(selection) = state.selection {
         copy_lines(text, selection).chars().count()
     } else {
         state
@@ -1509,6 +1538,9 @@ fn show_impl(
     };
     if changed && let Some(before) = before_layout {
         let (removed, inserted) = crate::large_editor::difference(&before, text);
+        if let Some(split) = &mut state.split {
+            split.adjust(before[..removed.start].chars().count(), &before[removed.clone()], &text[inserted.clone()]);
+        }
         state.tools.apply_edit(removed, inserted.len());
     }
     ui.painter().line_segment(
@@ -2112,9 +2144,9 @@ mod tests {
                 let reserved_digits = gutter_columns(count) as f32 * digit_width;
                 let left = width - GUTTER_NUMBER_GAP - reserved_digits;
                 let right = GUTTER_NUMBER_GAP;
-                assert_eq!(left, 3.0);
-                assert_eq!(width, 3.0 + reserved_digits + 3.0);
-                assert!((left - right).abs() < 0.01);
+                assert_eq!(left, BOOKMARK_WIDTH);
+                assert_eq!(width, BOOKMARK_WIDTH + reserved_digits + 3.0);
+                assert_eq!(right, 3.0);
             }
         }
     }
@@ -2275,6 +2307,118 @@ mod tests {
             self.button(pos, egui::PointerButton::Primary, true);
             self.button(pos, egui::PointerButton::Primary, false)
         }
+    }
+
+    fn selection_frames(output: egui::FullOutput) -> Vec<egui::Rect> {
+        output.shapes.into_iter().filter_map(|shape| match shape.shape {
+            egui::Shape::Rect(r) if r.stroke.color == crate::DARK.accent && r.stroke.width == 1.0 => {
+                assert!(r.rect.intersects(shape.clip_rect));
+                Some(r.rect)
+            }
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn selection_matches_follow_mouse_drag_without_covering_original_or_changing_find() {
+        let mut h = Harness::new("abcd bc BC abcd");
+        let output = h.run(vec![]);
+        let t = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == h.text => Some(t),
+            _ => None,
+        }).unwrap();
+        let row = &t.galley.rows[0];
+        let at = |column| t.pos + egui::vec2(row.x_offset(column), row.rect.center().y);
+        h.button(at(3), egui::PointerButton::Primary, true);
+        h.run(vec![egui::Event::PointerMoved(at(1))]);
+        h.button(at(1), egui::PointerButton::Primary, false);
+        assert!(selection_frames(h.run(vec![])).is_empty());
+        h.state.tools.highlight_selection = true;
+        h.state.tools.query = "unchanged".into();
+        let frames = selection_frames(h.run(vec![]));
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        for (rect, col) in frames.iter().zip([5, 12]) {
+            assert_eq!((rect.left(), rect.right()), (at(col).x, at(col + 2).x));
+        }
+        assert_eq!(h.state.tools.query, "unchanged");
+        assert_eq!(h.text, "abcd bc BC abcd");
+        h.state.tools.highlight_selection = false;
+        assert!(selection_frames(h.run(vec![])).is_empty());
+        h.state.tools.highlight_selection = true;
+        h.button(at(8), egui::PointerButton::Primary, true);
+        h.button(at(8), egui::PointerButton::Primary, false);
+        assert!(selection_frames(h.run(vec![])).is_empty());
+    }
+
+    #[test]
+    fn selection_matches_track_scroll_outside_original_window() {
+        for large in [false, true] {
+            let source = format!("a中文🙂b\n{}中文🙂 中文🙂\n{}", "plain\n".repeat(504),
+                "plain\n".repeat(if large { 48000 } else { 600 }));
+            let mut h = Harness::new(&source);
+            h.state.tools.highlight_selection = true;
+            h.state.pending_selection = Some(1..4);
+            for _ in 0..4 {
+                assert!(selection_frames(h.run(vec![])).is_empty());
+            }
+            assert_eq!(h.state.large.active, large);
+            h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_scroll_fraction"), 0.5_f32));
+            h.run(vec![]);
+            let frames = selection_frames(h.run(vec![]));
+            assert_eq!(frames.len(), 2, "large={large}, {frames:?}");
+            assert_eq!(h.state.selected_characters, 3);
+            if large { assert!(h.state.large.laid_out_bytes < 4096); }
+        }
+    }
+
+    #[test]
+    fn selection_matches_skip_folded_text_and_concealed_glyphs() {
+        for large in [false, true] {
+            let text = format!("[\n\"bc\",\n[\n\"bc\"\n],\n\"bc\"\n]\n{}",
+                if large { " \n".repeat(135000) } else { String::new() });
+            let mut h = Harness::new(&text);
+            h.state.folds.set_enabled(true);
+            h.state.folds.sync(&text, (1, 1));
+            h.state.tools.highlight_selection = true;
+            h.state.pending_selection = Some(3..5);
+            assert_eq!(selection_frames(h.run(vec![])).len(), 2);
+            h.state.folds.toggle(2);
+            assert_eq!(selection_frames(h.run(vec![])).len(), 1);
+            let end = text.rfind("bc").unwrap();
+            h.state.tools.marks.push(crate::text_tools::Mark {
+                range: end..end + 2,
+                color: crate::text_tools::CONCEAL,
+            });
+            assert!(selection_frames(h.run(vec![])).is_empty());
+        }
+    }
+
+    #[test]
+    fn selection_matches_clip_long_rows_and_allow_overlapping_occurrences() {
+        let mut h = Harness::new(&format!("aba ababa {}aba", "x".repeat(20000)));
+        h.state.tools.highlight_selection = true;
+        h.state.pending_selection = Some(0..3);
+        let frames = selection_frames(h.run(vec![]));
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].intersects(frames[1]));
+    }
+
+    #[test]
+    fn selection_matches_distinguish_hard_and_soft_breaks() {
+        let mut h = Harness::new("ab\ncd\nAB\ncd\nab\ncd\nabcd");
+        h.state.tools.highlight_selection = true;
+        h.state.pending_selection = Some(1..4);
+        let frames = selection_frames(h.run(vec![]));
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_ne!(frames[0].top(), frames[1].top());
+
+        let repeated = "abcdefgh".repeat(20);
+        let mut h = Harness::new(&format!("{repeated}\n{repeated}"));
+        h.state.tools.wrap = true;
+        h.state.tools.highlight_selection = true;
+        h.state.pending_selection = Some(0..repeated.len());
+        let frames = selection_frames(h.run(vec![]));
+        assert!(frames.len() >= 2, "{frames:?}");
     }
 
     fn text_pos(output: egui::FullOutput, label: &str) -> Option<egui::Pos2> {

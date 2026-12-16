@@ -586,7 +586,7 @@ fn vertical_drag_reorders_normal_tabs_without_moving_pinned_group() {
         app.files.iter().map(|f| f.id).collect::<Vec<_>>(),
         vec![pinned, second, first]
     );
-    assert!(app.tab_drag_id.is_none());
+    assert!(app.tab_drag.is_none());
 }
 
 #[test]

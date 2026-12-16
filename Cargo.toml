@@ -14,8 +14,12 @@ eframe = { version = "0.31", default-features = false, features = [
     "persistence",
 ] }
 rfd = "0.15"
+raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json_path = "0.7.2"
+csv = "1.4"
+same-file = "1"
 ab_glyph = "0.2.32"
 tempfile = "3.27"
 encoding_rs = "0.8"
@@ -39,8 +43,14 @@ sqlformat = "0.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSEvent", "NSWindow", "NSScreen", "NSColor", "NSAppearance", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSURL", "NSNotification", "NSAppleEventManager", "NSAppleEventDescriptor"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Dwm", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
 
 [build-dependencies]
 semver = "1"

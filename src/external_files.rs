@@ -16,6 +16,8 @@ impl LiteTextApp {
             .iter()
             .find(|file| {
                 file.disk.pending == Some(linkage::External::Changed)
+                    && !self.data_tools.following(file.id)
+                    && !file.editor_state.read_only
                     && !file.has_unsaved_changes()
                     && !file.disk.retained
                     && file.disk.reload_error.is_none()
@@ -136,7 +138,7 @@ impl LiteTextApp {
                                 choice = 2;
                             }
                         });
-                        ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!file.editor_state.read_only, |ui| ui.horizontal(|ui| {
                             let reload = crate::conflict_ui::action(
                                 ui,
                                 t.reload_disk,
@@ -187,7 +189,7 @@ impl LiteTextApp {
                                     choice = 6;
                                 }
                             }
-                        });
+                        }));
                     } else if ui
                         .small_button(if zh {
                             format!("外部文件通知（{pending}）")

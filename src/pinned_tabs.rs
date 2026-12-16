@@ -47,7 +47,7 @@ impl LiteTextApp {
         } else {
             self.files.push(file);
         }
-        self.tab_drag_id = None;
+        self.tab_drag = None;
         self.reveal_tab = Some(id);
     }
 
@@ -96,6 +96,9 @@ impl LiteTextApp {
         if pin.clicked() {
             action = Some(TabAction::Pin(id));
         }
+        if let Some(picked) = file.split_menu(menu, zh) {
+            action = Some(picked);
+        }
         if file.is_untitled() {
             let rename = menu.button(if zh { "重命名…" } else { "Rename…" });
             menu.ctx()
@@ -105,6 +108,9 @@ impl LiteTextApp {
             }
         }
         menu.separator();
+        if let Some(picked) = self.editing_tab_menu(menu, file) {
+            action = Some(picked);
+        }
         let has_path = !file.path.as_os_str().is_empty();
         if menu
             .add_enabled(has_path, egui::Button::new(t.open_folder))
@@ -112,7 +118,7 @@ impl LiteTextApp {
         {
             action = Some(TabAction::OpenFolder(id));
         }
-        let reload = menu.add_enabled(has_path, egui::Button::new(if zh { "从磁盘重新加载" } else { "Reload from disk" }))
+        let reload = menu.add_enabled(has_path && !file.editor_state.read_only, egui::Button::new(if zh { "从磁盘重新加载" } else { "Reload from disk" }))
             .on_hover_text(if zh { "重新读取原文件，成功后重置标记与撤销历史；失败或取消保留工作区。" } else { "Reread disk; reset marks and undo history only on success. Cancel/failure retains the workspace." });
         menu.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::new(("reload_tab_rect", id)), reload.rect));
@@ -241,20 +247,14 @@ impl LiteTextApp {
                             } else {
                                 file.name.chars().take(2).collect()
                             };
-                        painter.text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            label,
-                            egui::FontId::proportional(12.0),
-                            color,
-                        );
-                        if response.clicked() && !active {
+                        let (title_rect, mut action) = self.split_icon(ui, id, rect, pal);
+                        crate::paint_tab_label(&painter, rect, title_rect, &label, color);
+                        if response.clicked() && !active && action.is_none() {
                             self.active_id = Some(id);
                             self.selection = None;
                             self.drag_anchor = None;
                             self.inspector_popup = None;
                         }
-                        let mut action = None;
                         response.context_menu(|menu| {
                             action = self.tab_context_menu(menu, id);
                         });

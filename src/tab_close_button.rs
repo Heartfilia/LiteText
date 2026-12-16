@@ -17,13 +17,19 @@ pub(crate) fn show(ui: &mut egui::Ui, tab: egui::Rect, id: u64, pal: &Palette) -
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
-    let color = if response.hovered() {
+    paint(&ui.painter_at(rect), rect, pal, response.hovered());
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(("tab_close_button_rect", id)), rect));
+    response
+}
+
+pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, pal: &Palette, hovered: bool) {
+    let color = if hovered {
         pal.accent
     } else {
         pal.text_faint
     };
-    if response.hovered() {
+    if hovered {
         painter.rect_filled(rect.shrink(1.0), 5.0, pal.accent.gamma_multiply(0.12));
     }
     let center = rect.center();
@@ -39,7 +45,4 @@ pub(crate) fn show(ui: &mut egui::Ui, tab: egui::Rect, id: u64, pal: &Palette) -
         ],
         stroke,
     );
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new(("tab_close_button_rect", id)), rect));
-    response
 }

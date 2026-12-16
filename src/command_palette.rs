@@ -13,11 +13,17 @@ pub(crate) struct State {
 
 #[derive(Clone)]
 pub(crate) enum Command {
+    Data(crate::data_tools::Tool),
+    Navigate(bool),
+    Editing(crate::editing::Command),
     New,
     Open,
     Save,
     SaveAs,
     GoToLine,
+    AdvancedSearch,
+    TextProcessing,
+    MultiEdit(crate::shortcuts::Action),
     CloseTab,
     ReopenClosed,
     Settings,
@@ -87,6 +93,36 @@ impl LiteTextApp {
                     "go to line goto jump 跳转行 行号",
                     Command::GoToLine,
                 );
+                push(&l("高级查找", "Advanced search"), "advanced search find 高级查找", Command::AdvancedSearch);
+                push(&l("文本处理", "Text processing"), "text processing 文本处理", Command::TextProcessing);
+                if crate::multi_edit::available(file) {
+                    for action in crate::multi_edit::ACTIONS {
+                        push(
+                            &action.label(if zh { Lang::ZhCn } else { Lang::En }),
+                            &format!("{} {} multi cursor 多光标", action.label(Lang::En), action.label(Lang::ZhCn)),
+                            Command::MultiEdit(action),
+                        );
+                    }
+                }
+            }
+        }
+        for tool in crate::data_tools::TOOLS {
+            if tool.available(self.active()) {
+                push(tool.label(zh), tool.label(!zh), Command::Data(tool));
+            }
+        }
+        for forward in [false, true] {
+            if self.navigation.can_move(forward) {
+                push(
+                    crate::navigation::label(zh, forward),
+                    crate::navigation::label(!zh, forward),
+                    Command::Navigate(forward),
+                );
+            }
+        }
+        for cmd in crate::editing::COMMANDS {
+            if cmd == crate::editing::Command::PinWindow || self.active().is_some_and(|f| cmd.enabled(f)) {
+                push(cmd.label(zh), cmd.label(!zh), Command::Editing(cmd));
             }
         }
         push(
@@ -579,11 +615,17 @@ impl LiteTextApp {
             }
         };
         match command {
+            Command::Editing(cmd) => cmd.label(zh).into(),
+            Command::Data(tool) => tool.label(zh).into(),
+            Command::Navigate(forward) => crate::navigation::label(zh, *forward).into(),
             Command::New => l("新建文件", "New file"),
             Command::Open => l("打开文件…", "Open file…"),
             Command::Save => l("保存", "Save"),
             Command::SaveAs => l("另存为…", "Save As…"),
             Command::GoToLine => l("跳转行", "Go to line"),
+            Command::AdvancedSearch => l("高级查找", "Advanced search"),
+            Command::TextProcessing => l("文本处理", "Text processing"),
+            Command::MultiEdit(action) => action.label(if zh { Lang::ZhCn } else { Lang::En }),
             Command::CloseTab => l("关闭标签", "Close tab"),
             Command::ReopenClosed => l("恢复最近关闭的标签", "Reopen closed tab"),
             Command::ExportHtml => l("Markdown导出HTML", "Export Markdown as HTML"),
@@ -668,6 +710,9 @@ impl LiteTextApp {
 
     fn run_palette_command(&mut self, ctx: &egui::Context, command: Command) {
         match command {
+            Command::Editing(cmd) => self.editing_command(ctx, self.active_id.unwrap_or_default(), cmd),
+            Command::Data(tool) => self.open_data(ctx, tool),
+            Command::Navigate(forward) => self.navigate(ctx, forward),
             Command::New => self.new_document(),
             Command::Open => self.open_dialog(),
             Command::Save => {
@@ -679,6 +724,9 @@ impl LiteTextApp {
                 self.save_as();
             }
             Command::GoToLine => self.go_to_line(ctx),
+            Command::AdvancedSearch => self.open_advanced_search(),
+            Command::TextProcessing => self.text_processing.open = true,
+            Command::MultiEdit(action) => self.run_multi_edit(ctx, action),
             Command::CloseTab => {
                 if let Some(id) = self.active_id {
                     self.request_tab_action(TabAction::Close(id));
@@ -774,6 +822,21 @@ mod tests {
         let mut app = LiteTextApp::default();
         app.new_document();
         app
+    }
+
+    #[test]
+    fn multi_edit_and_text_panels_are_searchable_in_both_languages() {
+        let mut app = app();
+        for zh in [false, true] {
+            app.command_palette.query = "高级查找".into();
+            assert!(app.filtered_commands(zh).iter().any(|c| matches!(c, Command::AdvancedSearch)));
+            app.command_palette.query = "text processing".into();
+            assert!(app.filtered_commands(zh).iter().any(|c| matches!(c, Command::TextProcessing)));
+            for action in crate::multi_edit::ACTIONS {
+                app.command_palette.query = action.label(if zh { Lang::En } else { Lang::ZhCn });
+                assert!(app.filtered_commands(zh).iter().any(|c| matches!(c, Command::MultiEdit(a) if *a == action)));
+            }
+        }
     }
 
     #[test]

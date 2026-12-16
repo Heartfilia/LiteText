@@ -58,6 +58,6 @@ class InstallerCleanupTest(unittest.TestCase):
               patch("builtins.print") as output):
             directory.return_value.name = "test-directory"
             with self.assertRaisesRegex(RuntimeError, "Deleted notes"):
-                run_smoke("x64", "v1.0.0")
+                run_smoke("amd64", "v1.0.0")
             directory.return_value.cleanup.assert_called_once()
             output.assert_not_called()

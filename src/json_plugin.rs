@@ -1,77 +1,69 @@
 //! Lossless JSON whitespace formatting and display-only, logical-line folding.
 #[cfg(test)]
-use crate::text_tools;
-use crate::{Lang, LiteTextApp, ViewMode};
+use crate::{ViewMode, text_tools};
+use crate::{Lang, LiteTextApp};
 use eframe::egui;
 use std::{collections::BTreeSet, sync::Arc};
 
 /// Validate without materializing a Value (which would lose duplicate keys and
-/// number spellings), then copy every non-whitespace token verbatim.
-pub(crate) fn format_json(input: &str) -> Result<String, serde_json::Error> {
+/// number spellings). Positions reported by serde are relative to this slice.
+pub(crate) fn validate_json(input: &str) -> Result<&str, serde_json::Error> {
     let source = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut deserializer = serde_json::Deserializer::from_str(source);
     serde::Deserialize::deserialize(&mut deserializer).map(|_: serde::de::IgnoredAny| ())?;
     deserializer.end()?;
+    Ok(source)
+}
+
+pub(crate) fn format_json(input: &str) -> Result<String, serde_json::Error> {
     let newline = if input.contains("\r\n") { "\r\n" } else { "\n" };
-    let tokens: Vec<char> = source.chars().collect();
+    format_json_with_eol(input, newline)
+}
+
+pub(crate) fn format_json_with_eol(input: &str, newline: &str) -> Result<String, serde_json::Error> {
+    let source = validate_json(input)?;
+    let mut tokens = crate::json_tools::tokens(source).peekable();
     let mut output = String::with_capacity(source.len());
     let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut empty = Vec::new();
-    let line = |out: &mut String, depth: usize| {
+    let line = |out: &mut String, depth: usize| -> Result<(), serde_json::Error> {
+        // A small but deeply nested array can otherwise grow quadratically.
+        if out.len().saturating_add(depth.saturating_mul(2)) > 128 * 1024 * 1024 {
+            return Err(serde::ser::Error::custom("JSON 格式化结果超过 128 MiB / Formatted JSON exceeds 128 MiB"));
+        }
         out.push_str(newline);
         for _ in 0..depth {
             out.push_str("  ");
         }
+        Ok(())
     };
     if input.starts_with('\u{feff}') {
         output.push('\u{feff}');
     }
-    for (index, &ch) in tokens.iter().enumerate() {
-        if quoted {
-            output.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                quoted = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                quoted = true;
-                output.push(ch);
-            }
-            '{' | '[' => {
-                output.push(ch);
+    while let Some(span) = tokens.next() {
+        let token = &source[span];
+        match token {
+            "{" | "[" => {
+                output.push_str(token);
+                if let Some(close) =
+                    tokens.next_if(|next| matches!(&source[next.clone()], "}" | "]"))
+                {
+                    output.push_str(&source[close]);
+                    continue;
+                }
                 depth += 1;
-                let close = if ch == '{' { '}' } else { ']' };
-                let is_empty = tokens[index + 1..]
-                    .iter()
-                    .find(|c| !c.is_ascii_whitespace())
-                    == Some(&close);
-                empty.push(is_empty);
-                if !is_empty {
-                    line(&mut output, depth);
-                }
+                line(&mut output, depth)?;
             }
-            '}' | ']' => {
+            "}" | "]" => {
                 depth -= 1;
-                if !empty.pop().unwrap_or(true) {
-                    line(&mut output, depth);
-                }
-                output.push(ch);
+                line(&mut output, depth)?;
+                output.push_str(token);
             }
-            ',' => {
-                output.push(ch);
-                line(&mut output, depth);
+            "," => {
+                output.push(',');
+                line(&mut output, depth)?;
             }
-            ':' => output.push_str(": "),
-            ' ' | '\t' | '\r' | '\n' => {}
-            _ => output.push(ch),
+            ":" => output.push_str(": "),
+            _ => output.push_str(token),
         }
     }
     if input.ends_with('\n') {
@@ -81,47 +73,8 @@ pub(crate) fn format_json(input: &str) -> Result<String, serde_json::Error> {
 }
 
 impl LiteTextApp {
-    pub(crate) fn format_active_json(&mut self, ctx: &egui::Context) {
-        if self.shortcuts_blocked() {
-            return;
-        }
-        let zh = self.lang == Lang::ZhCn;
-        let result = self.active_mut().ok_or_else(|| if zh {
-            "请先打开一个文本工作区".to_owned()
-        } else { "Open a text workspace first".to_owned() }).and_then(|file| {
-            if file.is_binary || file.view != ViewMode::Text || file.draft_text.is_none() {
-                return Err(if zh { "当前工作区不是可编辑的文本，请切换到文本视图" } else { "Switch to an editable text workspace" }.to_owned());
-            }
-            let text = file.draft_text.as_ref().unwrap();
-            let range = crate::web_tools::tool_input_range(file, text)?;
-            let whole_document = range == (0..text.len());
-            let input = &text[range.clone()];
-            let formatted = format_json(input).map_err(|error| if zh {
-                format!("JSON 格式化失败：第 {} 行，第 {} 列\n{error}\n原内容未更改。", error.line(), error.column())
-            } else { format!("JSON formatting failed at line {}, column {}\n{error}\nThe original content was not changed.", error.line(), error.column()) })?;
-            if formatted != input {
-                crate::line_commands::commit_edits(file, ctx, vec![(range, formatted)], None);
-            }
-            if whole_document {
-                file.editor_state.selection = None;
-                file.editor_state.pending_selection = Some(0..0);
-                file.editor_state.folds.enabled = true;
-                file.language_override = Some("JSON".to_owned());
-                file.editor_state.folds.invalidate();
-            }
-            Ok(file.id)
-        });
-        match result {
-            Ok(id) => {
-                self.focus_editor = Some(id);
-                self.plugin_error = None;
-            }
-            Err(error) => self.plugin_error = Some(error),
-        }
-        ctx.request_repaint();
-    }
-
     pub(crate) fn plugin_error_window(&mut self, ctx: &egui::Context) {
+        crate::json_tools::show_feedback(ctx, self.active_id);
         let Some(error) = self.plugin_error.clone() else {
             return;
         };

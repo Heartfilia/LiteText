@@ -138,7 +138,7 @@ impl LiteTextApp {
     }
 
     pub(crate) fn save_as(&mut self) -> bool {
-        if self.shortcuts_blocked() {
+        if self.shortcuts_blocked() || self.active().is_some_and(|f| f.editor_state.read_only) {
             return false;
         }
         let Some(id) = self.active_id else {
@@ -151,6 +151,7 @@ impl LiteTextApp {
     }
 
     pub(crate) fn request_save_to(&mut self, id: u64, target: PathBuf) -> bool {
+        if self.reject_locked_save(id) {return false;}
         let Some(file) = self.files.iter().find(|file| file.id == id) else {
             return false;
         };

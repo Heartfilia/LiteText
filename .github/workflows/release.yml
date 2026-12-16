@@ -21,15 +21,15 @@ jobs:
             target: aarch64-apple-darwin
           - runner: macos-15-intel
             os: macos
-            arch: x64
+            arch: amd64
             target: x86_64-apple-darwin
           - runner: ubuntu-22.04
             os: linux
-            arch: x64
+            arch: amd64
             target: x86_64-unknown-linux-gnu
           - runner: windows-latest
             os: windows
-            arch: x64
+            arch: amd64
             target: x86_64-pc-windows-msvc
           - runner: windows-11-arm
             os: windows
@@ -100,7 +100,7 @@ jobs:
         run: |
           binary="dist/stage-macos-${{ matrix.arch }}/LiteText.app/Contents/MacOS/litetext"
           arch="${{ matrix.arch }}"
-          if [ "$arch" = "x64" ]; then arch=x86_64; fi
+          if [ "$arch" = "amd64" ]; then arch=x86_64; fi
           lipo "$binary" -verify_arch "$arch"
           "$binary" --litetext-print-version "$RUNNER_TEMP/macos-version.txt"
           reported="$(cat "$RUNNER_TEMP/macos-version.txt")"
@@ -116,7 +116,7 @@ jobs:
         if: matrix.os == 'linux'
         run: |
           rm -rf "$RUNNER_TEMP/litetext-check" && mkdir -p "$RUNNER_TEMP/litetext-check"
-          unzip -q "dist/LiteText-linux-${{ matrix.arch }}.zip" -d "$RUNNER_TEMP/litetext-check"
+          unzip -q "dist/LiteText-${LITETEXT_VERSION}-linux-${{ matrix.arch }}.zip" -d "$RUNNER_TEMP/litetext-check"
           chmod +x "$RUNNER_TEMP/litetext-check/litetext"
           "$RUNNER_TEMP/litetext-check/litetext" --litetext-print-version "$RUNNER_TEMP/linux-version.txt"
           reported="$(cat "$RUNNER_TEMP/linux-version.txt")"
@@ -125,7 +125,7 @@ jobs:
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
-          $exe = (Resolve-Path "dist/LiteText-windows-${{ matrix.arch }}.exe").Path
+          $exe = (Resolve-Path -LiteralPath "dist/LiteText-${env:LITETEXT_VERSION}-windows-${{ matrix.arch }}-portable.exe").Path
           $output = Join-Path $env:RUNNER_TEMP "litetext-packaged-version.txt"
           $process = Start-Process -FilePath $exe -ArgumentList @('--litetext-print-version', ('"' + $output + '"')) -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Packaged version helper failed: $($process.ExitCode)" }
@@ -161,16 +161,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: "{macos-arm64,macos-x64,linux-x64,windows-x64,windows-arm64}"
+          pattern: "{macos-arm64,macos-amd64,linux-amd64,windows-amd64,windows-arm64}"
           merge-multiple: true
-      - name: Verify release version, commit, platforms and artifact hashes
-        run: python scripts/verify_release.py --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
+      - name: Verify seven packages and prepare legacy updater copies and SHA256SUMS
+        run: python scripts/verify_release.py --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --prepare-publication
         env:
           RELEASE_VERSION: ${{ github.ref_name }}
           RELEASE_COMMIT: ${{ github.sha }}
-      - name: SHA-256 manifest
-        working-directory: dist
-        run: find . -maxdepth 1 -type f \( -name '*.zip' -o -name '*.dmg' -o -name '*.exe' \) -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
       - name: Select release notes for this exact tag
         id: notes
         shell: bash

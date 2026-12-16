@@ -28,6 +28,8 @@ impl crate::LiteTextApp {
         let mut seen = Vec::new();
         for file in &self.files {
             if file.path.as_os_str().is_empty()
+                || self.data_tools.following(file.id)
+                || file.editor_state.read_only
                 || file.draft_text.is_none()
                 || !file.has_unsaved_changes()
                 || file.disk.pending.is_some()

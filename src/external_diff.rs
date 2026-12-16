@@ -405,6 +405,10 @@ impl LiteTextApp {
         let Some(file) = self.files.iter().find(|file| file.id == snapshot.source.id) else {
             return;
         };
+        if file.editor_state.read_only {
+            state.error = Some("只读模式 / Read-only mode".into());
+            return;
+        }
         if Source::of(file) != snapshot.source {
             state.error = Some(
                 "工作副本已变化，请刷新后重新选择 / Working copy changed; refresh and choose again"
@@ -494,6 +498,10 @@ impl LiteTextApp {
             self.external_diff.error = Some("原标签已关闭 / Original tab closed".into());
             return;
         };
+        if file.editor_state.read_only {
+            self.external_diff.error = Some("只读模式 / Read-only mode".into());
+            return;
+        }
         if Source::of(file) != task.source
             || linkage::ReadStamp::path(&task.source.path).as_ref().ok() != Some(&task.stamp)
         {
@@ -540,6 +548,7 @@ impl LiteTextApp {
                 .find(|file| file.id == source.id)
                 .is_none_or(|file| Source::of(file) != *source)
         });
+        let locked = captured.is_some_and(|source| self.files.iter().any(|f| f.id == source.id && f.editor_state.read_only));
         let lang = self.lang;
         let mut open = true;
         let mut refresh = false;
@@ -615,7 +624,7 @@ impl LiteTextApp {
                             ui.colored_label(if unresolved > 0 { pal.recovery_pending } else { pal.recovery_backed_up }, if unresolved > 0 { format!("{} {unresolved}", label(lang, "待确认", "Pending")) } else { label(lang, "已确认", "Confirmed").into() })
                                 .on_hover_text(label(lang, "待确认块在中间暂用工作副本；逐块确认或使用全部选择", "Pending blocks temporarily show the working copy in the center. Confirm blocks or choose all."));
                             if changed || snapshot.result_view.is_none() { snapshot.result_view = Some(merge_view::ResultView::new(diff, plan)); changed = false; }
-                            let ready = count > 0 && unresolved == 0 && !busy && !stale && snapshot.result_view.as_ref().is_some_and(|view| view.error.is_none());
+                            let ready = count > 0 && unresolved == 0 && !locked && !busy && !stale && snapshot.result_view.as_ref().is_some_and(|view| view.error.is_none());
                             let button = ui.add_enabled(ready, egui::Button::new(label(lang, "应用结果", "Apply result"))).on_hover_text(label(lang, "替换工作副本，可撤销；不写入磁盘", "Replace working copy, undoable; never writes disk"));
                             #[cfg(test)] ctx.data_mut(|data| data.insert_temp(egui::Id::new("external_diff_apply"), button.rect));
                             apply = button.clicked();

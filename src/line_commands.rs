@@ -276,6 +276,7 @@ pub(crate) fn commit_edits(
     edits: Vec<(Range<usize>, String)>,
     selected: Option<Range<usize>>,
 ) {
+    if file.editor_state.read_only {return;}
     if ctx.data(|data| {
         data.get_temp::<std::sync::Arc<std::sync::Mutex<Option<PendingBatch>>>>(egui::Id::new(
             "prepared_line_batch",
@@ -447,6 +448,7 @@ fn apply_batch(
             .apply_edit(edit.clone(), value.len());
     }
     let marks = std::mem::take(&mut file.editor_state.tools.marks);
+    let bookmarks = std::mem::take(&mut file.editor_state.tools.bookmarks);
     if let Some(document) = document {
         if !file.editor_state.large.active {
             file.activate_large(ctx);
@@ -464,6 +466,7 @@ fn apply_batch(
         text_tools::replace_range_with_cursor(file, ctx, range, inserted, Some(cursor));
     }
     file.editor_state.tools.marks = marks;
+    file.editor_state.tools.bookmarks = bookmarks;
     file.editor_state.pending_selection = Some(cursor.secondary.index..cursor.primary.index);
     file.editor_state.cursor = Some(cursor);
 }
@@ -487,7 +490,7 @@ impl crate::LiteTextApp {
         match job.receiver.try_recv() {
             Ok(Some(prepared)) => {
                 if let Some(file) = self.files.iter_mut().find(|file| {
-                    file.id == job.id
+                    file.id == job.id && !file.editor_state.read_only
                         && (file.content_revision, file.editor_state.large.revision) == job.revision
                 }) {
                     apply_batch(file, ctx, job.edits, prepared);
