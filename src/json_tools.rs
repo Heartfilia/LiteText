@@ -6,7 +6,7 @@ use eframe::egui;
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
+pub(crate) enum Action {
     Format,
     Minify,
     Escape,
@@ -17,7 +17,7 @@ enum Action {
 }
 
 impl Action {
-    fn label(self, zh: bool) -> &'static str {
+    pub(crate) fn label(self, zh: bool) -> &'static str {
         let (cn, en) = match self {
             Self::Format => ("格式化 JSON", "Format JSON"),
             Self::Minify => ("压缩 JSON", "Minify JSON"),
@@ -310,13 +310,15 @@ fn execute(
         }));
     }
     let whole = range == (0..text.len());
+    let selected = crate::text_processing::selected(file);
     if result != input {
         crate::text_processing::check_encoding(file, &result)?;
-        crate::line_commands::commit_edits(file, ctx, vec![(range, result)], None);
+        crate::text_processing::replace_in_place(file, ctx, range, result);
     }
     if whole && matches!(action, Action::Format | Action::Minify) {
-        file.editor_state.selection = None;
-        file.editor_state.pending_selection = Some(0..0);
+        if !selected {
+            file.editor_state.pending_selection = Some(0..0);
+        }
         file.editor_state.folds.enabled = true;
         file.language_override = Some("JSON".to_owned());
         file.editor_state.folds.invalidate();
@@ -329,27 +331,7 @@ impl LiteTextApp {
         self.apply_json_tool(ctx, Action::Format);
     }
 
-    pub(crate) fn json_tools_menu(&mut self, ui: &mut egui::Ui) {
-        for action in [
-            Action::Format,
-            Action::Minify,
-            Action::Escape,
-            Action::Unescape,
-            Action::Validate,
-            Action::CopyValue,
-            Action::CopyPath,
-        ] {
-            if action == Action::Validate {
-                ui.separator();
-            }
-            if ui.button(action.label(self.lang == Lang::ZhCn)).clicked() {
-                self.apply_json_tool(ui.ctx(), action);
-                ui.close_menu();
-            }
-        }
-    }
-
-    fn apply_json_tool(&mut self, ctx: &egui::Context, action: Action) {
+    pub(crate) fn apply_json_tool(&mut self, ctx: &egui::Context, action: Action) {
         if self.shortcuts_blocked() {
             return;
         }
@@ -366,8 +348,13 @@ impl LiteTextApp {
             return;
         };
         let id = file.id;
-        if file.editor_state.read_only && !matches!(action, Action::Validate | Action::CopyValue | Action::CopyPath) {
-            self.plugin_error = Some(if zh {"只读模式"} else {"Read-only mode"}.into());
+        if file.editor_state.read_only
+            && !matches!(
+                action,
+                Action::Validate | Action::CopyValue | Action::CopyPath
+            )
+        {
+            self.plugin_error = Some(if zh { "只读模式" } else { "Read-only mode" }.into());
             return;
         }
         let result = execute(file, ctx, action, zh);
@@ -391,7 +378,7 @@ fn feedback_id() -> egui::Id {
     egui::Id::new("json_tool_feedback")
 }
 
-pub(crate) fn show_feedback(ctx: &egui::Context, active: Option<u64>) {
+pub(crate) fn show_feedback(ctx: &egui::Context, active: Option<u64>, pal: &crate::Palette) {
     let id = feedback_id();
     let Some((file, message, until)) = ctx.data(|d| d.get_temp::<Feedback>(id)) else {
         return;
@@ -406,9 +393,21 @@ pub(crate) fn show_feedback(ctx: &egui::Context, active: Option<u64>) {
         .interactable(false)
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -40.0))
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(message));
+            if ctx.style().animation_time > 0. && remaining < 0.15 {
+                ui.multiply_opacity((remaining / 0.15) as f32);
+                ctx.request_repaint();
+            }
+            crate::ui_material::floating(pal)
+                .inner_margin(egui::Margin::symmetric(16, 9))
+                .show(ui, |ui| {
+                    ui.colored_label(crate::tool_ui::ink(pal.bg_panel, pal.text_main), message)
+                });
         });
-    ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(if remaining > 0.15 {
+        remaining - 0.15
+    } else {
+        remaining
+    }));
 }
 
 #[cfg(test)]
@@ -628,6 +627,11 @@ mod tests {
                 assert!(app.plugin_error.is_none(), "{:?}", app.plugin_error);
                 let file = app.active().unwrap();
                 assert_eq!(file.language_override.as_deref(), Some("Python"));
+                assert!(file.editor_state.pending_selection.is_none());
+                assert_eq!(
+                    file.editor_state.cursor.unwrap().sorted().map(|c| c.index),
+                    [2, 2 + expected.chars().count()]
+                );
                 assert_eq!(
                     file.draft_text.as_deref(),
                     Some(format!("前🙂{expected}{suffix}").as_str())

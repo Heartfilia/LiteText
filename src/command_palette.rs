@@ -20,8 +20,11 @@ pub(crate) enum Command {
     Open,
     Save,
     SaveAs,
+    SaveAll,
+    JsonView(bool),
     GoToLine,
     AdvancedSearch,
+    FolderSearch,
     TextProcessing,
     MultiEdit(crate::shortcuts::Action),
     CloseTab,
@@ -85,6 +88,10 @@ impl LiteTextApp {
             Command::Open,
         );
         push(&l("保存", "Save"), "save 保存", Command::Save);
+        if self.can_save_all() {
+            push(&l("全部保存", "Save all"), "save all 全部保存 保存全部", Command::SaveAll);
+        }
+        push(&l("文件夹搜索", "Find in folder"), "folder directory find in files search 文件夹搜索 目录查找", Command::FolderSearch);
         if let Some(file) = self.active() {
             push(&l("另存为…", "Save As…"), "save as 另存为", Command::SaveAs);
             if file.view == crate::ViewMode::Text && file.draft_text.is_some() {
@@ -94,7 +101,14 @@ impl LiteTextApp {
                     Command::GoToLine,
                 );
                 push(&l("高级查找", "Advanced search"), "advanced search find 高级查找", Command::AdvancedSearch);
-                push(&l("文本处理", "Text processing"), "text processing 文本处理", Command::TextProcessing);
+                push(
+                    crate::text_processing::title(if zh { Lang::ZhCn } else { Lang::En }),
+                    "text processing 内容处理工具 文本处理",
+                    Command::TextProcessing,
+                );
+                for compare in [false, true] {
+                    push(crate::json_view::title(zh, compare), crate::json_view::title(!zh, compare), Command::JsonView(compare));
+                }
                 if crate::multi_edit::available(file) {
                     for action in crate::multi_edit::ACTIONS {
                         push(
@@ -121,7 +135,7 @@ impl LiteTextApp {
             }
         }
         for cmd in crate::editing::COMMANDS {
-            if cmd == crate::editing::Command::PinWindow || self.active().is_some_and(|f| cmd.enabled(f)) {
+            if matches!(cmd, crate::editing::Command::PinWindow | crate::editing::Command::LocalHistory) || self.active().is_some_and(|f| cmd.enabled(f)) {
                 push(cmd.label(zh), cmd.label(!zh), Command::Editing(cmd));
             }
         }
@@ -283,6 +297,12 @@ impl LiteTextApp {
             "compare diff 对比",
             Command::Compare,
         );
+        if self.active().is_some_and(|f| f.in_table()) {
+            entries.retain(|entry| !matches!(entry.command,
+                Command::Json | Command::Sql | Command::Web(_) | Command::Curl(_)
+                | Command::Conversion(_) | Command::Whitespace(_) | Command::ToggleWrap
+                | Command::ToggleInvisible | Command::Markdown(_)));
+        }
         entries
     }
 
@@ -541,11 +561,9 @@ impl LiteTextApp {
                                         } else {
                                             pal.text_faint
                                         };
-                                        let title = painter.layout(
-                                            label.clone(),
-                                            egui::FontId::proportional(13.0),
-                                            title_color,
-                                            f32::INFINITY,
+                                        let title = crate::tool_ui::caption_galley(
+                                            ui, label, egui::FontId::proportional(13.0),
+                                            title_color, rect.width() - 16.0,
                                         );
                                         // Long paths/titles must stay within their row.
                                         let painter = painter.with_clip_rect(
@@ -622,9 +640,12 @@ impl LiteTextApp {
             Command::Open => l("打开文件…", "Open file…"),
             Command::Save => l("保存", "Save"),
             Command::SaveAs => l("另存为…", "Save As…"),
+            Command::SaveAll => l("全部保存", "Save all"),
+            Command::JsonView(compare) => crate::json_view::title(zh, *compare).into(),
             Command::GoToLine => l("跳转行", "Go to line"),
             Command::AdvancedSearch => l("高级查找", "Advanced search"),
-            Command::TextProcessing => l("文本处理", "Text processing"),
+            Command::FolderSearch => l("文件夹搜索", "Find in folder"),
+            Command::TextProcessing => crate::text_processing::title(if zh { Lang::ZhCn } else { Lang::En }).into(),
             Command::MultiEdit(action) => action.label(if zh { Lang::ZhCn } else { Lang::En }),
             Command::CloseTab => l("关闭标签", "Close tab"),
             Command::ReopenClosed => l("恢复最近关闭的标签", "Reopen closed tab"),
@@ -710,6 +731,7 @@ impl LiteTextApp {
 
     fn run_palette_command(&mut self, ctx: &egui::Context, command: Command) {
         match command {
+            Command::Editing(crate::editing::Command::LocalHistory) => self.open_local_history(self.active_id),
             Command::Editing(cmd) => self.editing_command(ctx, self.active_id.unwrap_or_default(), cmd),
             Command::Data(tool) => self.open_data(ctx, tool),
             Command::Navigate(forward) => self.navigate(ctx, forward),
@@ -723,9 +745,12 @@ impl LiteTextApp {
             Command::SaveAs => {
                 self.save_as();
             }
+            Command::SaveAll => self.request_save_all(),
+            Command::JsonView(compare) => self.open_json_view(ctx, compare),
             Command::GoToLine => self.go_to_line(ctx),
             Command::AdvancedSearch => self.open_advanced_search(),
-            Command::TextProcessing => self.text_processing.open = true,
+            Command::FolderSearch => self.open_folder_search(),
+            Command::TextProcessing => self.text_processing.open(),
             Command::MultiEdit(action) => self.run_multi_edit(ctx, action),
             Command::CloseTab => {
                 if let Some(id) = self.active_id {
@@ -830,6 +855,8 @@ mod tests {
         for zh in [false, true] {
             app.command_palette.query = "高级查找".into();
             assert!(app.filtered_commands(zh).iter().any(|c| matches!(c, Command::AdvancedSearch)));
+            app.command_palette.query = "文件夹搜索".into();
+            assert!(app.filtered_commands(zh).iter().any(|c| matches!(c, Command::FolderSearch)));
             app.command_palette.query = "text processing".into();
             assert!(app.filtered_commands(zh).iter().any(|c| matches!(c, Command::TextProcessing)));
             for action in crate::multi_edit::ACTIONS {

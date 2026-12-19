@@ -163,7 +163,7 @@ jobs:
           path: dist
           pattern: "{macos-arm64,macos-amd64,linux-amd64,windows-amd64,windows-arm64}"
           merge-multiple: true
-      - name: Verify seven packages and prepare legacy updater copies and SHA256SUMS
+      - name: Verify seven versioned packages and prepare SHA256SUMS
         run: python scripts/verify_release.py --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --prepare-publication
         env:
           RELEASE_VERSION: ${{ github.ref_name }}

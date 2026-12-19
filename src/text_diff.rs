@@ -1,5 +1,5 @@
 //! Read-only text snapshots, from two tabs or an explicit clipboard comparison.
-use crate::{Lang, LiteTextApp, Palette};
+use crate::{Lang, LiteTextApp, Palette, tool_ui};
 use eframe::egui;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -20,6 +20,7 @@ pub(crate) struct State {
     pub open: bool,
     pub(crate) clipboard: bool,
     saved: Option<u64>,
+    history: bool,
     pub left: Option<u64>,
     pub right: Option<u64>,
     pub options: Options,
@@ -36,12 +37,32 @@ impl State {
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.pending = None;
-        if self.clipboard || self.saved.take().is_some() {
+        if self.clipboard || self.saved.take().is_some() || self.history {
             // Never retain clipboard contents for the next two-tab comparison.
             self.snapshot = None;
             self.error = None;
             self.clipboard = false;
+            self.history = false;
         }
+    }
+
+    pub(crate) fn compare_history(
+        &mut self,
+        ctx: &egui::Context,
+        label: &str,
+        previous: &str,
+        file: &crate::LoadedFile,
+    ) -> Result<(), &'static str> {
+        let current = file.draft_text.as_deref().ok_or("Missing text")?;
+        if self.open {
+            return Err("busy");
+        }
+        self.start(ctx, label, previous, &file.name, current)?;
+        self.history = true;
+        self.open = true;
+        self.snapshot = None;
+        self.scroll_to = None;
+        Ok(())
     }
 
     pub(crate) fn begin_clipboard(&mut self) -> bool {
@@ -386,31 +407,60 @@ pub(crate) fn label(lang: Lang, zh: &'static str, en: &'static str) -> &'static 
 
 impl LiteTextApp {
     pub(crate) fn compare_saved(&mut self, ctx: &egui::Context, id: u64) {
-        let Some(file) = self.files.iter().find(|f| f.id == id && !f.path.as_os_str().is_empty()) else {return};
-        let Some(current) = file.draft_text.as_deref() else {return};
+        let Some(file) = self
+            .files
+            .iter()
+            .find(|f| f.id == id && !f.path.as_os_str().is_empty())
+        else {
+            return;
+        };
+        let Some(current) = file.draft_text.as_deref() else {
+            return;
+        };
         let state = &mut self.text_diff;
-        if state.pending.is_some() || state.clipboard {return;}
+        if state.pending.is_some() || state.clipboard {
+            return;
+        }
         state.open = true;
         state.saved = Some(id);
         state.snapshot = None;
         state.scroll_to = None;
-        let limit = label(self.lang, "对比限制：单侧最多 8 MiB、200,000 行", "Comparison limit: 8 MiB and 200,000 lines per side");
+        let limit = label(
+            self.lang,
+            "对比限制：单侧最多 8 MiB、200,000 行",
+            "Comparison limit: 8 MiB and 200,000 lines per side",
+        );
         if validate(current).is_err() || file.saved_bytes.len() > MAX_BYTES * 2 {
             state.error = Some(limit.into());
             return;
         }
         // The path can have changed since the last save; never reread it here.
         let Some(saved) = file.saved_encoding.decode_as(&file.saved_bytes) else {
-            state.error = Some(label(self.lang,"无法解码上次保存的内容", "Cannot decode saved version").into());
+            state.error = Some(
+                label(
+                    self.lang,
+                    "无法解码上次保存的内容",
+                    "Cannot decode saved version",
+                )
+                .into(),
+            );
             return;
         };
         if validate(&saved).is_err() {
             state.error = Some(limit.into());
             return;
         }
-        let left = format!("{} · {}",file.name,label(self.lang,"上次保存","Last saved"));
-        let right = format!("{} · {}",file.name,label(self.lang,"当前版本","Current"));
-        if let Err(error) = state.start_owned(ctx,left,saved,right,current.to_owned()) {
+        let left = format!(
+            "{} · {}",
+            file.name,
+            label(self.lang, "上次保存", "Last saved")
+        );
+        let right = format!(
+            "{} · {}",
+            file.name,
+            label(self.lang, "当前版本", "Current")
+        );
+        if let Err(error) = state.start_owned(ctx, left, saved, right, current.to_owned()) {
             state.error = Some(error.into());
         }
     }
@@ -424,21 +474,41 @@ impl LiteTextApp {
         let mut refresh_clipboard = false;
         let mut refresh_saved = None;
         let reading = self.clipboard_diff.waiting();
-        let state = &mut self.text_diff;
+        let mut state = std::mem::take(&mut self.text_diff);
         state.poll();
-        let mut open = state.open;
-        egui::Window::new(label(lang, "文本对比（只读快照）", "Text comparison (read-only snapshots)"))
-            .id(egui::Id::new("text_diff_window"))
-            .open(&mut open).default_size(egui::vec2(1000.0, 640.0)).show(ctx, |ui| {
+        let heading = if state.clipboard {
+            label(lang, "与剪贴板对比", "Compare with clipboard")
+        } else {
+            label(lang, "文本对比", "Text comparison")
+        };
+        let panel = tool_ui::Panel::new(
+            egui::Id::new("text_diff_window"),
+            heading,
+            tool_ui::Icon::Compare,
+            [970., 620.],
+        )
+        .subtitle(label(
+            lang,
+            "只读快照  ·  每侧最多 8 MiB / 200,000 行",
+            "Read-only snapshots  ·  8 MiB / 200,000 lines per side",
+        ));
+        let panel = if state.history || state.saved.is_some() {
+            panel.standalone()
+        } else {
+            panel
+        };
+        let exit = panel.show(ctx, pal, lang == Lang::ZhCn, |ui| {
                 ui.memory_mut(|memory| memory.set_modal_layer(ui.layer_id()));
-                if let Some(id) = state.saved {
+                if state.history {
+                    ui.label(label(lang, "左侧为历史快照，右侧为当前工作副本。更改选项后请返回历史列表重新比较。", "Left: history snapshot. Right: working copy. Compare again from Local history after changing options."));
+                } else if let Some(id) = state.saved {
                     ui.label(label(lang,"左侧为上次打开或保存时的内容，右侧为当前全文。不会重新读取磁盘。","Left: last opened or saved text. Right: current document. Disk is not reread."));
-                    if ui.add_enabled(state.pending.is_none(), egui::Button::new(label(lang,"刷新对比","Refresh comparison"))).clicked() {refresh_saved = Some(id);}
+                    if tool_ui::primary(ui,pal,state.pending.is_none(),label(lang,"刷新对比","Refresh comparison")).clicked() {refresh_saved = Some(id);}
                 } else if state.clipboard {
                     ui.label(label(lang, "左侧为当前选区（没有选区时为整篇文档），右侧为剪贴板文本。只读快照，不会粘贴或修改文档。", "Left: selection or entire document. Right: clipboard text. Read-only snapshots; nothing is pasted into the document."));
-                    ui.small(label(lang, "每侧最多 8 MiB / 200,000 行。系统粘贴接口可能将剪贴板的 CRLF 转为 LF。", "Limit: 8 MiB / 200,000 lines per side. The paste interface may convert clipboard CRLF to LF."));
-                    ui.horizontal(|ui| {
-                        refresh_clipboard = ui.add_enabled(!reading && state.pending.is_none(), egui::Button::new(label(lang, "重新读取并比较", "Read again and compare"))).clicked();
+                    tool_ui::hint(ui,pal,label(lang, "系统粘贴接口可能将剪贴板的 CRLF 转为 LF。", "The paste interface may convert clipboard CRLF to LF."));
+                    ui.horizontal_wrapped(|ui| {
+                        refresh_clipboard = tool_ui::primary(ui,pal,!reading && state.pending.is_none(),label(lang, "重新读取并比较", "Read again and compare")).clicked();
                         if reading {
                             ui.spinner();
                             ui.label(label(lang, "正在读取剪贴板…", "Reading clipboard…"));
@@ -446,18 +516,11 @@ impl LiteTextApp {
                     });
                 } else {
                     ui.label(label(lang, "点击比较时捕获当前文本（含未保存更改），之后编辑或关闭标签不会改变快照。不会修改原文件。", "Compare captures current text, including unsaved edits. Editing or closing tabs does not change the snapshot. Source files are never modified."));
-                    ui.small(label(lang, "每侧最多 8 MiB / 200,000 行，超限不复制、不比较，以限制内存和界面等待；仅文本标签可选。", "Text tabs only; each side is limited to 8 MiB / 200,000 lines before copying to bound memory and UI work."));
                     ui.horizontal_wrapped(|ui| {
-                        for (id, selected, title) in [("diff_left", &mut state.left, label(lang, "左侧", "Left")), ("diff_right", &mut state.right, label(lang, "右侧", "Right"))] {
-                            ui.label(title);
-                            let name = self.files.iter().find(|f| Some(f.id) == *selected && f.draft_text.is_some()).map(|f| f.name.as_str()).unwrap_or(label(lang, "选择文本标签", "Select text tab"));
-                            egui::ComboBox::from_id_salt(id).selected_text(name).width(180.0).show_ui(ui, |ui| {
-                                for file in self.files.iter().filter(|f| f.draft_text.is_some()) {
-                                    ui.selectable_value(selected, Some(file.id), &file.name);
-                                }
-                            });
+                        for (selected, title) in [(&mut state.left, label(lang, "左侧", "Left")), (&mut state.right, label(lang, "右侧", "Right"))] {
+                            tool_ui::source_picker(ui,self,title,selected,|f|f.draft_text.is_some());
                         }
-                        if ui.add_enabled(state.pending.is_none(), egui::Button::new(label(lang, "比较 / 刷新快照", "Compare / refresh snapshot"))).clicked() {
+                        if tool_ui::primary(ui,pal,state.pending.is_none(),label(lang, "比较 / 刷新快照", "Compare / refresh snapshot")).clicked() {
                             let left = self.files.iter().find(|f| Some(f.id) == state.left && f.draft_text.is_some());
                             let right = self.files.iter().find(|f| Some(f.id) == state.right && f.draft_text.is_some());
                             match (left, right) {
@@ -472,8 +535,8 @@ impl LiteTextApp {
                     });
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut state.options.ignore_whitespace, label(lang, "忽略行首尾空白", "Ignore leading/trailing whitespace"));
-                    ui.checkbox(&mut state.options.ignore_line_endings, label(lang, "忽略 CRLF / LF 差异", "Ignore CRLF / LF differences"));
+                    tool_ui::check(ui,pal,&mut state.options.ignore_whitespace, label(lang, "忽略行首尾空白", "Ignore leading/trailing whitespace"));
+                    tool_ui::check(ui,pal,&mut state.options.ignore_line_endings, label(lang, "忽略 CRLF / LF 差异", "Ignore CRLF / LF differences"));
                 });
                 if state.pending.is_some() {
                     ui.horizontal(|ui| {
@@ -481,15 +544,19 @@ impl LiteTextApp {
                         ui.label(label(lang, "后台比较中；关闭窗口将丢弃本次结果。", "Comparing in background; closing discards this result."));
                     });
                 }
-                if let Some(error) = &state.error { ui.colored_label(pal.danger, error); }
-                let Some(snapshot) = &state.snapshot else { return; };
+                if let Some(error) = &state.error { ui.colored_label(ui.visuals().error_fg_color, error); }
+                let Some(snapshot) = &state.snapshot else {
+                    if state.error.is_none() && state.pending.is_none() && !state.clipboard && !state.history && state.saved.is_none() {
+                        tool_ui::empty(ui,pal,tool_ui::Icon::Compare,label(lang,"选择左右两个文本标签，点击「比较 / 刷新快照」", "Choose two text tabs and select Compare / refresh snapshot"));
+                    }
+                    return;
+                };
                 if snapshot.options != state.options {
-                    ui.colored_label(pal.recovery_pending, label(lang, "选项已改变，请重新比较。下方仍是旧快照。", "Options changed; compare again. The previous snapshot is still shown."));
+                    ui.colored_label(tool_ui::ink(pal.bg_panel,pal.recovery_pending), label(lang, "选项已改变，请重新比较。下方仍是旧快照。", "Options changed; compare again. The previous snapshot is still shown."));
                 }
                 ui.separator();
-                ui.label(format!("{}  ↔  {}", snapshot.left_name, snapshot.right_name));
                 let count = snapshot.diff.changes.len();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(count > 0, egui::Button::new(label(lang, "上一处差异", "Previous change"))).clicked() {
                         state.current = (state.current + count - 1) % count;
                         state.scroll_to = Some(snapshot.diff.changes[state.current]);
@@ -501,41 +568,116 @@ impl LiteTextApp {
                     ui.label(if count == 0 { label(lang, "文本相同", "Texts are equal").to_owned() } else { format!("{} / {}", state.current + 1, count) });
                 });
                 if snapshot.diff.coarse {
-                    ui.colored_label(pal.recovery_pending, label(lang, "复杂差异已达到计算预算：部分区段按整体替换显示（并非最小差分）。", "Diff budget reached: some gaps are shown as whole replacements, not a minimal diff."));
+                    ui.colored_label(tool_ui::ink(pal.bg_panel,pal.recovery_pending), label(lang, "复杂差异已达到计算预算：部分区段按整体替换显示（并非最小差分）。", "Diff budget reached: some gaps are shown as whole replacements, not a minimal diff."));
                 }
-                ui.small(label(lang, "红色：左侧删除；绿色：右侧新增。CRLF/LF 差异也会高亮。长行显示前 2,048 字符（快照与比较仍完整）。", "Red: removed on left; green: added on right. CRLF/LF changes are highlighted too. Long lines display the first 2,048 characters; comparison remains complete."));
-                let height = ui.text_style_height(&egui::TextStyle::Monospace).max(16.0) + 4.0;
-                // show_rows includes item spacing in its virtual stride; keep it
-                // identical to the navigation offset and the painted row height.
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let mut area = egui::ScrollArea::both().id_salt("text_diff_rows").auto_shrink([false, false]);
-                if let Some(row) = state.scroll_to.take() { area = area.vertical_scroll_offset(row as f32 * height); }
-                area.show_rows(ui, height, snapshot.diff.rows.len(), |ui, range| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let width = ui.available_width().max(900.0);
-                    for index in range {
-                        let row = &snapshot.diff.rows[index];
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-                        for (side, number, lines, color) in [(0, row.left, &snapshot.diff.left, pal.danger), (1, row.right, &snapshot.diff.right, pal.recovery_backed_up)] {
-                            let cell = egui::Rect::from_min_size(rect.min + egui::vec2(side as f32 * width / 2.0, 0.0), egui::vec2(width / 2.0 - 2.0, height));
-                            let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
-                            painter.rect_filled(cell, 0.0, if row.changed && number.is_some() { color.gamma_multiply(0.18) } else { pal.bg_inset });
-                            if let Some(number) = number {
-                                painter.text(cell.min + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("{:>6}", number + 1), egui::FontId::monospace(12.0), pal.text_faint);
-                                let text: String = lines[number].trim_end_matches('\r').chars().take(2048).collect();
-                                painter.text(cell.min + egui::vec2(60.0, 2.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(13.0), pal.text_main);
-                            }
-                        }
-                    }
-                });
+                tool_ui::hint(ui,pal,label(lang, "左侧删除，右侧新增。高亮包含 CRLF/LF 差异。长行最多预览 2,048 个字符。", "Left: removed. Right: added. Highlights include CRLF/LF changes. Preview: up to 2,048 characters per line."));
+                snapshot.rows(ui,pal,state.scroll_to.take());
             });
-        if !open {
-            state.close();
+        self.text_diff = state;
+        if exit.closed {
+            self.text_diff.close();
+            if exit.back {
+                self.text_processing
+                    .return_to(crate::text_processing::Page::Search);
+            }
         } else if let Some(id) = refresh_saved {
             self.compare_saved(ctx, id);
         } else if refresh_clipboard {
             self.compare_clipboard(ctx);
         }
+    }
+}
+
+impl Snapshot {
+    fn rows(&self, ui: &mut egui::Ui, pal: &Palette, scroll_to: Option<usize>) {
+        use egui::{Align2, FontId, Rect, ScrollArea, Sense, vec2};
+        let height = ui.text_style_height(&egui::TextStyle::Monospace).max(16.) + 9.;
+        let width = ui.available_width().max(560.);
+        // Scroll labels and both sides together, but keep the labels fixed
+        // vertically. The row pitch must also match change navigation offsets.
+        ui.spacing_mut().item_spacing.y = 0.;
+        ScrollArea::horizontal()
+            .id_salt("diff_columns")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(width);
+                let (header, _) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
+                let cell = |rect: Rect, side: usize| {
+                    Rect::from_min_size(
+                        rect.min + vec2(side as f32 * width * 0.5, 0.),
+                        vec2(width * 0.5 - 2., rect.height()),
+                    )
+                };
+                for (side, name) in [&self.left_name, &self.right_name].into_iter().enumerate() {
+                    let rect = cell(header, side);
+                    let bg = crate::opaque_tint(pal.bg_panel, pal.text_main, 0.07);
+                    ui.painter().rect_filled(rect, 5, bg);
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let title = crate::elide_tab_title(name, rect.width() - 20., |s| {
+                        ui.painter()
+                            .layout_no_wrap(s.into(), font.clone(), pal.text_main)
+                            .size()
+                            .x
+                    });
+                    ui.painter_at(rect).text(
+                        rect.left_center() + vec2(10., 0.),
+                        Align2::LEFT_CENTER,
+                        &title,
+                        font,
+                        tool_ui::ink(bg, pal.text_main),
+                    );
+                    if &title != name {
+                        ui.interact(rect, ui.id().with(("source_name", side)), Sense::hover())
+                            .on_hover_text(name);
+                    }
+                }
+                let mut area = ScrollArea::vertical()
+                    .id_salt("text_diff_rows")
+                    .auto_shrink([false, false]);
+                if let Some(row) = scroll_to {
+                    area = area.vertical_scroll_offset(row as f32 * height);
+                }
+                area.show_rows(ui, height, self.diff.rows.len(), |ui, range| {
+                    for index in range {
+                        let row = &self.diff.rows[index];
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                        for (side, number, lines, color) in [
+                            (0, row.left, &self.diff.left, pal.danger),
+                            (1, row.right, &self.diff.right, pal.recovery_backed_up),
+                        ] {
+                            let rect = cell(rect, side);
+                            let painter = ui.painter_at(rect);
+                            let bg = if row.changed && number.is_some() {
+                                crate::opaque_tint(pal.bg_panel, color, 0.17)
+                            } else {
+                                pal.bg_inset
+                            };
+                            painter.rect_filled(rect, 0., bg);
+                            if let Some(n) = number {
+                                painter.text(
+                                    rect.left_center() + vec2(4., 0.),
+                                    Align2::LEFT_CENTER,
+                                    format!("{:>6}", n + 1),
+                                    FontId::monospace(12.),
+                                    tool_ui::ink(
+                                        bg,
+                                        if row.changed { color } else { pal.text_faint },
+                                    ),
+                                );
+                                let text: String =
+                                    lines[n].trim_end_matches('\r').chars().take(2048).collect();
+                                painter.text(
+                                    rect.left_center() + vec2(60., 0.),
+                                    Align2::LEFT_CENTER,
+                                    text,
+                                    FontId::monospace(13.),
+                                    tool_ui::ink(bg, pal.text_main),
+                                );
+                            }
+                        }
+                    }
+                });
+            });
     }
 }
 
@@ -699,32 +841,35 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("saved.txt");
         let bytes = crate::recovery::Encoding::Utf16Le.encode("旧\r\n").unwrap();
-        std::fs::write(&path,bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
         let mut app = LiteTextApp::default();
         let ctx = egui::Context::default();
         app.open_paths(vec![path.clone()]);
-        crate::text_tools::replace_range(app.active_mut().unwrap(),&ctx,0..3,"新".into());
-        std::fs::write(&path,"external").unwrap();
-        app.compare_saved(&ctx,app.active_id.unwrap());
-        let deadline = std::time::Instant::now()+std::time::Duration::from_secs(5);
+        crate::text_tools::replace_range(app.active_mut().unwrap(), &ctx, 0..3, "新".into());
+        std::fs::write(&path, "external").unwrap();
+        app.compare_saved(&ctx, app.active_id.unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while app.text_diff.pending.is_some() {
             app.text_diff.poll();
-            assert!(std::time::Instant::now()<deadline);
+            assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
         let diff = &app.text_diff.snapshot.as_ref().unwrap().diff;
-        assert_eq!(diff.left[0],"旧\r");
-        assert_eq!(diff.right[0],"新\r");
+        assert_eq!(diff.left[0], "旧\r");
+        assert_eq!(diff.right[0], "新\r");
         app.text_diff.close();
         assert!(app.text_diff.snapshot.is_none());
-        assert_eq!(std::fs::read_to_string(path).unwrap(),"external");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "external");
     }
 
     #[test]
     fn clipboard_diff_consumes_one_paste_and_compares_captured_selection_in_worker() {
         use egui::text::{CCursor, CCursorRange};
         let ctx = egui::Context::default();
-        let mut app = LiteTextApp { lang: Lang::En, ..Default::default() };
+        let mut app = LiteTextApp {
+            lang: Lang::En,
+            ..Default::default()
+        };
         app.new_document();
         let file = app.active_mut().unwrap();
         file.draft_text = Some("A中🙂\r\nB".to_owned());
@@ -743,15 +888,23 @@ mod tests {
         app.poll_clipboard_diff(&ctx);
         assert!(!app.clipboard_diff.waiting());
         assert!(ctx.input(|i| matches!(&i.events[..], [egui::Event::Paste(s)] if s == "other")));
-        let snapshot = app.text_diff.pending.take().unwrap()
-            .recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let snapshot = app
+            .text_diff
+            .pending
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert_eq!(snapshot.diff.left, ["中🙂\r", ""]);
         assert_eq!(snapshot.diff.right, ["中🙂", ""]);
         assert!(snapshot.diff.changes.is_empty());
         assert_eq!(snapshot.right_name, "Clipboard");
         assert!(snapshot.left_name.ends_with(" (selection)"));
         assert_eq!(app.active().unwrap().content_revision, revision);
-        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("A中🙂\r\nB"));
+        assert_eq!(
+            app.active().unwrap().draft_text.as_deref(),
+            Some("A中🙂\r\nB")
+        );
         app.text_diff.snapshot = Some(snapshot);
         app.text_diff.close();
         assert!(!app.text_diff.clipboard && app.text_diff.snapshot.is_none());

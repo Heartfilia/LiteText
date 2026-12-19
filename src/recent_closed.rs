@@ -30,6 +30,8 @@ pub(crate) struct DiskView {
     wrap: bool,
     whitespace: bool,
     highlight_selection: bool,
+    #[serde(default)]
+    indent_guides: bool,
 }
 
 impl DiskView {
@@ -51,6 +53,7 @@ impl DiskView {
             wrap: editor.tools.wrap,
             whitespace: editor.tools.whitespace,
             highlight_selection: editor.tools.highlight_selection,
+            indent_guides: editor.tools.indent_guides,
         }
     }
 
@@ -67,6 +70,7 @@ impl DiskView {
         editor.tools.wrap = self.wrap;
         editor.tools.whitespace = self.whitespace;
         editor.tools.highlight_selection = self.highlight_selection;
+        editor.tools.indent_guides = self.indent_guides;
         if let Some(range) = self.selection {
             let start = range.start.min(file.character_count);
             let end = range.end.min(file.character_count);
@@ -116,6 +120,7 @@ impl LiteTextApp {
         editor.tools.wrap = file.editor_state.tools.wrap;
         editor.tools.whitespace = file.editor_state.tools.whitespace;
         editor.tools.highlight_selection = file.editor_state.tools.highlight_selection;
+        editor.tools.indent_guides = file.editor_state.tools.indent_guides;
         let snapshot = LoadedFile {
             pinned: false,
             id: file.id,

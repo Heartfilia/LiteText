@@ -1978,6 +1978,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "url",
+ "walkdir",
  "windows-sys 0.61.2",
  "winresource",
  "x11rb",

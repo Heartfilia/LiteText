@@ -144,11 +144,16 @@ pub(crate) fn navigation(
             }
         }
     }
-    painter.text(
-        egui::pos2(rect.left() + 36.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    let text = crate::tool_ui::caption_galley(
+        ui,
         label,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(13.),
+        pal.text_main,
+        rect.width() - 62.,
+    );
+    painter.galley(
+        egui::pos2(rect.left() + 36., rect.center().y - text.size().y * 0.5),
+        text,
         pal.text_main,
     );
     let arrow = egui::pos2(rect.right() - 13.0, rect.center().y);
@@ -234,8 +239,10 @@ fn header_action(ui: &mut egui::Ui, pal: &Palette, label: &str, back: bool) -> e
         ]
     };
     for [a, b] in segments {
-        ui.painter()
-            .line_segment([center + a, center + b], Stroke::new(1.4_f32, pal.text_faint));
+        ui.painter().line_segment(
+            [center + a, center + b],
+            Stroke::new(1.4_f32, pal.text_faint),
+        );
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     response.on_hover_text(label)

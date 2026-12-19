@@ -41,7 +41,7 @@ pub(crate) struct State {
     visual_starts: Vec<usize>,
     visual_rows: Vec<usize>,
     visual_width: Option<u32>,
-    font_key: Option<(u32, u32)>,
+    font_key: Option<(u32, u32, crate::typography::Spacing)>,
     fold_generation: Option<u64>,
     visible_lines: Vec<usize>,
     fingerprints: Vec<u64>,
@@ -73,7 +73,7 @@ pub(crate) struct Viewport {
     visual_starts: Vec<usize>,
     visual_rows: Vec<usize>,
     visual_width: Option<u32>,
-    font_key: Option<(u32, u32)>,
+    font_key: Option<(u32, u32, crate::typography::Spacing)>,
     fold_generation: Option<u64>,
     visible_lines: Vec<usize>,
     ime_selection: Option<egui::text::CCursorRange>,
@@ -224,7 +224,7 @@ impl State {
         let _timing = crate::timing::phase("batch.publish");
         if let Some(mut edits) = self.split_edits.take() {
             edits.push((
-                text[..prepared.edit.start].chars().count(),
+                self.char_for_byte(text, prepared.edit.start),
                 prepared.edit.removed.chars().count(),
                 prepared.edit.inserted.chars().count(),
             ));
@@ -315,7 +315,7 @@ impl State {
         inserted: String,
     ) {
         self.index(text);
-        let start = text[..range.start].chars().count();
+        let start = self.char_for_byte(text, range.start);
         let after = Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
             start + inserted.chars().count(),
         )));
@@ -377,6 +377,31 @@ impl State {
         self.char_starts
             .partition_point(|&start| start <= character)
             .saturating_sub(1)
+    }
+
+    /// With a live index, count characters only within the nearest end of this line.
+    pub(crate) fn char_for_byte(&self, text: &str, byte: usize) -> usize {
+        if self.indexed_len != Some(text.len()) {
+            return text[..byte].chars().count();
+        }
+        let line = self.line_for_byte(byte);
+        let first = self.ranges[line].start;
+        let last = self.ranges.get(line + 1).map_or(text.len(), |r| r.start);
+        let start = self.char_starts[line];
+        let end = self.char_starts.get(line + 1).copied().unwrap_or(self.characters);
+        if last - first == end - start {
+            start + (byte - first)
+        } else if byte - first <= last - byte {
+            start + text[first..byte].chars().count()
+        } else {
+            end - text[byte..last].chars().count()
+        }
+    }
+
+    pub(crate) fn line_byte_start(&self, line: usize) -> usize {
+        self.ranges
+            .get(line)
+            .map_or(self.indexed_len.unwrap_or_default(), |r| r.start)
     }
 
     pub(crate) fn byte_for_char(&self, text: &str, character: usize) -> usize {
@@ -699,27 +724,44 @@ impl State {
             r.start += start;
             r.end += start;
         }
-        for r in &mut self.ranges[last + 1..] {
-            r.start = r.start.saturating_add_signed(byte_delta);
-            r.end = r.end.saturating_add_signed(byte_delta);
+        if byte_delta != 0 {
+            for r in &mut self.ranges[last + 1..] {
+                r.start = r.start.saturating_add_signed(byte_delta);
+                r.end = r.end.saturating_add_signed(byte_delta);
+            }
         }
-        for c in &mut self.char_starts[last + 1..] {
-            *c = c.saturating_add_signed(char_delta);
+        if char_delta != 0 {
+            for c in &mut self.char_starts[last + 1..] {
+                *c = c.saturating_add_signed(char_delta);
+            }
         }
         let new_lines = ranges.len();
+        let new_max = widths.iter().copied().max().unwrap_or(0);
+        let lost_max = new_max < self.max_columns
+            && self.widths[first..=last].contains(&self.max_columns);
+        // Unwrapped lines always occupy one row. If the line count is stable,
+        // both the visual offsets and the list of visible lines are reusable.
+        let same_rows = new_lines == last - first + 1
+            && self.wrap_key == Some((0, self.ranges.len()));
         self.ranges.splice(first..=last, ranges);
         self.char_starts.splice(first..=last, starts);
         self.widths.splice(first..=last, widths);
         self.fingerprints.splice(first..=last, fingerprints);
-        if self.visual_rows.len() > last {
-            self.visual_rows
-                .splice(first..=last, std::iter::repeat_n(0, new_lines));
+        if !same_rows {
+            if self.visual_rows.len() > last {
+                self.visual_rows
+                    .splice(first..=last, std::iter::repeat_n(0, new_lines));
+            }
+            self.wrap_key = None;
         }
-        self.max_columns = self.widths.iter().copied().max().unwrap_or(0);
+        self.max_columns = if lost_max {
+            self.widths.iter().copied().max().unwrap_or(0)
+        } else {
+            self.max_columns.max(new_max)
+        };
         self.characters = self.characters.saturating_add_signed(char_delta);
         self.utf16_units = self.utf16_units.saturating_add_signed(units_delta);
         self.indexed_len = Some(text.len());
-        self.wrap_key = None;
         self.invalidate_window();
     }
 
@@ -768,7 +810,7 @@ impl State {
         }
     }
 
-    fn undo(&mut self, text: &mut String, redo: bool) -> bool {
+    pub(crate) fn undo(&mut self, text: &mut String, redo: bool) -> bool {
         let Some(edit) = (if redo { &mut self.redo } else { &mut self.undo }).pop() else {
             return false;
         };
@@ -846,7 +888,8 @@ impl State {
         width: f32,
         wrap: bool,
     ) {
-        let font_key = (font.size.to_bits(), ui.ctx().pixels_per_point().to_bits());
+        let spacing = crate::typography::Spacing::current(ui.ctx());
+        let font_key = (font.size.to_bits(), ui.pixels_per_point().to_bits(), spacing);
         if self.font_key != Some(font_key) {
             self.font_key = Some(font_key);
             self.wrap_key = None;
@@ -865,6 +908,7 @@ impl State {
         let started = std::time::Instant::now();
         let _timing = crate::timing::phase("layout.wrap_slice");
         let mut deferred = false;
+        let metrics = spacing.metrics(ui, font);
         let mut rows = 0;
         self.visual_starts.clear();
         for (i, range) in self.ranges.iter().enumerate() {
@@ -883,6 +927,7 @@ impl State {
                         width,
                     );
                     job.wrap.break_anywhere = true;
+                    metrics.apply(&mut job);
                     ui.painter().layout_job(job).rows.len().max(1)
                 } else {
                     1
@@ -1006,11 +1051,12 @@ pub(crate) fn show(
     }
     let colors = tools.workspace.as_ref().map(|r| r.colors);
     let gutter_bg = editor::gutter_background(colors.map_or(pal.bg_window, |c| c.background));
-    let row_height = editor::row_height(ui, &font);
+    let metrics = crate::typography::Spacing::current(ui.ctx()).metrics(ui, &font);
+    let row_height = metrics.height;
     let probe = ui
         .painter()
         .layout_no_wrap("0000000000".to_owned(), font.clone(), pal.text_main);
-    let digit_w = probe.rows[0].glyphs[1].pos.x - probe.rows[0].glyphs[0].pos.x;
+    let digit_w = probe.rows[0].glyphs[1].pos.x - probe.rows[0].glyphs[0].pos.x + metrics.gap;
     let number_probe =
         ui.painter()
             .layout_no_wrap("0000000000".to_owned(), gutter_font.clone(), pal.text_faint);
@@ -1240,11 +1286,13 @@ pub(crate) fn show(
                 && cursor.primary.index != cursor.secondary.index
                 && cursor.primary.index.abs_diff(cursor.secondary.index) < 4096
             {
-                // Preserve explicit selections across viewport changes, including Select All + Copy.
-                for cursor in [cursor.primary, cursor.secondary] {
-                    let line = state.large.line_for_char(cursor.index);
-                    window.start = window.start.min(line);
-                    window.end = window.end.max((line + 1).min(count));
+                // Keep nearby selections native. Scrolling far from a selection
+                // must not lay out every intervening line. Keyboard input above
+                // brings its primary endpoint back into the editing window.
+                let [a, b] = cursor.sorted().map(|c| state.large.line_for_char(c.index));
+                if a < window.end && b >= window.start {
+                    window.start = window.start.min(a);
+                    window.end = window.end.max((b + 1).min(count));
                 }
             }
             let mut start = state.large.ranges[window.start].start;
@@ -1402,9 +1450,7 @@ pub(crate) fn show(
                     &current_tools,
                     if projected { 0 } else { bytes.start },
                 );
-                for section in &mut job.sections {
-                    section.format.line_height = Some(row_height);
-                }
+                metrics.apply(&mut job);
                 let galley = ui.painter().layout_job(job);
                 if projected { galley } else { folds.layout(galley, window.start) }
             };
@@ -1416,6 +1462,7 @@ pub(crate) fn show(
                 egui::pos2(gutter.right() + 1.0, viewport_clip.top()), viewport_clip.max);
             let rule_painter = ui.painter().with_clip_rect(rule_viewport);
             let rule_slot = crate::notebook::slot(&rule_painter, tools.workspace.as_ref());
+            let guides = crate::text_tools::indent_guides::reserve(&rule_painter, &tools, pal);
             let block_allowed = !tools.wrap && !state.split_peer;
             if !block_allowed {
                 state.block = None;
@@ -1597,6 +1644,10 @@ pub(crate) fn show(
             }
             crate::notebook::paint_rows(&rule_painter, rule_slot, tools.workspace.as_ref(),
                 &output.galley, output.galley_pos, rule_viewport);
+            if let Some(guides) = guides {
+                // A long-line window may start halfway through a logical line.
+                guides.paint(&output, text, bytes.start != state.large.ranges[window.start].start);
+            }
             // egui collapses a selection on any pointer press, including the
             // right-click that opens the context menu. Restore it when the
             // right-click lands inside the selection so the highlight stays
@@ -1803,16 +1854,17 @@ pub(crate) fn show(
                     let (a,b) = state.large.bookmark_bounds(line, text.len());
                     crate::editing::bookmark_row(&mut state.tools.bookmarks, a..b, bookmark_line == Some(line), &painter, rect, pal.accent);
                 }
-                painter.text(
+                editor::paint_line_number(
+                    &painter,
                     egui::pos2(number_gutter.right() - editor::GUTTER_NUMBER_GAP, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    (line + 1).to_string(),
-                    gutter_font.clone(),
+                    line + 1,
+                    &gutter_font,
                     if selected || modified {
                         pal.accent
                     } else {
                         colors.map_or(pal.text_faint, |c| c.gutter)
                     },
+                    Some(row_height),
                 );
             }
             if fold_w > 0.0 {
@@ -2308,6 +2360,34 @@ mod tests {
     }
 
     #[test]
+    fn changing_spacing_rebuilds_wrap_cache_without_editing() {
+        use crate::typography::Spacing;
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.);
+        let text = "abc0123456789".repeat(80);
+        let font = FontId::monospace(14.);
+        let mut state = State::default();
+        state.index(&text);
+        let mut counts = Vec::new();
+        for spacing in [Spacing::Compact, Spacing::Airy, Spacing::Compact] {
+            spacing.publish(&ctx);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    state.visual_index(ui, &text, &font, &crate::DARK, 240., true);
+                    let mut job = egui::text::LayoutJob::simple(text.clone(), font.clone(), crate::DARK.text_main, 240.);
+                    job.wrap.break_anywhere = true;
+                    spacing.metrics(ui, &font).apply(&mut job);
+                    assert_eq!(state.visual_rows[0], ui.painter().layout_job(job).rows.len());
+                });
+            });
+            counts.push(state.visual_rows[0]);
+        }
+        assert!(counts[1] > counts[0]);
+        assert_eq!(counts[0], counts[2]);
+        assert_eq!(state.revision, 0);
+    }
+
+    #[test]
     fn zoom_rebuilds_wrapped_visual_index_without_changing_document_or_cursor() {
         let text = "中文 hello world 🙂 ".repeat(60) + "\nlast";
         let mut state = State::default();
@@ -2545,6 +2625,10 @@ mod tests {
         assert_eq!(state.fingerprints, crate::changes::lines(text));
         assert_eq!(state.ranges, editor::line_ranges(text));
         assert_eq!(state.characters, text.chars().count());
+        assert_eq!(state.max_columns, state.widths.iter().copied().max().unwrap_or(0));
+        for (character, byte) in text.char_indices().map(|(b, _)| b).chain([text.len()]).enumerate() {
+            assert_eq!(state.char_for_byte(text, byte), character);
+        }
         assert_eq!(
             state.utf16_units,
             text.chars().map(char::len_utf16).sum::<usize>()

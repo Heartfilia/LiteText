@@ -77,6 +77,45 @@ fn loaded(app: &mut LiteTextApp, ctx: &egui::Context) {
 }
 
 #[test]
+fn export_uses_filtered_rows_and_keeps_open_documents_and_stale_results_safe() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.log");
+    let target = temp.path().join("only-errors.txt");
+    let text = "INFO start\r\nERROR 猫\r\nWARN retry\nERROR end";
+    std::fs::write(&source, text).unwrap();
+    let mut app = LiteTextApp {
+        lang: Lang::En,
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    app.open_paths(vec![source.clone()]);
+    app.open_data(&ctx, Logs);
+    loaded(&mut app, &ctx);
+    app.data_tools.opt.levels = [true, false, false, false, false];
+    app.data_tools.export_target = Some(target.clone());
+    click(&mut app, &ctx, "Export…", 1);
+    assert!(!target.exists());
+    click(&mut app, &ctx, "Apply / refresh", 1);
+    loaded(&mut app, &ctx);
+    click(&mut app, &ctx, "Export…", 1);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "ERROR 猫\r\nERROR end"
+    );
+    app.data_tools.export_target = Some(source.clone());
+    click(&mut app, &ctx, "Export…", 1);
+    assert!(app.data_tools.export_status.contains("Export failed"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+    let file = app.active_mut().unwrap();
+    file.draft_text = Some("unsaved".into());
+    file.sync_draft();
+    app.data_tools.export_target = Some(temp.path().join("stale.txt"));
+    click(&mut app, &ctx, "Export…", 1);
+    assert!(!temp.path().join("stale.txt").exists());
+    assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("unsaved"));
+}
+
+#[test]
 fn jsonl_window_reveals_errors_and_extracts_only_valid_records() {
     let mut app = LiteTextApp {
         lang: Lang::En,
@@ -193,6 +232,51 @@ fn tail_scroll_pauses_and_resumes_without_touching_unsaved_editor() {
     click(&mut app, &ctx, "Stop", 1);
     assert!(!app.data_tools.following(id));
     assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("unsaved"));
+}
+
+#[test]
+fn leaving_tail_from_header_cancels_worker_and_only_back_reopens_the_launcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sample.log");
+    std::fs::write(&path, "INFO ready\n").unwrap();
+    for (button, back) in [("Back to text processing", true), ("Close", false)] {
+        let ctx = egui::Context::default();
+        let mut app = LiteTextApp {
+            lang: Lang::En,
+            ..Default::default()
+        };
+        app.open_paths(vec![path.clone()]);
+        let id = app.active_id.unwrap();
+        app.open_data(&ctx, Tail);
+        loaded(&mut app, &ctx);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let stop = app.data_tools.job.as_ref().unwrap().stop.clone();
+        assert!(app.data_tools.following(id));
+        let pos = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("tool_header", button))))
+            .unwrap()
+            .center();
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert!(stop.load(Ordering::Acquire));
+        assert!(!app.data_tools.following(id) && !app.data_tools.open);
+        assert_eq!(app.text_processing.is_open(), back);
+    }
 }
 
 #[test]

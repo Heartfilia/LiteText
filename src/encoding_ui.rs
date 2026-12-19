@@ -264,6 +264,8 @@ impl LiteTextApp {
                                     file.editor_state.tools.whitespace;
                                 loaded.editor_state.tools.highlight_selection =
                                     file.editor_state.tools.highlight_selection;
+                                loaded.editor_state.tools.indent_guides =
+                                    file.editor_state.tools.indent_guides;
                                 loaded.language_override = file.language_override.clone();
                                 *file = *loaded;
                                 for name in ["draft_editor", "large_editor"] {

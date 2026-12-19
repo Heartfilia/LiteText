@@ -108,6 +108,10 @@ pub(crate) fn line_span(text: &str, selection: Range<usize>) -> Range<usize> {
 
 pub(crate) fn selected_bytes(file: &LoadedFile, text: &str) -> Range<usize> {
     if let Some((first, last)) = file.editor_state.selection {
+        let large = &file.editor_state.large;
+        if large.active && large.indexed_len == Some(text.len()) {
+            return large.line_byte_start(first)..large.line_byte_start(last.saturating_add(1));
+        }
         let start = if first == 0 {
             0
         } else {

@@ -458,6 +458,9 @@ pub(crate) fn tool_input_range(
     file: &crate::LoadedFile,
     text: &str,
 ) -> Result<std::ops::Range<usize>, String> {
+    if file.in_table() {
+        return Err("请先切换到原文 / Switch to source view first".into());
+    }
     if crate::multi_edit::active(file) {
         return Err("此工具需要单个连续选区，请按 Esc 退出多选。 / Press Esc to leave multiple selections before using this tool.".into());
     }
@@ -535,7 +538,7 @@ impl crate::LiteTextApp {
         };
         let whole_document = range == (0..text.len());
         if input != result {
-            crate::line_commands::commit_edits(file, ctx, vec![(range, result)], None);
+            crate::text_processing::replace_in_place(file, ctx, range, result);
         }
         if whole_document {
             file.language_override = Some(language.into());

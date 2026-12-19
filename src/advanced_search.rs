@@ -10,6 +10,8 @@ use std::{
     },
 };
 
+pub(crate) mod folder;
+use crate::tool_ui::{self, Icon, Panel};
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -60,6 +62,7 @@ struct Options {
     group: String,
 }
 
+#[derive(Default)]
 struct Target {
     id: u64,
     revision: (u64, u64),
@@ -82,6 +85,7 @@ impl Target {
 
 fn selectable(file: &LoadedFile) -> bool {
     file.view == ViewMode::Text
+        && !file.in_table()
         && !(markdown::is_markdown(file) && file.markdown_mode == markdown::Mode::Live)
 }
 
@@ -346,7 +350,7 @@ impl State {
                     ctx.request_repaint();
                     return Ok(());
                 }
-                apply(file, ctx, change);
+                apply(file, ctx, change, self.options.scope);
                 file.editor_state.focus_requested = true;
                 let editor = if file.editor_state.large.active {
                     "large_editor"
@@ -405,7 +409,11 @@ impl State {
     }
 }
 
-fn export(app: &LiteTextApp, path: &std::path::Path, output: &str) -> Result<(), String> {
+pub(crate) fn export(
+    app: &LiteTextApp,
+    path: &std::path::Path,
+    output: &str,
+) -> Result<(), String> {
     let target = crate::linkage::resolved(path);
     if app.files.iter().any(|f| {
         [
@@ -415,14 +423,18 @@ fn export(app: &LiteTextApp, path: &std::path::Path, output: &str) -> Result<(),
         ]
         .into_iter()
         .flatten()
-        .any(|p| !p.as_os_str().is_empty() && crate::linkage::resolved(p) == target)
+        .any(|p| {
+            !p.as_os_str().is_empty()
+                && (crate::linkage::resolved(p) == target
+                    || same_file::is_same_file(p, &target).unwrap_or(false))
+        })
     }) {
         return Err("不能覆盖打开的文档 / Cannot overwrite an open document".into());
     }
     crate::recovery::atomic_write(path, output.as_bytes()).map_err(|e| e.to_string())
 }
 
-fn apply(file: &mut LoadedFile, ctx: &egui::Context, change: scan::Change) {
+fn apply(file: &mut LoadedFile, ctx: &egui::Context, change: scan::Change, scope: Scope) {
     for (range, len) in change.marks.into_iter().rev() {
         file.editor_state.tools.apply_edit(range, len);
     }
@@ -443,9 +455,10 @@ fn apply(file: &mut LoadedFile, ctx: &egui::Context, change: scan::Change) {
         file.editor_state.selection = None;
         file.editor_state.cursor = file.editor_state.large.tool_cursor();
     } else {
-        let pos = file.draft_text.as_ref().unwrap()[..change.range.start]
-            .chars()
-            .count();
+        let pos = file
+            .editor_state
+            .large
+            .char_for_byte(file.draft_text.as_deref().unwrap(), change.range.start);
         let cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(pos));
         crate::text_tools::replace_range_with_cursor(
             file,
@@ -454,21 +467,35 @@ fn apply(file: &mut LoadedFile, ctx: &egui::Context, change: scan::Change) {
             change.inserted,
             Some(cursor),
         );
+        file.editor_state.cursor = Some(cursor);
     }
     file.editor_state.tools.marks = marks;
     file.editor_state.tools.bookmarks = bookmarks;
-    file.editor_state.pending_selection = file
-        .editor_state
-        .cursor
-        .map(|c| c.secondary.index..c.primary.index);
+    file.editor_state.pending_selection = if scope == Scope::Selection {
+        None
+    } else {
+        file.editor_state
+            .cursor
+            .map(|c| c.secondary.index..c.primary.index)
+    };
 }
 
 fn reveal(app: &mut LiteTextApp, doc: &Target, row: &scan::Row) -> Result<(), String> {
-    let file = app.files.iter_mut().find(|f| doc.valid(f)).ok_or(STALE)?;
+    let index = app.files.iter().position(|f| doc.valid(f)).ok_or(STALE)?;
+    select_match(app, index, row.characters.clone())
+}
+
+pub(crate) fn select_match(
+    app: &mut LiteTextApp,
+    index: usize,
+    characters: Range<usize>,
+) -> Result<(), String> {
+    let file = &mut app.files[index];
     if crate::multi_edit::active(file) {
         return Err(MULTI.into());
     }
     file.view = ViewMode::Text;
+    file.leave_table();
     if !selectable(file) {
         file.markdown_mode = markdown::Mode::Source;
     }
@@ -476,10 +503,11 @@ fn reveal(app: &mut LiteTextApp, doc: &Target, row: &scan::Row) -> Result<(), St
     file.editor_state.selection = None;
     file.editor_state.anchor = None;
     file.editor_state.tools.current = None;
-    file.editor_state.pending_selection = Some(row.characters.clone());
+    file.editor_state.pending_selection = Some(characters);
     file.editor_state.focus_requested = true;
     app.active_id = Some(file.id);
     app.focus_editor = Some(file.id);
+    app.reveal_tab = Some(file.id);
     app.selection = None;
     app.drag_anchor = None;
     app.inspector_popup = None;
@@ -538,26 +566,34 @@ impl LiteTextApp {
             return;
         }
         let mut state = std::mem::take(&mut self.advanced_search);
-        let mut open = true;
         let zh = self.lang == crate::Lang::ZhCn;
-        egui::Window::new(if zh {
-            "高级查找"
+        let exit = Panel::new(
+            egui::Id::new("advanced_search"),
+            if zh {
+                "高级查找"
+            } else {
+                "Advanced search"
+            },
+            Icon::Search,
+            [704., 510.],
+        )
+        .subtitle(if zh {
+            "查找与提取  ·  包含未保存的内容"
         } else {
-            "Advanced search"
+            "Find and extract  ·  Includes unsaved edits"
         })
-        .id(egui::Id::new("advanced_search"))
-        .default_size([620.0, 410.0])
-        .min_width(400.0)
-        .open(&mut open)
-        .collapsible(false)
-        .show(ctx, |ui| {
+        .show(ctx, pal, zh, |ui| {
             if let Err(error) = state.ui(self, ui, pal) {
                 state.error = true;
                 state.status = error;
                 ctx.request_repaint();
             }
         });
-        if !open {
+        if exit.closed {
+            if exit.back {
+                self.text_processing
+                    .return_to(crate::text_processing::Page::Search);
+            }
             state.open = false;
             state.reset();
         } else if let Err(error) = state.poll(self, ctx) {
@@ -585,11 +621,14 @@ impl State {
         if let Some(change) = &self.preview {
             let count = change.count;
             let shown = change.preview.len();
-            ui.strong(if zh {
-                format!("替换预览 · 共 {count} 处，显示前 {shown} 处")
-            } else {
-                format!("Preview · showing {shown} of {count} matches")
-            });
+            tool_ui::emphasis(
+                ui,
+                if zh {
+                    format!("替换预览 · 共 {count} 处，显示前 {shown} 处")
+                } else {
+                    format!("Preview · showing {shown} of {count} matches")
+                },
+            );
             let scope = if self.options.scope == Scope::Selection {
                 t("选区", "Selection")
             } else {
@@ -602,9 +641,8 @@ impl State {
                 let ready = app.active().is_some_and(|file| {
                     !file.editor_state.read_only && check_editable(file).is_ok()
                 });
-                confirm = ui
-                    .add_enabled(ready, egui::Button::new(t("确认全部替换", "Apply all")))
-                    .clicked();
+                confirm =
+                    tool_ui::primary(ui, pal, ready, t("确认全部替换", "Apply all")).clicked();
                 cancel = ui.button(t("取消", "Cancel")).clicked();
             });
             egui::ScrollArea::vertical()
@@ -653,37 +691,37 @@ impl State {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label(t("查找", "Find"));
+                let width = (ui.available_width() - 126.).max(62.);
                 let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.options.query)
-                        .desired_width(f32::INFINITY),
+                    tool_ui::field(&mut self.options.query)
+                        .hint_text(t("查找内容", "Find text"))
+                        .desired_width(width),
                 );
                 if std::mem::take(&mut self.focus) {
                     input.request_focus();
                 }
                 changed |= input.changed();
-                if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if tool_ui::primary(ui, pal, true, t("查找全部", "Find all")).clicked()
+                    || input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
                     action = Some(Action::Find);
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                changed |= ui
-                    .checkbox(&mut self.options.word, t("全词", "Whole word"))
+                changed |= tool_ui::check(ui, pal, &mut self.options.word, t("全词", "Whole word"))
                     .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut self.options.ignore_case,
-                        t("忽略大小写", "Ignore case"),
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut self.options.regex, t("正则表达式", "Regex"))
-                    .changed();
+                changed |= tool_ui::check(
+                    ui,
+                    pal,
+                    &mut self.options.ignore_case,
+                    t("忽略大小写", "Ignore case"),
+                )
+                .changed();
+                changed |=
+                    tool_ui::check(ui, pal, &mut self.options.regex, t("正则表达式", "Regex"))
+                        .changed();
                 if !self.options.regex && self.options.extract == Extract::Capture {
                     self.options.extract = Extract::Matching;
-                }
-                if ui.button(t("查找全部", "Find all")).clicked() {
-                    action = Some(Action::Find);
                 }
             });
             if changed {
@@ -695,15 +733,17 @@ impl State {
                 });
             if self.options.scope != Scope::All {
                 ui.horizontal(|ui| {
-                    ui.label(t("替换为", "Replace with"));
                     let hint = if self.options.regex {
-                        "$1, ${name}, $$"
+                        t(
+                            "替换为  ·  $1, ${name}, $$",
+                            "Replace with  ·  $1, ${name}, $$",
+                        )
                     } else {
-                        ""
+                        t("替换为", "Replace with")
                     };
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.options.replacement)
-                            .desired_width((ui.available_width() - 112.).max(60.))
+                        tool_ui::field(&mut self.options.replacement)
+                            .desired_width((ui.available_width() - 126.).max(62.))
                             .hint_text(hint),
                     );
                     if ui
@@ -722,7 +762,7 @@ impl State {
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                ui.label(t("提取", "Extract"));
+                tool_ui::emphasis(ui, t("提取", "Extract"));
                 ui.selectable_value(
                     &mut self.options.extract,
                     Extract::Matching,
@@ -740,9 +780,7 @@ impl State {
                         t("捕获组", "Capture group"),
                     );
                     if self.options.extract == Extract::Capture {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.options.group).desired_width(75.),
-                        );
+                        ui.add(tool_ui::field(&mut self.options.group).desired_width(55.));
                         ui.weak(t(
                             "组号或名称，0 为完整匹配",
                             "Number or name; 0 = full match",
@@ -786,11 +824,22 @@ impl State {
         }
         if !self.status.is_empty() {
             ui.colored_label(
-                if self.error { pal.danger } else { pal.accent },
+                tool_ui::ink(
+                    pal.bg_panel,
+                    if self.error { pal.danger } else { pal.accent },
+                ),
                 &self.status,
             );
         }
         let Some(results) = &self.results else {
+            if self.job.is_none() && self.status.is_empty() {
+                tool_ui::empty(
+                    ui,
+                    pal,
+                    Icon::Search,
+                    t("输入关键词，按回车查找", "Enter a query and press Return"),
+                );
+            }
             return Ok(());
         };
         ui.separator();
@@ -812,19 +861,18 @@ impl State {
             .interact_size
             .y
             .max(ui.text_style_height(&egui::TextStyle::Body));
+        ui.spacing_mut().item_spacing.y = 1.;
         egui::ScrollArea::vertical()
+            .id_salt("matches")
             .auto_shrink([false, false])
             .show_rows(ui, height, results.rows.len(), |ui, rows| {
                 for i in rows {
                     let row = &results.rows[i];
                     let title = &self.docs[row.tab].title;
-                    let text = format!("{title}   {}:{}    {}", row.line, row.column, row.preview);
-                    let label = egui::Label::new(&text)
-                        .truncate()
-                        .sense(egui::Sense::click());
-                    let response = ui
-                        .add_sized([ui.available_width(), height], label)
-                        .on_hover_text(text);
+                    let response = search_row(ui, pal, height, title, row).on_hover_text(format!(
+                        "{title}   {}:{}    {}",
+                        row.line, row.column, row.preview
+                    ));
                     if response.double_clicked() && self.job.is_none() {
                         jump = Some(row);
                     }
@@ -836,4 +884,61 @@ impl State {
         }
         Ok(())
     }
+}
+
+/// Keep file names and coordinates aligned, even for long paths and Unicode.
+fn search_row(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    height: f32,
+    title: &str,
+    row: &scan::Row,
+) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    if r.hovered() || r.has_focus() {
+        ui.painter()
+            .rect_filled(rect, 6, crate::opaque_tint(pal.bg_panel, pal.accent, 0.1));
+    }
+    let file_width = (rect.width() * 0.3).min(240.);
+    let coords = format!("{}:{}", row.line, row.column);
+    let coord_width = (coords.len() as f32 * 7.5 + 14.)
+        .max(58.)
+        .min(rect.width() * 0.3);
+    for (offset, width, text, ink, font) in [
+        (
+            0.,
+            file_width,
+            title,
+            tool_ui::muted(pal),
+            egui::TextStyle::Small.resolve(ui.style()),
+        ),
+        (
+            file_width,
+            coord_width,
+            coords.as_str(),
+            tool_ui::ink(pal.bg_panel, pal.accent),
+            egui::FontId::monospace(13.),
+        ),
+        (
+            file_width + coord_width,
+            rect.width() - file_width - coord_width,
+            row.preview.as_str(),
+            tool_ui::ink(pal.bg_panel, pal.text_main),
+            egui::FontId::monospace(13.),
+        ),
+    ] {
+        let cell =
+            egui::Rect::from_min_size(rect.min + egui::vec2(offset, 0.), egui::vec2(width, height));
+        ui.painter_at(cell.shrink2(egui::vec2(4., 0.))).text(
+            cell.left_center() + egui::vec2(5., 0.),
+            egui::Align2::LEFT_CENTER,
+            text,
+            font,
+            ink,
+        );
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

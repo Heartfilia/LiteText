@@ -13,6 +13,7 @@ struct Preferences {
     lang: crate::Lang,
     workspace_theme: crate::workspace_theme::WorkspaceTheme,
     workspace_font_size: f32,
+    text_spacing: crate::typography::Spacing,
     /// `None` in files written before this setting existed: keep the mode
     /// already restored from the application state instead of resetting it.
     /// The field-level default is important: the container default would
@@ -35,6 +36,8 @@ struct Preferences {
     restore_session_on_startup: bool,
     #[serde(default)]
     auto_save_seconds: u32,
+    #[serde(default)]
+    history_settings: crate::local_history::Settings,
     #[serde(default)]
     typing_effects: bool,
     workspace_font: Option<crate::fonts::Choice>,
@@ -64,6 +67,7 @@ impl Preferences {
             lang: app.lang,
             workspace_theme: app.workspace_theme.clone(),
             workspace_font_size: app.workspace_font_size,
+            text_spacing: app.text_spacing,
             markdown_mode: Some(app.markdown_mode),
             scratch_dir: app.scratch_dir.clone(),
             tab_mode: app.tab_mode,
@@ -75,6 +79,7 @@ impl Preferences {
             minimap_mode: app.minimap_mode,
             restore_session_on_startup: app.restore_session_on_startup,
             auto_save_seconds: app.auto_save_seconds,
+            history_settings: app.history_settings.clone(),
             typing_effects: app.typing_effects,
             workspace_font: app.workspace_font.clone(),
             terminal: app.terminal.clone(),
@@ -92,6 +97,7 @@ impl Preferences {
         app.lang = self.lang;
         app.workspace_theme = self.workspace_theme;
         app.workspace_font_size = self.workspace_font_size;
+        app.text_spacing = self.text_spacing;
         if let Some(mode) = self.markdown_mode {
             app.markdown_mode = mode;
         }
@@ -105,6 +111,7 @@ impl Preferences {
         app.minimap_mode = self.minimap_mode;
         app.restore_session_on_startup = self.restore_session_on_startup;
         app.auto_save_seconds = self.auto_save_seconds;
+        app.history_settings = self.history_settings;
         app.auto_save_state.clear();
         app.typing_effects = self.typing_effects;
         app.undo_limit_input = None;
@@ -144,7 +151,7 @@ fn load(path: &Path, app: &mut LiteTextApp) -> io::Result<bool> {
 }
 
 impl LiteTextApp {
-    fn preferences_path(&self) -> Option<PathBuf> {
+    pub(crate) fn preferences_path(&self) -> Option<PathBuf> {
         if let Some(path) = &self.preferences.path_override {
             return Some(path.clone());
         }
@@ -279,6 +286,7 @@ mod tests {
         first.terminal.custom = true;
         first.terminal.custom_path = "/Applications/Otty.app".into();
         first.workspace_font_size = 18.0;
+        first.text_spacing = crate::typography::Spacing::Airy;
         first.workspace_theme.preset = crate::workspace_theme::Preset::Nord;
         first.diagnostics_settings = crate::diagnostics::Settings {
             unlocked: true,
@@ -315,6 +323,7 @@ mod tests {
         assert_eq!(reinstalled.workspace_font, first.workspace_font);
         assert_eq!(reinstalled.terminal, first.terminal);
         assert_eq!(reinstalled.workspace_font_size, 18.0);
+        assert_eq!(reinstalled.text_spacing, crate::typography::Spacing::Airy);
         assert_eq!(reinstalled.tab_close_mode, crate::TabCloseMode::MiddleClick);
         assert_eq!(
             reinstalled.workspace_theme.preset,

@@ -1,4 +1,4 @@
-//! Read-only analysis of an editor snapshot or an independent disk tail.
+//! Snapshot analysis, CSV/TSV workspace editing and independent disk tailing.
 use crate::{Lang, LiteTextApp, LoadedFile, Palette, egui, recovery::Encoding};
 use std::{
     collections::BTreeSet,
@@ -10,12 +10,17 @@ use std::{
     },
     time::Duration,
 };
+mod cells;
+mod columns;
+mod highlights;
 mod scan;
 mod tail;
 #[cfg(test)]
 mod tests;
 mod timestamp;
 mod view;
+mod workspace;
+pub(crate) use workspace::TableView;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tool {
@@ -32,6 +37,18 @@ use Tool::*;
 pub(crate) const TOOLS: [Tool; 7] = [Logs, Tail, Json, JsonLines, Csv, Bookmarks, Time];
 
 impl Tool {
+    pub(crate) fn icon(self) -> crate::tool_ui::Icon {
+        use crate::tool_ui::Icon;
+        match self {
+            Logs => Icon::Log,
+            Tail => Icon::Pulse,
+            Json | JsonLines => Icon::Json,
+            Csv => Icon::Table,
+            Bookmarks => Icon::Bookmark,
+            Time => Icon::Time,
+        }
+    }
+
     pub fn label(self, zh: bool) -> &'static str {
         let (cn, en) = match self {
             Logs => ("日志筛选", "Filter logs"),
@@ -75,6 +92,7 @@ struct Options {
     delimiter: Option<u8>,
     header: bool,
     column: Option<usize>,
+    filters: std::collections::BTreeMap<usize, String>,
     sort: Option<(usize, bool)>,
 }
 impl Default for Options {
@@ -91,6 +109,7 @@ impl Default for Options {
             delimiter: None,
             header: true,
             column: None,
+            filters: Default::default(),
             sort: None,
         }
     }
@@ -205,13 +224,50 @@ pub(crate) struct State {
     error: String,
     selected: Option<usize>,
     selected_cell: usize,
+    grid_ui: cells::Grid,
+    columns: columns::Columns,
     column: Option<usize>,
     time: timestamp::State,
     scroll: Option<f32>,
     errors_only: bool,
+    highlights: highlights::Highlights,
+    export_status: String,
+    #[cfg(test)]
+    export_target: Option<PathBuf>,
+}
+
+enum Output {
+    Tab(String),
+    Export,
 }
 
 impl State {
+    fn extract_results(&self) -> Result<String, String> {
+        if self.columns.selected.is_empty() {
+            self.table.extract(self.column)
+        } else {
+            self.table
+                .extract_columns(&self.columns.selected.iter().copied().collect::<Vec<_>>())
+        }
+    }
+
+    fn export_results(&mut self, app: &LiteTextApp) -> Result<Option<PathBuf>, String> {
+        #[cfg(not(test))]
+        let target = rfd::FileDialog::new()
+            .set_file_name(if self.table.headers.is_empty() {
+                "results.txt"
+            } else {
+                "results.tsv"
+            })
+            .save_file();
+        #[cfg(test)]
+        let target = self.export_target.take();
+        let Some(path) = target else { return Ok(None) };
+        let text = self.extract_results()?;
+        crate::advanced_search::export(app, &path, &text)?;
+        Ok(Some(path))
+    }
+
     pub(crate) fn following(&self, id: u64) -> bool {
         self.open && self.source == id && self.opt.tool == Tail && self.job.is_some()
     }
@@ -227,12 +283,21 @@ impl State {
             }
     }
     fn start(&mut self, file: &LoadedFile, ctx: &egui::Context) {
+        if !self.valid(file)
+            || self.applied.as_ref().is_some_and(|old| {
+                old.delimiter != self.opt.delimiter || old.header != self.opt.header
+            })
+        {
+            self.columns = Default::default();
+        }
         self.job = None;
         self.error.clear();
+        self.export_status.clear();
         self.table = Default::default();
         self.live = Default::default();
         self.follow = true;
         self.selected = None;
+        self.grid_ui = Default::default();
         self.scroll = Some(0.0);
         self.errors_only = false;
         self.source = file.id;
@@ -303,6 +368,14 @@ impl LiteTextApp {
         {
             return;
         }
+        if tool == Csv
+            && self
+                .active()
+                .is_some_and(|file| file.table_format().is_some())
+        {
+            self.set_table_view(ctx, true);
+            return;
+        }
         let mut s = State {
             open: true,
             opt: Options {
@@ -343,28 +416,68 @@ impl LiteTextApp {
             return;
         }
         let zh = self.lang == Lang::ZhCn;
-        let mut open = true;
         let mut state = std::mem::take(&mut self.data_tools);
         state.poll();
         let mut output = None;
         let mut line = None;
-        egui::Window::new(tool.label(zh))
-            .id(egui::Id::new(("data_window", tool as u8)))
-            .open(&mut open)
-            .default_size(if tool == Time {
-                [480., 280.]
-            } else {
-                [780., 490.]
-            })
-            .min_width(360.)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                if tool == Time {
-                    state.time.show(ui, zh);
-                } else if let Some(file) = source {
-                    state.show(ui, pal, zh, file, &mut line, &mut output);
-                }
-            });
+        let size = match tool {
+            Time => [490., 390.],
+            Bookmarks => [680., 450.],
+            _ => [820., 550.],
+        };
+        let subtitle = match (tool, zh) {
+            (Time, true) => "Unix 时间戳  ·  本地时间  /  UTC".to_owned(),
+            (Time, false) => "Unix time  ·  Local time  /  UTC".to_owned(),
+            (_, _) => {
+                let kind = match (tool, zh) {
+                    (Tail, true) => "磁盘只读  ·  相对行号",
+                    (Tail, false) => "Disk  ·  Relative line numbers",
+                    (_, true) => "工作副本  ·  只读快照",
+                    (_, false) => "Working copy  ·  Read-only snapshot",
+                };
+                format!("{}  ·  {kind}", source.map_or("", |f| f.name.as_str()))
+            }
+        };
+        let exit = crate::tool_ui::Panel::new(
+            egui::Id::new(("data_window", tool as u8)),
+            tool.label(zh),
+            tool.icon(),
+            size,
+        )
+        .subtitle(&subtitle)
+        .show(ctx, pal, zh, |ui| {
+            if tool == Time {
+                state.time.show(ui, pal, zh);
+            } else if let Some(file) = source {
+                state.show(ui, pal, zh, file, &mut line, &mut output);
+            }
+        });
+        if exit.closed {
+            if exit.back {
+                use crate::text_processing::Page;
+                self.text_processing.return_to(match tool {
+                    Json | JsonLines => Page::Json,
+                    Bookmarks => Page::Selection,
+                    Logs | Tail | Csv | Time => Page::Data,
+                });
+            }
+            return;
+        }
+        if self.finish_data(ctx, &mut state, line, output) {
+            self.data_tools = state;
+        }
+    }
+
+    /// Use the same source validation, navigation and export protections in
+    /// the detached viewer and the in-tab table. False means a new tab opened.
+    fn finish_data(
+        &mut self,
+        ctx: &egui::Context,
+        state: &mut State,
+        line: Option<usize>,
+        output: Option<Output>,
+    ) -> bool {
+        let zh = self.lang == Lang::ZhCn;
         if let Some(n) = line
             && let Some(file) = self.files.iter_mut().find(|f| state.valid(f))
         {
@@ -379,19 +492,31 @@ impl LiteTextApp {
             self.reveal_tab = self.active_id;
             self.focus_editor = self.active_id;
         }
-        if let Some(text) = output {
-            self.new_document();
-            let file = self.active_mut().unwrap();
-            file.draft_text = Some(text);
-            file.sync_draft();
-            file.line_ending = file.newline_counts().preferred(file.line_ending);
-            self.focus_editor = self.active_id;
-            open = false;
+        match output {
+            Some(Output::Tab(text)) => {
+                self.new_document();
+                let file = self.active_mut().unwrap();
+                file.draft_text = Some(text);
+                file.sync_draft();
+                file.line_ending = file.newline_counts().preferred(file.line_ending);
+                self.focus_editor = self.active_id;
+                ctx.request_repaint();
+                return false;
+            }
+            Some(Output::Export) => {
+                state.export_status = match state.export_results(self) {
+                    Ok(None) => String::new(),
+                    Ok(Some(path)) => format!(
+                        "{} {}",
+                        if zh { "已导出至" } else { "Exported to" },
+                        path.display()
+                    ),
+                    Err(e) => format!("{}: {e}", if zh { "导出失败" } else { "Export failed" }),
+                };
+                ctx.request_repaint();
+            }
+            None => {}
         }
-        if open {
-            self.data_tools = state;
-        } else {
-            ctx.request_repaint();
-        }
+        true
     }
 }

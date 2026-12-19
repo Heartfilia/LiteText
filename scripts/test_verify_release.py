@@ -42,24 +42,17 @@ class VerifyReleaseTest(unittest.TestCase):
             "LiteText-v1.2.3-beta.1-windows-amd64-setup.exe", "LiteText-v1.2.3-beta.1-windows-arm64-setup.exe",
         })
 
-    def test_publication_includes_only_updater_aliases_and_exact_hashes(self):
+    def test_publication_contains_seven_versioned_packages_and_exact_hashes(self):
         originals = {p.name for p in self.verify()}
         files = prepare_publication(self.directory, self.version, self.commit)
-        aliases = {
-            "LiteText-macos-arm64.dmg": "macos-arm64.dmg",
-            "LiteText-macos-x64.dmg": "macos-amd64.dmg",
-            "LiteText-linux-x64.zip": "linux-amd64.zip",
-            "LiteText-windows-x64.exe": "windows-amd64-portable.exe",
-            "LiteText-windows-arm64.exe": "windows-arm64-portable.exe",
-        }
-        self.assertEqual({p.name for p in files}, originals | aliases.keys())
+        self.assertEqual(len(files), 7)
+        self.assertEqual({p.name for p in files}, originals)
+        self.assertEqual({p.name for p in self.directory.iterdir() if p.suffix != '.json'},
+                         originals | {'SHA256SUMS'})
         lines = (self.directory / "SHA256SUMS").read_text(encoding="ascii").splitlines()
         self.assertEqual(lines, sorted(
             (f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in files),
             key=lambda line: line.split()[1]))
-        for alias, suffix in aliases.items():
-            self.assertEqual((self.directory / alias).read_bytes(),
-                             (self.directory / f"LiteText-{self.version}-{suffix}").read_bytes())
 
     def test_unverified_legacy_assets_block_publication(self):
         (self.directory / "LiteText-windows-x64.exe").write_bytes(b"stale")

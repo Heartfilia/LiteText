@@ -14,6 +14,7 @@ pub(crate) enum Command {
     PinWindow,
     ReadOnly,
     CompareSaved,
+    LocalHistory,
     SelectionTab,
     AutoPairs,
     Bookmark,
@@ -25,10 +26,11 @@ pub(crate) enum Command {
 use Command::*;
 #[cfg(test)]
 mod tests;
-pub(crate) const COMMANDS: [Command; 9] = [
+pub(crate) const COMMANDS: [Command; 10] = [
     PinWindow,
     ReadOnly,
     CompareSaved,
+    LocalHistory,
     SelectionTab,
     AutoPairs,
     Bookmark,
@@ -43,6 +45,7 @@ impl Command {
             PinWindow => ("窗口置顶", "Always on top"),
             ReadOnly => ("只读模式", "Read-only mode"),
             CompareSaved => ("与上次保存版本对比", "Compare with last saved"),
+            LocalHistory => ("本地历史版本", "Local history"),
             SelectionTab => ("选区新建标签", "New tab from selection"),
             AutoPairs => ("自动配对括号和引号", "Auto-pair brackets and quotes"),
             Bookmark => ("切换行书签", "Toggle line bookmark"),
@@ -57,7 +60,7 @@ impl Command {
         match self {
             PinWindow => true,
             ReadOnly => !file.is_binary && file.draft_text.is_some(),
-            CompareSaved => file.draft_text.is_some() && !file.path.as_os_str().is_empty(),
+            CompareSaved | LocalHistory => file.draft_text.is_some() && !file.path.as_os_str().is_empty(),
             SelectionTab => {
                 multi_edit::available(file)
                     && !multi_edit::active(file)
@@ -102,6 +105,7 @@ impl LiteTextApp {
             }
             AutoPairs => file.editor_state.no_pairs ^= true,
             CompareSaved => self.compare_saved(ctx, id),
+            LocalHistory => self.open_local_history(Some(id)),
             SelectionTab => {
                 let text = file.draft_text.as_deref().unwrap();
                 let range = line_commands::selected_bytes(file, text);
@@ -168,6 +172,7 @@ impl LiteTextApp {
         };
         row(ui, ReadOnly, file.editor_state.read_only);
         row(ui, CompareSaved, false);
+        row(ui, LocalHistory, false);
         row(ui, SelectionTab, false);
         ui.menu_button(
             if zh {

@@ -5,8 +5,8 @@
 - `cargo run`、普通 `cargo build --release` 均显示 **dev**，不读取 Cargo 包版本或任意本地 Git tag。
 - 发布通过 `LITETEXT_VERSION` 注入 tag（例如 `v1.2.3`），构建时验证 SemVer。
 - 版本 tag 由维护者手动创建和推送，助手不代建、不移动既有 tag。推送 `v*` tag 触发 `.github/workflows/release.yml`；普通 main 推送不发布。每个平台先测试、Clippy，再构建；全部成功才发布 GitHub Release。
-- 七份主包统一使用完整 tag（如 `v0.4.0-beta.3`）：`LiteText-<tag>-macos-<arch>.dmg`、`LiteText-<tag>-windows-<arch>-setup.exe`、`LiteText-<tag>-windows-<arch>-portable.exe` 和 `LiteText-<tag>-linux-amd64.zip`。`<arch>` 为 `amd64` 或 `arm64`，对应 Rust 的 `x86_64` 或 `aarch64`。Windows 安装包内的编辑器与便携版字节一致，应用内更新下载后者，不执行 Setup。
-- 过渡期：各构建任务只上传主包与内部 `build-info-*.json`。发布任务执行 `scripts/verify_release.py --prepare-publication --version <tag> --commit <sha>`，先校验五平台的目标、版本、提交和七份文件的哈希，再复制五份旧更新器需要的附件：`LiteText-macos-{x64,arm64}.dmg`、`LiteText-windows-{x64,arm64}.exe`、`LiteText-linux-x64.zip`。核验副本后生成覆盖全部 12 个文件的 `SHA256SUMS`。Release 共 13 个项目附件，不公开 build-info。停止提供副本前须确认旧客户端升级路径。
+- 七份主包统一使用完整 tag（如 `v0.5.0`）：`LiteText-<tag>-macos-<arch>.dmg`、`LiteText-<tag>-windows-<arch>-setup.exe`、`LiteText-<tag>-windows-<arch>-portable.exe` 和 `LiteText-<tag>-linux-amd64.zip`。`<arch>` 为 `amd64` 或 `arm64`，对应 Rust 的 `x86_64` 或 `aarch64`。Windows 安装包内的编辑器与便携版字节一致，应用内更新下载后者，不执行 Setup。
+- v0.5.0 起：构建任务上传主包与内部 `build-info-*.json`。发布任务执行 `scripts/verify_release.py --prepare-publication --version <tag> --commit <sha>`，校验五平台的目标、版本、提交和七份文件的哈希，生成七条记录的 `SHA256SUMS`。Release 共八个项目附件，旧名称的多余文件会使验证失败。保留 v0.4.0 的原始附件作为旧客户端升级入口。
 - 发布说明：随待发布提交准备 `docs/releases/<完整 tag>.md`，如 [v0.4.0](releases/v0.4.0.md)。按用户视角写清相对上一稳定版的变化、附件选择、升级和限制。工作流仅使用精确匹配的非空文件，并保留 GitHub 自动变更记录；不存在对应说明的 beta／rc 等版本仍只生成自动记录。推 tag 前核对所有陈述与实际候选版本一致。
 - macOS 分别在 `macos-15`（`aarch64-apple-darwin`）和 `macos-15-intel`（`x86_64-apple-darwin`）上原生测试和打包，应用内更新按运行程序的架构选择 DMG。[GitHub 公告](https://github.com/actions/runner-images/issues/13045) 预计 Intel 托管镜像提供至 2027 年 8 月，届时需迁移构建和测试环境。
 - Windows 构建由 `build.rs` 使用 winresource 将 `assets/app-icon.ico` 的多尺寸图像嵌入 EXE（资源管理器图标），不是仅设置运行时窗口图标；Windows 测试检查图标组与图像资源。macOS DMG 根目录附 `安装后打开失败查看.txt`，不自动执行隔离标记移除命令。
@@ -75,7 +75,9 @@ python3 scripts/smoke_binary.py --binary target/debug/litetext --output /tmp/lit
 
 ## 发布验收建议
 
-### v0.4.0 实机检查表
+### v0.5.0 实机检查表
+
+优先验证 v0.4.0 → v0.5.0 的版本化包名及校验清单，再验证早期版本经 v0.4.0 中转的升级路径。若旧客户端的更新订阅已不含中转版本，请手动安装。
 
 每行都在独立测试账户或隔离测试机执行，不替换日常使用的程序。只测过编译、CI 冒烟、模拟助手或本地事务时仍填「待测」。每格通过或失败后附记录链接，包含日期、系统版本与架构、安装位置、起止 tag 与提交、预期和实际、脱敏日志或截图、问题编号。
 

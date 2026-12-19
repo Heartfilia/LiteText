@@ -436,7 +436,7 @@ impl crate::LiteTextApp {
     pub(crate) fn request_window_close(&mut self, ctx: &eframe::egui::Context) {
         self.finish_restore();
         use eframe::egui::ViewportCommand;
-        if self.save_failure.is_some() || self.reload_blocks_ui() {
+        if self.save_failure.is_some() || self.reload_blocks_ui() || !self.finish_table_cell(ctx, true) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             return;
         }

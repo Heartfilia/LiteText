@@ -20,6 +20,7 @@ serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_json_path = "0.7.2"
 csv = "1.4"
 same-file = "1"
+walkdir = "2.5"
 ab_glyph = "0.2.32"
 tempfile = "3.27"
 encoding_rs = "0.8"

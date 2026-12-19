@@ -312,11 +312,17 @@ impl Scan {
                             .encode(&inserted)
                             .map_err(|e| e.to_string())?;
                     }
-                    let prepared = if target.large
-                        || source
-                            .len()
-                            .max(source.len() - range.len() + inserted.len())
-                            >= crate::large_editor::THRESHOLD
+                    // A small selection on an already indexed file can use
+                    // the incremental editor instead of rebuilding its index.
+                    let local = target.large
+                        && self.options.scope == Scope::Selection
+                        && range.len().max(inserted.len()) < crate::large_editor::THRESHOLD;
+                    let prepared = if !local
+                        && (target.large
+                            || source
+                                .len()
+                                .max(source.len() - range.len() + inserted.len())
+                                >= crate::large_editor::THRESHOLD)
                     {
                         let cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(
                             source[..range.start].chars().count(),

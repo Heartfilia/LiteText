@@ -344,11 +344,11 @@ fn massive_depth_fold_keeps_compact_gutter_real_scroll_range_and_line_one_at_top
                 let (gutter, size) = content_geometry(&ctx, id);
                 assert!(offset.y < 1.0);
                 assert_eq!(gutter.width(), initial_gutter.width());
-                let one = output
+                let (one, row_height) = output
                     .shapes
                     .iter()
                     .find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.text() == "1" => Some(t.pos),
+                        egui::Shape::Text(t) if t.galley.text() == "1" => Some((t.pos, t.galley.rows[0].rect.height())),
                         _ => None,
                     })
                     .unwrap();
@@ -370,7 +370,7 @@ fn massive_depth_fold_keeps_compact_gutter_real_scroll_range_and_line_one_at_top
                 );
                 assert!(
                     size.y
-                        <= (24.0 + (siblings + 4) as f32 * 26.0 + viewport.height() * 0.5)
+                        <= (24.0 + (siblings + 4) as f32 * row_height + viewport.height() * 0.5)
                             .max(viewport.height() + 4.0),
                     "scroll extent includes hidden rows: large={large} wrap={wrap} siblings={siblings} {size:?}"
                 );

@@ -1,7 +1,7 @@
 //! Lossless JSON whitespace formatting and display-only, logical-line folding.
+use crate::{Lang, LiteTextApp};
 #[cfg(test)]
 use crate::{ViewMode, text_tools};
-use crate::{Lang, LiteTextApp};
 use eframe::egui;
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -20,7 +20,10 @@ pub(crate) fn format_json(input: &str) -> Result<String, serde_json::Error> {
     format_json_with_eol(input, newline)
 }
 
-pub(crate) fn format_json_with_eol(input: &str, newline: &str) -> Result<String, serde_json::Error> {
+pub(crate) fn format_json_with_eol(
+    input: &str,
+    newline: &str,
+) -> Result<String, serde_json::Error> {
     let source = validate_json(input)?;
     let mut tokens = crate::json_tools::tokens(source).peekable();
     let mut output = String::with_capacity(source.len());
@@ -28,7 +31,9 @@ pub(crate) fn format_json_with_eol(input: &str, newline: &str) -> Result<String,
     let line = |out: &mut String, depth: usize| -> Result<(), serde_json::Error> {
         // A small but deeply nested array can otherwise grow quadratically.
         if out.len().saturating_add(depth.saturating_mul(2)) > 128 * 1024 * 1024 {
-            return Err(serde::ser::Error::custom("JSON 格式化结果超过 128 MiB / Formatted JSON exceeds 128 MiB"));
+            return Err(serde::ser::Error::custom(
+                "JSON 格式化结果超过 128 MiB / Formatted JSON exceeds 128 MiB",
+            ));
         }
         out.push_str(newline);
         for _ in 0..depth {
@@ -73,29 +78,28 @@ pub(crate) fn format_json_with_eol(input: &str, newline: &str) -> Result<String,
 }
 
 impl LiteTextApp {
-    pub(crate) fn plugin_error_window(&mut self, ctx: &egui::Context) {
-        crate::json_tools::show_feedback(ctx, self.active_id);
+    pub(crate) fn plugin_error_window(&mut self, ctx: &egui::Context, pal: &crate::Palette) {
+        crate::json_tools::show_feedback(ctx, self.active_id, pal);
         let Some(error) = self.plugin_error.clone() else {
             return;
         };
-        let mut open = true;
-        egui::Window::new(if self.lang == Lang::ZhCn {
-            "文本工具"
-        } else {
-            "Text tools"
-        })
-        .id(egui::Id::new("plugin_error"))
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.label(error);
-            if ui.button(crate::tr(self.lang).done).clicked() {
+        let zh = self.lang == Lang::ZhCn;
+        let exit = crate::tool_ui::Panel::new(
+            egui::Id::new("plugin_error"),
+            if zh { "文本工具" } else { "Text tools" },
+            crate::tool_ui::Icon::Alert,
+            [450., 170.],
+        )
+        .standalone()
+        .show(ctx, pal, zh, |ui| {
+            ui.add(egui::Label::new(error).wrap().selectable(true));
+            ui.add_space(6.);
+            if crate::tool_ui::primary(ui, pal, true, crate::tr(self.lang).done).clicked() {
                 self.plugin_error = None;
             }
         });
-        if !open || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        if exit.closed || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             self.plugin_error = None;
         }
     }
@@ -991,22 +995,24 @@ mod tests {
                 Some("{\n  \"ok\": [\n    1,\n    2\n  ]\n}")
             );
             assert!(app.active().unwrap().editor_state.folds.enabled);
-            let _ = ctx.run(raw(vec![]), |ctx| {
+            let mut available = 0.;
+            let labels = ["a", "Longest menu label"];
+            let output = ctx.run(raw(vec![]), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let labels = ["a", "Longest menu label"];
                     let width = crate::app_menu_width(ui, &labels, &DARK);
-                    let longest = ui
-                        .painter()
-                        .layout_no_wrap(
-                            labels[1].to_owned(),
-                            egui::FontId::proportional(13.0),
-                            DARK.text_main,
-                        )
-                        .size()
-                        .x;
-                    assert_eq!(width, longest + 2.0 * crate::app_menu_padding(ui, &DARK));
+                    // The central panel itself has a viewport-sized minimum.
+                    // Constrain a child to the width the actual popup gets.
+                    ui.allocate_ui(egui::vec2(width, 28.), |ui| {
+                        let row = crate::app_menu_row(ui, labels[1], false, &DARK);
+                        available = row.rect.width() - 2.0 * crate::app_menu_padding(ui, &DARK);
+                    });
                 });
             });
+            let painted = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == labels[1] => Some(t.galley.size().x),
+                _ => None,
+            }).expect("the longest menu item should fit without being elided");
+            assert!((painted - available).abs() < 0.1, "painted {painted}, available {available}");
         }
     }
 }

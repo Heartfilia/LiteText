@@ -23,6 +23,7 @@ pub(crate) const ACTIONS: [Action; 6] = [
 
 pub(crate) fn available(file: &LoadedFile) -> bool {
     file.view == ViewMode::Text
+        && !file.in_table()
         && !file.is_binary
         && file.draft_text.is_some()
         && (file.editor_state.large.active
@@ -49,23 +50,6 @@ pub(crate) fn active(file: &LoadedFile) -> bool {
 }
 
 impl LiteTextApp {
-    pub(crate) fn multi_edit_menu(&mut self, ui: &mut egui::Ui) {
-        let enabled = self.active().is_some_and(|f| available(f) && !f.editor_state.read_only);
-        for action in ACTIONS {
-            if action == MoveLineUp {
-                ui.separator();
-            }
-            let mut button = egui::Button::new(action.label(self.lang));
-            if let Some(binding) = self.shortcut_keys.binding(action) {
-                button = button.shortcut_text(ui.ctx().format_shortcut(&binding));
-            }
-            if ui.add_enabled(enabled, button).clicked() {
-                ui.close_menu();
-                self.run_multi_edit(ui.ctx(), action);
-            }
-        }
-    }
-
     pub(crate) fn run_multi_edit(&mut self, ctx: &egui::Context, action: Action) {
         let Some(file) = self.active_mut().filter(|f| available(f)) else {
             return;

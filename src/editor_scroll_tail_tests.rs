@@ -16,7 +16,7 @@ fn draw(ctx: &egui::Context, text: &mut String, state: &mut EditorState, split: 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    row = row_height(ui, &state.font());
+                    row = crate::typography::Spacing::current(ctx).metrics(ui, &state.font()).height;
                     if split {
                         show_synced(
                             ui,

@@ -4,9 +4,8 @@ import argparse
 import hashlib
 import json
 import pathlib
-import shutil
 
-from release_names import compatibility_name, installer_name, package_name
+from release_names import installer_name, package_name
 
 
 EXPECTED_PLATFORMS = {
@@ -60,18 +59,10 @@ def verify_release(directory, version, commit):
 
 
 def prepare_publication(directory, version, commit):
-    """Only the publish job creates compatibility copies from verified inputs."""
+    """The v0.4.0 release remains the bridge for old, unversioned downloads."""
     directory = pathlib.Path(directory)
     artifacts = verify_release(directory, version, commit)
     hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}
-    for os_name, arch in EXPECTED_PLATFORMS:
-        source = directory / package_name(version, os_name, arch)
-        copy = directory / compatibility_name(os_name, arch)
-        shutil.copyfile(source, copy)
-        hashes[copy.name] = hashlib.sha256(copy.read_bytes()).hexdigest()
-        if hashes[copy.name] != hashes[source.name]:
-            raise ValueError(f"{copy.name}: compatibility copy mismatch")
-        artifacts.append(copy)
     (directory / "SHA256SUMS").write_bytes(
         "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)).encode("ascii")
     )

@@ -104,7 +104,7 @@ pub(crate) fn convert(text: &str, action: Action) -> Result<String, String> {
 
 /// CJK script letters (Han, kana, Hangul) whose boundary with an ASCII
 /// alphanumeric run gets a spacing space. Punctuation and symbols are excluded.
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(c,
         '\u{1100}'..='\u{11FF}'   // Hangul Jamo
         | '\u{3040}'..='\u{309F}' // Hiragana
@@ -220,7 +220,7 @@ impl crate::LiteTextApp {
         let input = &text[range.clone()];
         match convert(input, action) {
             Ok(result) if result != input => {
-                crate::line_commands::commit_edits(file, ctx, vec![(range, result)], None);
+                crate::text_processing::replace_in_place(file, ctx, range, result);
                 if action == Action::UrlParse && whole_document {
                     file.language_override = Some("JSON".into());
                     file.editor_state.folds.enabled = true;

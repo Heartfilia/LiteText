@@ -72,7 +72,8 @@ impl LiteTextApp {
             let file = self.files.iter().find(|f| f.id == id);
             let pinned = file.is_some_and(|f| f.pinned);
             let title = self.tab_title(id);
-            let text = ctx.fonts(|fonts| fonts.layout_no_wrap(title,egui::FontId::proportional(13.0),pal.text_main).size().x);
+            let job = self.text_spacing.caption(&title, egui::FontId::proportional(13.0), pal.text_main);
+            let text = ctx.fonts(|fonts| fonts.layout_job(job).size().x);
             let icon = if file.is_some_and(|f| f.editor_state.split.is_some()) { 22.0 } else { 0.0 };
             (text + icon + if !pinned && self.tab_close_mode.allows_button() {40.0} else {20.0}).clamp(if pinned {65.0} else {100.0},240.0)
         }).collect();

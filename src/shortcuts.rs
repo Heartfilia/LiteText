@@ -53,6 +53,8 @@ pub(crate) enum Action {
     NextBookmark,
     NavigateBack,
     NavigateForward,
+    FolderSearch,
+    SaveAll,
 }
 
 pub(crate) const ACTIONS: &[Action] = &[
@@ -103,6 +105,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     Action::NextBookmark,
     Action::NavigateBack,
     Action::NavigateForward,
+    Action::FolderSearch,
+    Action::SaveAll,
 ];
 
 impl Action {
@@ -120,6 +124,7 @@ impl Action {
             Open => (command, Key::O),
             Save => (command, Key::S),
             SaveAs => (shift, Key::S),
+            SaveAll => (tool, Key::S),
             Close => (command, Key::W),
             ReopenClosed => (shift, Key::T),
             Settings => (command, Key::Comma),
@@ -142,6 +147,7 @@ impl Action {
             DuplicateLineUp => (Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp),
             DuplicateLineDown => (Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown),
             Find => (command, Key::F),
+            FolderSearch => (shift, Key::F),
             GoToLine => (command, Key::G),
             FocusReplace => (tool, Key::F),
             NextMatch => (Modifiers::NONE, Key::F3),
@@ -172,12 +178,12 @@ impl Action {
     fn group(self) -> usize {
         use Action::*;
         match self {
-            New | Open | Save | SaveAs | Close | NextTab | PreviousTab | ReopenClosed
+            New | Open | Save | SaveAs | SaveAll | Close | NextTab | PreviousTab | ReopenClosed
             | Settings | ZoomIn | ZoomOut => 0,
             Undo | Redo | Cut | Copy | Paste | SelectAll | DeleteLine | Comment
             | SelectNextOccurrence | SelectAllOccurrences | MoveLineUp | MoveLineDown
             | DuplicateLineUp | DuplicateLineDown => 1,
-            Find | FocusReplace | NextMatch | PreviousMatch | Replace | ReplaceAll | Count
+            Find | FolderSearch | FocusReplace | NextMatch | PreviousMatch | Replace | ReplaceAll | Count
             | GoToLine | ToggleBookmark | PreviousBookmark | NextBookmark => 2,
             HexCase | DimZeros | Ascii | Invisible => 3,
             Palette | NavigateBack | NavigateForward => 0,
@@ -194,10 +200,12 @@ impl Action {
             PreviousBookmark => crate::editing::Command::Previous.label(zh),
             NextBookmark => crate::editing::Command::Next.label(zh),
             NavigateBack | NavigateForward => crate::navigation::label(zh, self == NavigateForward),
+            FolderSearch => if zh { "文件夹搜索" } else { "Find in folder" },
             New => t.new_file,
             Open => t.open_file,
             Save => t.save,
             SaveAs => t.save_as,
+            SaveAll => if zh { "全部保存" } else { "Save all" },
             Close => t.close,
             ReopenClosed => {
                 if zh {
@@ -383,7 +391,7 @@ fn load_overrides<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Overrides, 
     let mut overrides = Overrides::deserialize(de)?;
     // Older preferences may already use a newly introduced default. Leave its
     // original owner alone and show the new action as unbound in settings.
-    for action in [Action::SaveAs, Action::GoToLine].into_iter().chain(crate::multi_edit::ACTIONS) {
+    for action in [Action::SaveAs, Action::SaveAll, Action::GoToLine, Action::FolderSearch].into_iter().chain(crate::multi_edit::ACTIONS) {
         if !overrides.contains_key(&action)
             && overrides
                 .values()
@@ -719,6 +727,7 @@ impl LiteTextApp {
             && file.view == ViewMode::Text
             && file.draft_text.is_some()
         {
+            file.leave_table();
             crate::text_tools::focus_jump_line(file, ctx);
             self.focus_editor = None;
         }
@@ -727,7 +736,7 @@ impl LiteTextApp {
     /// Never apply a deferred shortcut to another tab or over a new dialog.
     pub(crate) fn finish_shortcut_save(&mut self, ctx: &egui::Context, save: Option<SaveRequest>) {
         let Some(save) = save else { return };
-        if self.active_id != Some(save.id) || self.shortcuts_blocked() {
+        if self.active_id != Some(save.id) || self.shortcuts_blocked() || !self.finish_table_cell(ctx, true) {
             return;
         }
         if save.save_as {
@@ -758,9 +767,12 @@ impl LiteTextApp {
         if self.shortcuts_blocked() {
             return None;
         }
+        if !self.finish_table_cell(ctx, false) {
+            return None;
+        }
         if self
             .active()
-            .is_some_and(|file| file.editor_state.block.is_some() || file.editor_state.caret_active)
+            .is_some_and(|file| !file.in_table() && (file.editor_state.block.is_some() || file.editor_state.caret_active))
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             if let Some(file) = self.active_mut() {
@@ -772,7 +784,7 @@ impl LiteTextApp {
             return None;
         }
         if self.active().is_some_and(|file| {
-            file.editor_state.tools.pen.is_some() || file.editor_state.tools.pen_menu
+            !file.in_table() && (file.editor_state.tools.pen.is_some() || file.editor_state.tools.pen_menu)
         }) && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             if let Some(file) = self.active_mut() {
@@ -783,6 +795,9 @@ impl LiteTextApp {
         }
         let mut save = None;
         for &action in ACTIONS {
+            if action == Action::NextBookmark && self.active().is_some_and(|file| file.in_table()) {
+                continue; // F2 belongs to the selected cell.
+            }
             // These remain owned by the focused TextEdit, including settings inputs.
             if action.native_edit() || action.group() == 4 {
                 continue;
@@ -791,7 +806,7 @@ impl LiteTextApp {
                 .active()
                 .is_some_and(|f| f.view == ViewMode::Text && f.draft_text.is_some());
             let hex = self.active().is_some_and(|f| f.view == ViewMode::Hex);
-            if (action.group() == 2 || matches!(action, Action::DeleteLine | Action::Comment))
+            if (action.group() == 2 && action != Action::FolderSearch || matches!(action, Action::DeleteLine | Action::Comment))
                 && !text
             {
                 continue;
@@ -800,7 +815,7 @@ impl LiteTextApp {
                 continue;
             }
             if matches!(action, Action::DeleteLine | Action::Comment)
-                && (composing || ctx.memory(|m| m.any_popup_open())
+                && (composing || self.active().is_some_and(|f| f.in_table()) || ctx.memory(|m| m.any_popup_open())
                     || !self.active().is_some_and(|file| {
                         crate::multi_edit::focused(file, ctx)
                             || (file.editor_state.selection.is_some()
@@ -818,7 +833,7 @@ impl LiteTextApp {
                 }
                 continue;
             }
-            if matches!(action, Action::GoToLine | Action::SaveAs | Action::PreviousBookmark
+            if matches!(action, Action::GoToLine | Action::FolderSearch | Action::SaveAs | Action::SaveAll | Action::PreviousBookmark
                 | Action::NextBookmark | Action::ToggleBookmark | Action::NavigateBack | Action::NavigateForward)
                 && (composing || ctx.memory(|m| m.any_popup_open()))
             {
@@ -827,6 +842,12 @@ impl LiteTextApp {
             if !take_binding(ctx, self.shortcut_keys.binding(action)) {
                 continue;
             }
+            // Save runs after TextEdit so keystrokes arriving with the shortcut are included.
+            if !matches!(action, Action::Save | Action::SaveAs | Action::SaveAll)
+                && !self.finish_table_cell(ctx, true)
+            {
+                return None;
+            }
             use Action::*;
             match action {
                 ZoomIn => self.zoom_workspace(1.0, ctx),
@@ -834,6 +855,7 @@ impl LiteTextApp {
                 New => self.new_document(),
                 ReopenClosed => self.reopen_closed_tab(),
                 Open => self.open_dialog(),
+                SaveAll => self.request_save_all(),
                 Save | SaveAs => {
                     save = self.active_id.map(|id| SaveRequest {
                         id,
@@ -841,6 +863,7 @@ impl LiteTextApp {
                     });
                 }
                 GoToLine => self.go_to_line(ctx),
+                FolderSearch => self.open_folder_search(),
                 NavigateBack | NavigateForward => self.navigate(ctx, action == NavigateForward),
                 ToggleBookmark | PreviousBookmark | NextBookmark => {
                     let cmd = match action {
@@ -889,6 +912,7 @@ impl LiteTextApp {
                     if let Some(file) = self.active_mut() {
                         match action {
                             Find | FocusReplace => {
+                                file.leave_table();
                                 if action == Find
                                     && !file.editor_state.tools.find_open
                                     && let Some(cursor) = file.editor_state.cursor
@@ -916,7 +940,15 @@ impl LiteTextApp {
                                 file.editor_state.tools.focus_find = Some(action == FocusReplace);
                             }
                             NextMatch | PreviousMatch | Replace | ReplaceAll | Count => {
+                                let preview = file.in_table();
+                                file.leave_table();
                                 file.editor_state.tools.find_open = true;
+                                if preview && matches!(action, Replace | ReplaceAll) {
+                                    file.editor_state.tools.focus_find = Some(true);
+                                    file.editor_state.tools.pending_action = None;
+                                    ctx.request_repaint();
+                                    continue;
+                                }
                                 file.editor_state.tools.pending_action = Some(match action {
                                     PreviousMatch => 1,
                                     NextMatch => 2,
@@ -937,6 +969,9 @@ impl LiteTextApp {
         }
         if !self.shortcuts_blocked() {
             self.remap_edit_keys(ctx);
+            if self.active().is_some_and(|f| f.in_table()) {
+                return save;
+            }
             let mode = self.tab_mode;
             if let Some(file) = self.active_mut().filter(|f| !f.editor_state.read_only && !f.editor_state.multi.active()) {
                 crate::indentation::handle_tab(file, ctx, mode);

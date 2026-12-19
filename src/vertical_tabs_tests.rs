@@ -91,7 +91,7 @@ fn vertical_toolbar_moves_to_left_and_all_submenus_open_right() {
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("toolbar_menu_rect")))
             .unwrap();
         let id = app.active_id.unwrap();
-        let tools: Vec<_> = [3, 2, 1, 0]
+        let tools: Vec<_> = [3, 2, 1, 11, 12, 0]
             .into_iter()
             .map(|action| {
                 ctx.data(|d| {
@@ -104,12 +104,12 @@ fn vertical_toolbar_moves_to_left_and_all_submenus_open_right() {
             tools
                 .windows(2)
                 .all(|pair| pair[0].right() <= pair[1].left()),
-            "wrap/whitespace/pen/find must keep their left-to-right order"
+            "wrap/whitespace/pen/matches/guides/find must keep their left-to-right order"
         );
         if vertical {
             assert!(menu.right() < tools[0].left());
         } else {
-            assert!(tools[3].right() < menu.left());
+            assert!(tools[5].right() < menu.left());
         }
         if vertical {
             assert!(menu.left() < 30.0, "{menu:?}");

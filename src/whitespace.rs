@@ -168,7 +168,7 @@ fn edits(text: &str, action: Action, width: usize) -> Vec<(Range<usize>, String)
 }
 
 pub(crate) fn apply(file: &mut LoadedFile, ctx: &egui::Context, action: Action, mode: TabMode) {
-    if file.view != crate::ViewMode::Text || file.is_binary {
+    if file.view != crate::ViewMode::Text || file.is_binary || file.in_table() {
         return;
     }
     let Some(text) = file.draft_text.as_deref() else {

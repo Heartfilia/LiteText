@@ -448,6 +448,10 @@ fn new_defaults_respect_legacy_owners_and_can_be_remapped_or_cleared() {
         .insert(Action::Find, Some(Action::GoToLine.binding()));
     map.overrides
         .insert(Action::New, Some(Action::SelectNextOccurrence.binding()));
+    map.overrides
+        .insert(Action::Open, Some(Action::FolderSearch.binding()));
+    map.overrides
+        .insert(Action::Close, Some(Action::SaveAll.binding()));
     let roundtrip = |map: &Keymap| {
         serde_json::from_str::<Keymap>(&serde_json::to_string(map).unwrap()).unwrap()
     };
@@ -467,6 +471,8 @@ fn new_defaults_respect_legacy_owners_and_can_be_remapped_or_cleared() {
         (Action::SaveAs, Action::Save),
         (Action::GoToLine, Action::Find),
         (Action::SelectNextOccurrence, Action::New),
+        (Action::FolderSearch, Action::Open),
+        (Action::SaveAll, Action::Close),
     ] {
         assert!(app.shortcut_keys.binding(action).is_none());
         assert_eq!(app.shortcut_keys.set(action, action.binding()), Err(owner));
@@ -642,6 +648,41 @@ fn go_to_line_focuses_and_selects_the_number_in_source_large_and_markdown_views(
         assert_eq!(file.editor_state.cursor_line, 2, "{mode:?} large={large}");
         assert_eq!(file.draft_text.as_deref(), Some(text.as_str()));
     }
+}
+
+#[test]
+fn save_all_includes_editor_input_and_cancels_at_an_untitled_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.txt");
+    let last = dir.path().join("last.txt");
+    std::fs::write(&first, "").unwrap();
+    std::fs::write(&last, "original").unwrap();
+    let mut app = LiteTextApp {
+        recovery_path_override: Some(dir.path().join("session.json")),
+        save_as_target_override: Some(None),
+        ..Default::default()
+    };
+    app.open_paths(vec![first.clone()]);
+    app.new_document();
+    app.open_paths(vec![last.clone()]);
+    for f in &mut app.files[1..] {
+        f.draft_text = Some("pending".into());
+        f.sync_draft();
+    }
+    app.active_id = Some(app.files[0].id);
+    app.focus_editor = app.active_id;
+    let ctx = egui::Context::default();
+    editor_frame(&ctx, &mut app, vec![]);
+    editor_frame(&ctx, &mut app, vec![egui::Event::Text("just typed".into()), key(Action::SaveAll)]);
+    assert!(app.save_all.running());
+    for _ in 0..3 {
+        let _ = ctx.run(input(vec![]), |ctx| app.save_all_tick(ctx, &crate::DARK));
+    }
+    assert!(!app.save_all.running());
+    assert!(app.save_as_target_override.is_none());
+    assert_eq!(std::fs::read_to_string(first).unwrap(), "just typed");
+    assert_eq!(std::fs::read_to_string(last).unwrap(), "original");
+    assert!(app.files[1..].iter().all(|file| file.has_unsaved_changes()));
 }
 
 #[test]

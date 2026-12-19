@@ -284,6 +284,8 @@ pub(crate) fn reveal_cursor(
 
 #[derive(Clone, Default)]
 pub(crate) struct EditorState {
+    /// Per-tab presentation only. Parsed rows and workers live in the active window.
+    pub(crate) table_view: Option<Box<crate::data_tools::TableView>>,
     pub(crate) read_only: bool,
     pub(crate) no_pairs: bool,
     pub(crate) split: Option<Box<crate::split::Split>>,
@@ -346,10 +348,27 @@ impl EditorState {
     }
 }
 
-/// Match epaint's per-row physical-pixel rounding, not the raw font metric.
-pub(crate) fn row_height(ui: &egui::Ui, font: &FontId) -> f32 {
-    let ppp = ui.ctx().pixels_per_point();
+/// Native metrics for HEX and Markdown's independently measured split rows.
+pub(crate) fn native_row_height(ui: &egui::Ui, font: &FontId) -> f32 {
+    let ppp = ui.pixels_per_point();
     (ui.fonts(|f| f.row_height(font)) * ppp).round() / ppp
+}
+
+/// epaint places the extra leading below the glyphs. Give line numbers the
+/// same line box as the text, rather than centering a shorter box inside it.
+pub(crate) fn paint_line_number(
+    painter: &egui::Painter,
+    right_center: egui::Pos2,
+    number: usize,
+    font: &FontId,
+    color: egui::Color32,
+    height: Option<f32>,
+) {
+    let mut job = egui::text::LayoutJob::simple_singleline(number.to_string(), font.clone(), color);
+    job.sections[0].format.line_height = height;
+    let galley = painter.layout_job(job);
+    let pos = right_center - egui::vec2(galley.size().x, galley.size().y * 0.5);
+    painter.galley(pos, galley, color);
 }
 
 /// Compact line actions, independent of document zoom and editor row spacing.
@@ -667,6 +686,7 @@ fn show_impl(
     let fold_w = folds.width();
     scroll_style(ui, pal);
     let font = state.font();
+    let metrics = crate::typography::Spacing::current(ui.ctx()).metrics(ui, &font);
     let gutter_font = state.gutter_font();
     let tools = state.tools.clone();
     if let Some(render) = &tools.workspace {
@@ -750,6 +770,8 @@ fn show_impl(
                 );
                 if let Some((heights, fonts)) = line_layout {
                     apply_line_heights(&mut job, heights, fonts);
+                } else {
+                    metrics.apply(&mut job);
                 }
                 folds.layout(ui.painter().layout_job(job), 0)
             };
@@ -773,6 +795,7 @@ fn show_impl(
                 egui::pos2(gutter.right() + 1.0, viewport_clip.top()), viewport_clip.max);
             let rule_painter = ui.painter().with_clip_rect(rule_viewport);
             let rule_slot = crate::notebook::slot(&rule_painter, tools.workspace.as_ref());
+            let guides = crate::text_tools::indent_guides::reserve(&rule_painter, &tools, pal);
             let editor_output =
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(editor_rect), |ui| {
                     // Keep the gutter frozen during horizontal scrolling.
@@ -819,6 +842,9 @@ fn show_impl(
             if state.minimap_enabled { minimap_galley = Some(output.galley.clone()); }
             crate::notebook::paint_rows(&rule_painter, rule_slot, tools.workspace.as_ref(),
                 &output.galley, output.galley_pos, rule_viewport);
+            if let Some(guides) = guides {
+                guides.paint(&output, text, false);
+            }
             // egui collapses a text selection on any pointer press, including
             // the secondary click that opens the context menu. When the user
             // right-clicks inside the selection, restore it so the highlight
@@ -1048,7 +1074,7 @@ fn show_impl(
             }
 
             let painter = ui.painter().with_clip_rect(gutter_clip);
-            let line_box = row_height(ui, &font);
+            let line_box = native_row_height(ui, &font);
             let top_aligned = line_layout.is_some();
             let mut starts = std::iter::once(0).chain(text.match_indices('\n').map(|(p,_)|p+1)).peekable();
             for (row_index, row) in output.galley.rows.iter().enumerate() {
@@ -1093,7 +1119,8 @@ fn show_impl(
                     if let Some(bytes) = line_range {
                         crate::editing::bookmark_row(&mut state.tools.bookmarks, bytes, bookmark && pointer_line == Some(line), &painter, row_rect, pal.accent);
                     }
-                    painter.text(
+                    paint_line_number(
+                        &painter,
                         egui::pos2(
                             number_gutter.right() - GUTTER_NUMBER_GAP,
                             gutter_number_center(
@@ -1108,14 +1135,14 @@ fn show_impl(
                                 top_aligned,
                             ),
                         ),
-                        egui::Align2::RIGHT_CENTER,
-                        (line + 1).to_string(),
-                        gutter_font.clone(),
+                        line + 1,
+                        &gutter_font,
                         if selected || modified {
                             pal.accent
                         } else {
                             colors.map_or(pal.text_faint, |c| c.gutter)
                         },
+                        (!top_aligned).then_some(metrics.height),
                     );
                 }
             }
@@ -2241,7 +2268,7 @@ mod tests {
                                 let mut scroll =
                                     egui::scroll_area::State::load(ctx, id).unwrap_or_default();
                                 scroll.offset.y =
-                                    row_height(ui, &self.state.font()) * 1000.0 * fraction;
+                                    crate::typography::Spacing::current(ctx).metrics(ui, &self.state.font()).height * 1000.0 * fraction;
                                 scroll.store(ctx, id);
                             }
                             show(
@@ -2348,6 +2375,52 @@ mod tests {
         h.button(at(8), egui::PointerButton::Primary, true);
         h.button(at(8), egui::PointerButton::Primary, false);
         assert!(selection_frames(h.run(vec![])).is_empty());
+    }
+
+    #[test]
+    fn indent_guides_stay_in_the_viewport_across_scroll_and_json_folds() {
+        let guides = |output: egui::FullOutput| {
+            let mut spans = Vec::new();
+            for clipped in output.shapes {
+                if let egui::Shape::Vec(group) = clipped.shape {
+                    for shape in group {
+                        if let egui::Shape::LineSegment { points, stroke } = shape
+                            && stroke.color == crate::DARK.text_main.gamma_multiply(0.24)
+                        {
+                            assert_eq!(points[0].x, points[1].x);
+                            assert!(points.iter().all(|p| clipped.clip_rect.contains(*p)));
+                            spans.push(points);
+                        }
+                    }
+                }
+            }
+            spans
+        };
+        for large in [false, true] {
+            let source = format!("[\n  [\n{}    2\n  ],\n  3\n]", "    1,\n".repeat(if large { 48_000 } else { 1_000 }));
+            let mut h = Harness::new(&source);
+            h.state.folds.set_enabled(true);
+            h.state.folds.sync(&source, (1, 1));
+            assert!(guides(h.run(vec![])).is_empty());
+            h.state.tools.indent_guides = true;
+            assert_eq!(guides(h.run(vec![])).len(), 2);
+            h.state.folds.toggle(1);
+            assert_eq!(guides(h.run(vec![])).len(), 1);
+            h.state.folds.toggle(1);
+            h.run(vec![]);
+            h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_scroll_fraction"), 0.5_f32));
+            h.run(vec![]);
+            let window_builds = h.state.large.window_builds;
+            let visible = guides(h.run(vec![]));
+            assert_eq!(visible.len(), 2, "large={large}: {visible:?}");
+            assert!(visible.iter().all(|[a,b]| a.y <= 1. && b.y >= 590.));
+            assert_eq!(h.state.large.active, large);
+            if large { assert!(h.state.large.laid_out_bytes < 4096); }
+            h.state.tools.indent_guides = false;
+            assert!(guides(h.run(vec![])).is_empty());
+            assert_eq!(h.state.large.window_builds, window_builds);
+            assert_eq!(h.text, source);
+        }
     }
 
     #[test]

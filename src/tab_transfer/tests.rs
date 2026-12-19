@@ -151,6 +151,7 @@ fn draft_moves_across_processes_only_after_recovery_commit() {
         assert_ne!(moved.id, pinned);
         assert_eq!(moved.draft_text.as_deref(), Some("交接🙂\r\n"));
         assert!(moved.editor_state.tools.highlight_selection);
+        assert!(moved.editor_state.tools.indent_guides);
         assert_eq!(
             moved.editor_state.split.as_ref().unwrap().layout(),
             (Direction::Columns, 0.35)
@@ -172,6 +173,7 @@ fn draft_moves_across_processes_only_after_recovery_commit() {
     file.draft_text = Some("交接🙂\r\n".into());
     file.sync_draft();
     file.editor_state.tools.highlight_selection = true;
+    file.editor_state.tools.indent_guides = true;
     file.set_split(&ctx, Some(Direction::Columns));
     file.editor_state.split.as_mut().unwrap().set_fraction(0.35);
     source.write_recovery().unwrap();

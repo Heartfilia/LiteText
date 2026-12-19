@@ -54,15 +54,24 @@ impl State {
                 .map(|t| t.to_utc())
         }
     }
-    pub fn show(&mut self, ui: &mut egui::Ui, zh: bool) {
+    pub fn show(&mut self, ui: &mut egui::Ui, pal: &Palette, zh: bool) {
         let t = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-        ui.label(t(
-            "时间戳、RFC 3339 或 YYYY-MM-DD HH:MM:SS.ffffff",
-            "Unix time, RFC 3339 or YYYY-MM-DD HH:MM:SS.ffffff",
-        ));
+        crate::tool_ui::hint(
+            ui,
+            pal,
+            t(
+                "时间戳、RFC 3339 或 YYYY-MM-DD HH:MM:SS.ffffff",
+                "Unix time, RFC 3339 or YYYY-MM-DD HH:MM:SS.ffffff",
+            ),
+        );
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.input).desired_width(295.));
-            if ui.button(t("现在", "Now")).clicked() {
+            let width = (ui.available_width() - 96.).max(84.);
+            ui.add(
+                crate::tool_ui::field(&mut self.input)
+                    .desired_width(width)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if crate::tool_ui::primary(ui, pal, true, t("现在", "Now")).clicked() {
                 self.unit = 2;
                 self.input = Utc::now().timestamp_millis().to_string();
             }
@@ -94,7 +103,7 @@ impl State {
             return;
         };
         ui.separator();
-        egui::Grid::new("timestamp_outputs").show(ui, |ui| {
+        ui.vertical(|ui| {
             for (label, value) in [
                 (
                     t("本地时间", "Local"),
@@ -111,12 +120,25 @@ impl State {
                     time.timestamp_micros().to_string(),
                 ),
             ] {
-                ui.label(label);
-                ui.monospace(&value);
-                if ui.small_button(t("复制", "Copy")).clicked() {
-                    ui.ctx().copy_text(value);
-                }
-                ui.end_row();
+                ui.horizontal(|ui| {
+                    let width = ui.available_width();
+                    let label_w = if zh { 74. } else { 106. };
+                    ui.add_sized(
+                        [label_w, 28.],
+                        egui::Label::new(
+                            egui::RichText::new(label).color(crate::tool_ui::muted(pal)),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_sized(
+                        [(width - label_w - 74.).max(50.), 28.],
+                        egui::Label::new(egui::RichText::new(&value).monospace()).truncate(),
+                    )
+                    .on_hover_text(&value);
+                    if ui.small_button(t("复制", "Copy")).clicked() {
+                        ui.ctx().copy_text(value);
+                    }
+                });
             }
         });
     }

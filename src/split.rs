@@ -260,7 +260,7 @@ impl LoadedFile {
     }
 
     pub(crate) fn split_menu(&self, menu: &mut Ui, zh: bool) -> Option<TabAction> {
-        if !self.can_split() {
+        if self.in_table() || !self.can_split() {
             return None;
         }
         let mut action = None;
@@ -312,7 +312,7 @@ impl LiteTextApp {
         let Some(split) = self
             .files
             .iter()
-            .find(|f| f.id == id)
+            .find(|f| f.id == id && !f.in_table())
             .and_then(|f| f.editor_state.split.as_ref())
         else {
             return (title, None);

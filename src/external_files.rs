@@ -16,6 +16,7 @@ impl LiteTextApp {
             .iter()
             .find(|file| {
                 file.disk.pending == Some(linkage::External::Changed)
+                    && !self.editing_table_cell(file.id)
                     && !self.data_tools.following(file.id)
                     && !file.editor_state.read_only
                     && !file.has_unsaved_changes()

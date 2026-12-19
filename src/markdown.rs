@@ -261,153 +261,15 @@ pub(crate) fn picker(
     pal: &Palette,
     enabled: bool,
 ) -> Option<Mode> {
-    let zh = lang == Lang::ZhCn;
-    let id = egui::Id::new(("markdown_mode", file.id));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 14.0), egui::Sense::hover());
-    let hit = rect.expand2(egui::vec2(3.0, 5.0)).intersect(ui.clip_rect());
-    let response = ui
-        .interact(hit, id, egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let response = response.on_hover_text(if zh {
-        format!(
-            "Markdown 视图：{}（点击切换）",
-            file.markdown_mode.label(true)
-        )
-    } else {
-        format!(
-            "Markdown view: {} (click to change)",
-            file.markdown_mode.label(false)
-        )
-    });
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(id.with("rect"), rect));
-    if !enabled && ui.memory(|memory| memory.is_popup_open(id)) {
-        ui.memory_mut(|memory| memory.close_popup());
+    crate::view_picker::Picker {
+        id: egui::Id::new(("markdown_mode", file.id)),
+        title: "Markdown",
+        current: file.markdown_mode,
+        choices: &Mode::ALL,
+        label: Mode::label,
+        paint: |ui, rect, mode, color| paint_icon(ui.painter(), rect, mode, color),
     }
-    let mut open = enabled && ui.memory(|memory| memory.is_popup_open(id));
-    if enabled {
-        // A permanent accent tint marks the Markdown view control as the
-        // active workspace feature; hover/open just strengthens it.
-        let tint = if response.hovered() || open {
-            0.34
-        } else {
-            0.18
-        };
-        ui.painter().rect_filled(
-            rect.expand2(egui::vec2(2.0, 3.0)),
-            4.0,
-            crate::opaque_tint(pal.bg_panel, pal.accent, tint),
-        );
-    }
-    paint_icon(
-        ui.painter(),
-        egui::Rect::from_center_size(rect.center(), egui::vec2(15.0, 13.0)),
-        file.markdown_mode,
-        // The bottom bar is muted by design; the Markdown affordance is the
-        // one control that should read as an active theme-colored feature.
-        if enabled { pal.accent } else { pal.text_faint },
-    );
-    if enabled && response.clicked() {
-        open = !open;
-        ui.memory_mut(|memory| {
-            if open {
-                memory.open_popup(id)
-            } else {
-                memory.close_popup()
-            }
-        });
-    }
-    if !open {
-        return None;
-    }
-    let mut picked = None;
-    let popup = egui::Area::new(id.with("popup"))
-        .order(egui::Order::Foreground)
-        .pivot(egui::Align2::LEFT_BOTTOM)
-        .fixed_pos(rect.left_top() - egui::vec2(0.0, 8.0))
-        // Opaque from the first visible frame; the document sits directly behind.
-        .fade_in(false)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style())
-                .fill(pal.bg_panel)
-                .show(ui, |ui| {
-                    // Fit the widest label instead of a fixed 168 px: the
-                    // popup sits over the document and empty panel space
-                    // looks like a stray dark block.
-                    let font = egui::FontId::proportional(13.0);
-                    let label_w = Mode::ALL
-                        .iter()
-                        .map(|mode| {
-                            ui.painter()
-                                .layout_no_wrap(
-                                    mode.label(zh).to_owned(),
-                                    font.clone(),
-                                    pal.text_main,
-                                )
-                                .size()
-                                .x
-                        })
-                        .fold(0.0_f32, f32::max);
-                    let width = (34.0 + label_w + 14.0).clamp(96.0, 248.0);
-                    ui.set_width(width);
-                    for mode in Mode::ALL {
-                        let (row, response) =
-                            ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
-                        let selected = file.markdown_mode == mode;
-                        ui.ctx()
-                            .data_mut(|data| data.insert_temp(id.with(mode.label(false)), row));
-                        if selected || response.hovered() {
-                            ui.painter().rect_filled(
-                                row,
-                                4.0,
-                                if selected {
-                                    pal.bg_elevated
-                                } else {
-                                    pal.bg_inset
-                                },
-                            );
-                        }
-                        paint_icon(
-                            ui.painter(),
-                            egui::Rect::from_center_size(
-                                egui::pos2(row.left() + 16.0, row.center().y),
-                                egui::vec2(16.0, 14.0),
-                            ),
-                            mode,
-                            if selected { pal.accent } else { pal.text_main },
-                        );
-                        ui.painter().text(
-                            egui::pos2(row.left() + 34.0, row.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            mode.label(zh),
-                            font.clone(),
-                            if selected {
-                                pal.text_main
-                            } else {
-                                pal.text_faint
-                            },
-                        );
-                        if response.clicked() {
-                            picked = Some(mode);
-                        }
-                    }
-                });
-        });
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(id.with("popup_rect"), popup.response.rect));
-    if picked.is_some()
-        || ui.input(|input| {
-            input.key_pressed(egui::Key::Escape)
-                || input.pointer.any_click()
-                    && input
-                        .pointer
-                        .interact_pos()
-                        .is_some_and(|pos| !hit.contains(pos) && !popup.response.rect.contains(pos))
-        })
-    {
-        ui.memory_mut(|memory| memory.close_popup());
-    }
-    picked
+    .show(ui, lang, pal, enabled)
 }
 
 fn paint_icon(painter: &egui::Painter, rect: egui::Rect, mode: Mode, color: Color32) {
@@ -7382,7 +7244,7 @@ mod tests {
                         (live_heights, _) =
                             line_layout(ui, text, &crate::DARK, 420.0, body, &Images::new(), false);
                         gutter_row =
-                            crate::editor::row_height(ui, &FontId::monospace(editor_font - 1.0));
+                            crate::editor::native_row_height(ui, &FontId::monospace(editor_font - 1.0));
                     });
                 },
             );

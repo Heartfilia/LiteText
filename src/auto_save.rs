@@ -12,7 +12,8 @@ impl crate::LiteTextApp {
         }
         // Do not commit an edit while its owner is deciding whether to
         // discard it, or change the baseline of an encoding transaction.
-        if self.reload_task.is_some()
+        if self.save_all.running()
+            || self.reload_task.is_some()
             || self.pending_save.is_some()
             || self.pending_close.is_some()
             || self.pending_window_close
@@ -28,6 +29,7 @@ impl crate::LiteTextApp {
         let mut seen = Vec::new();
         for file in &self.files {
             if file.path.as_os_str().is_empty()
+                || self.editing_table_cell(file.id)
                 || self.data_tools.following(file.id)
                 || file.editor_state.read_only
                 || file.draft_text.is_none()

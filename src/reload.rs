@@ -255,6 +255,7 @@ impl LiteTextApp {
                             tools.search_error = None;
                             tools.not_found = false;
                             loaded.editor_state.tools = tools;
+                            loaded.editor_state.table_view = file.editor_state.table_view.take();
                             loaded.editor_state.no_pairs = file.editor_state.no_pairs;
                             loaded.editor_state.font_size = file.editor_state.font_size;
                             loaded.language_override = file.language_override.clone();

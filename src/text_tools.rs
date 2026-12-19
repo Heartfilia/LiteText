@@ -4,10 +4,13 @@ use eframe::egui;
 use std::ops::Range;
 #[path = "background_search.rs"]
 pub(crate) mod background_search;
+#[path = "indent_guides.rs"]
+pub(crate) mod indent_guides;
 #[path = "selection_matches.rs"]
 pub(crate) mod selection_matches;
 
 const HIGHLIGHT_SELECTION: usize = 11;
+const INDENT_GUIDES: usize = 12;
 
 pub(crate) fn toolbar(
     ui: &mut egui::Ui,
@@ -23,21 +26,26 @@ pub(crate) fn toolbar(
         file.editor_state.tools.pen_menu = false;
     }
     // Keep the text-tool group in the same visual order in both layouts:
-    // wrap, whitespace, pen, selection matches, find.
+    // wrap, whitespace, pen, selection matches, indent guides, find.
     let mut tools = [
         (t.find_replace, file.editor_state.tools.find_open, 0),
+        (t.indent_guides, file.editor_state.tools.indent_guides, INDENT_GUIDES),
         (t.highlight_selection, file.editor_state.tools.highlight_selection, HIGHLIGHT_SELECTION),
         (t.mark, file.editor_state.tools.pen.is_some(), 1),
         (t.whitespace, file.editor_state.tools.whitespace, 2),
         (t.word_wrap, file.editor_state.tools.wrap, 3),
     ];
-    if ui.layout().main_dir() == egui::Direction::LeftToRight {
-        tools.reverse();
+    match ui.layout().main_dir() {
+        egui::Direction::LeftToRight => tools.reverse(),
+        // The side rail starts with Find. Keep guides below matching selections.
+        egui::Direction::TopDown => tools.swap(1, 2),
+        _ => {}
     }
     for (hint, active, action) in tools {
         // Split Markdown still has a selectable source pane.
         let disabled = rendered && action != 0
-            && !(action == HIGHLIGHT_SELECTION && file.markdown_mode == crate::markdown::Mode::Split);
+            && !(matches!(action, HIGHLIGHT_SELECTION | INDENT_GUIDES)
+                && file.markdown_mode == crate::markdown::Mode::Split);
         let response = if disabled {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
@@ -89,6 +97,10 @@ pub(crate) fn toolbar(
                 HIGHLIGHT_SELECTION => {
                     let tools = &mut file.editor_state.tools;
                     tools.highlight_selection = !tools.highlight_selection;
+                }
+                INDENT_GUIDES => {
+                    let tools = &mut file.editor_state.tools;
+                    tools.indent_guides = !tools.indent_guides;
                 }
                 _ => file.editor_state.tools.wrap = !file.editor_state.tools.wrap,
             }
@@ -222,6 +234,13 @@ fn paint_icon_scaled(
         p.line_segment([point(a[0], a[1]), point(b[0], b[1])], stroke);
     };
     match icon {
+        INDENT_GUIDES => {
+            line([-7.0, -6.0], [4.0, -6.0]);
+            line([-7.0, -2.5], [-7.0, 6.0]);
+            line([-2.0, 0.0], [7.0, 0.0]);
+            line([-2.0, 3.5], [-2.0, 6.0]);
+            line([3.0, 6.0], [7.0, 6.0]);
+        }
         HIGHLIGHT_SELECTION => {
             // A filled selection and its outlined counterpart on the next line.
             let size = egui::vec2(10.0, 5.0) * scale;
@@ -585,13 +604,7 @@ pub(crate) fn replace_range_with_cursor(
         if let Some(after) = after {
             file.editor_state.large.set_tool_cursor(after);
         }
-        file.character_count = file.editor_state.large.characters;
-        file.bytes = Vec::new();
-        file.lines = Vec::new();
-        file.bytes_dirty = true;
-        for (range, inserted) in file.editor_state.large.take_tool_edits() {
-            file.editor_state.tools.apply_edit(range, inserted);
-        }
+        finish_large_change(file);
     } else {
         let id = egui::Id::new("draft_editor").with(key);
         let mut edit = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -618,6 +631,59 @@ pub(crate) fn replace_range_with_cursor(
     }
     file.editor_state.selection = None;
     file.editor_state.tools.current = None;
+}
+
+fn finish_large_change(file: &mut crate::LoadedFile) {
+    file.character_count = file.editor_state.large.characters;
+    file.bytes = Vec::new();
+    file.lines = Vec::new();
+    file.bytes_dirty = true;
+    for (range, inserted) in file.editor_state.large.take_tool_edits() {
+        file.editor_state.tools.apply_edit(range, inserted);
+    }
+}
+
+/// Move through the source editor's own history while a different view is
+/// displayed. Skip native cursor-only steps, as the split editor does.
+pub(crate) fn document_history(file: &mut crate::LoadedFile, ctx: &egui::Context, redo: bool) -> bool {
+    if file.editor_state.read_only {
+        return false;
+    }
+    let id = egui::Id::new("draft_editor").with(file.editor_key());
+    let Some(text) = file.draft_text.as_mut() else { return false };
+    if file.editor_state.large.active {
+        if !file.editor_state.large.undo(text, redo) {
+            return false;
+        }
+        file.editor_state.cursor = file.editor_state.large.tool_cursor();
+        finish_large_change(file);
+    } else {
+        let Some(mut edit) = egui::TextEdit::load_state(ctx, id) else { return false };
+        let mut history = edit.undoer();
+        let mut current = (edit.cursor.char_range().unwrap_or_default(), text.clone());
+        let (cursor, next) = loop {
+            let step = if redo { history.redo(&current) } else { history.undo(&current) };
+            let Some(step) = step else { return false };
+            if step.1 != *text {
+                break step.clone();
+            }
+            current.0 = step.0;
+        };
+        let (removed, inserted) = crate::large_editor::difference(text, &next);
+        if let Some(split) = &mut file.editor_state.split {
+            split.adjust(text[..removed.start].chars().count(), &text[removed.clone()], &next[inserted.clone()]);
+        }
+        file.editor_state.tools.apply_edit(removed, inserted.len());
+        *text = next;
+        edit.cursor.set_char_range(Some(cursor));
+        edit.set_undoer(history);
+        edit.store(ctx, id);
+        file.editor_state.cursor = Some(cursor);
+        file.sync_draft();
+    }
+    file.editor_state.tools.current = None;
+    file.editor_state.selection = None;
+    true
 }
 
 /// Small chevron that unfolds or folds the replace row. It is intentionally
@@ -1137,6 +1203,7 @@ pub(crate) fn reveal_line(file: &mut crate::LoadedFile, ctx: &egui::Context, lin
     let Some(start) = start else {
         return;
     };
+    file.leave_table();
     // A fold toggle may leave an internal selection marker for this frame;
     // explicit navigation must reveal its target regardless of that marker.
     file.editor_state.folds.expand_all();
@@ -1313,6 +1380,7 @@ pub(crate) struct Tools {
     pub wrap: bool,
     pub whitespace: bool,
     pub highlight_selection: bool,
+    pub indent_guides: bool,
     pub pen: Option<usize>,
     pub pen_menu: bool,
     marker_anchor: Option<usize>,
@@ -4061,8 +4129,9 @@ mod tests {
         };
         app.new_document();
         assert!(!app.active().unwrap().editor_state.tools.highlight_selection);
+        assert!(!app.active().unwrap().editor_state.tools.indent_guides);
         let mut button_pos = None;
-        for frame in 0..8 {
+        for frame in 0..12 {
             let events = if frame >= 2 {
                 let pos = button_pos.unwrap();
                 vec![
@@ -4105,12 +4174,20 @@ mod tests {
                 .unwrap()
             };
             let highlight = rect(HIGHLIGHT_SELECTION as i32);
-            button_pos = Some(if frame < 3 { rect(3).center() } else { highlight.center() });
-            assert!(rect(1).right() < highlight.left() && highlight.right() < rect(0).left());
-            assert_eq!(app.active().unwrap().editor_state.tools.highlight_selection, (5..7).contains(&frame));
-            if frame == 6 {
+            let guides = rect(INDENT_GUIDES as i32);
+            button_pos = Some(match frame {
+                0..=2 => rect(3).center(),
+                3..=4 | 7..=8 => highlight.center(),
+                _ => guides.center(),
+            });
+            assert!(rect(1).right() < highlight.left() && highlight.right() < guides.left() && guides.right() < rect(0).left());
+            let tools = &app.active().unwrap().editor_state.tools;
+            assert_eq!(tools.highlight_selection, (5..9).contains(&frame));
+            assert_eq!(tools.indent_guides, (7..11).contains(&frame));
+            if frame == 6 || frame == 10 {
+                let active = if frame == 6 { highlight } else { guides };
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-                    egui::Shape::Rect(r) if r.rect == highlight && r.fill == crate::DARK.accent.gamma_multiply(0.25))));
+                    egui::Shape::Rect(r) if r.rect == active && r.fill == crate::DARK.accent.gamma_multiply(0.25))));
             }
             assert!(
                 rect(3).center().x < rect(2).center().x && rect(2).center().x < rect(1).center().x
@@ -4319,6 +4396,8 @@ mod tests {
         );
 
         let (whitespace_button, pen_button, find_button) = (rect(2), rect(1), rect(0));
+        click(&mut app, rect(INDENT_GUIDES as i32).center());
+        assert!(!app.active().unwrap().editor_state.tools.indent_guides);
         click(&mut app, rect(HIGHLIGHT_SELECTION as i32).center());
         assert!(!app.active().unwrap().editor_state.tools.highlight_selection);
         click(&mut app, wrap_button.center());
@@ -4343,6 +4422,8 @@ mod tests {
 
         app.active_mut().unwrap().markdown_mode = crate::markdown::Mode::Split;
         draw(&mut app, vec![]);
+        click(&mut app, rect(INDENT_GUIDES as i32).center());
+        assert!(app.active().unwrap().editor_state.tools.indent_guides);
         click(&mut app, rect(HIGHLIGHT_SELECTION as i32).center());
         assert!(app.active().unwrap().editor_state.tools.highlight_selection);
 
@@ -4354,6 +4435,7 @@ mod tests {
             "source mode must restore the wrap toggle"
         );
         app.new_document();
+        assert!(!app.active().unwrap().editor_state.tools.indent_guides);
         assert!(!app.active().unwrap().editor_state.tools.highlight_selection);
     }
 }

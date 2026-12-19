@@ -1,6 +1,6 @@
-# LiteText 开发交接 · 2026-12-16
+# LiteText 开发交接 · v0.5.0
 
-本文记录 **v0.4.0 正式版提交前的开发快照**，包含从预发布版到正式版的改动清单、验证方法和实机验收项。实际发布状态以 [GitHub Releases](https://github.com/Heartfilia/LiteText/releases) 为准。
+**当前迭代：v0.5.0，开发中。** 基线为已发布的 [v0.4.0](https://github.com/Heartfilia/LiteText/releases/tag/v0.4.0)（`416f7f8`）。本轮操作与限制见 [保存与历史](../README.md#全部保存与本地历史版本) 和 [JSON 阅读与对比](../README.md#json-树形视图与结构化对比)，发布范围见 [更新说明草案](releases/v0.5.0.md)。
 
 ## 1. 接手先确认现场
 
@@ -14,13 +14,72 @@ git diff --stat
 git diff --cached --stat
 ```
 
-- 开发基线：macOS Apple Silicon，分支 `main`，预发布标签 `v0.4.0-beta.3` 对应 `ad617cef48bbb0f7b05463facb239772415afd0a`。
+- 开发环境：macOS Apple Silicon，分支 `main`。v0.4.0 为双命名过渡版本，保留其原有附件；v0.5.0 只发布带版本号的主包与校验清单。
 - `git diff` 不列出未跟踪文件，提交前需核对所有新增源码和脚本，排除 `.DS_Store` 等系统文件。
 - **不要启动或关闭用户的 LiteText、直接运行 Debug 程序或用真实用户资料测试。** 普通启动可能改写恢复记录。不要读取、清空或替换日常偏好、草稿、会话和原文件。下面的回归使用临时 HOME；窗口测试或真实升级另行征得同意并使用隔离环境。
 
 ## 2. 目标、进度和优先级
 
 LiteText 是 Rust 2024 + eframe/egui 0.31 的轻量原生编辑器，面向临时编辑、日志整理、结构化文本和只读 HEX。优先本地处理、可撤销和数据安全，不做 IDE。本轮不重写大文件存储。
+
+### v0.5.0 第十一轮 · 工作区字体与字距
+
+- `src/main.rs` 的 `font_ui` 包含「文字删除特效」开关。`src/typography.rs` 的三档间距仅改变水平方向，统一沿用原舒适档行高。`src/editor.rs` 的 `native_row_height` 直接读取字体度量，供 HEX 和 Markdown 分栏使用。
+
+### v0.5.0 第十轮 · 缩进参考线
+
+- `src/text_tools.rs` 的 `Tools.indent_guides` 默认关闭。`src/editor.rs` 和 `src/large_editor.rs` 在 TextEdit 前预留绘制位置，`src/indent_guides.rs` 复用已排版的可见行和字形坐标，按层级合并线段。普通和大文件共用逻辑，分屏各自裁切。
+- 二分定位可见行，向上最多补看 8 行，单行前缀上限 256 个字形。父级滚出布局窗口时，必要时结合开头最多 1 KiB / 32 行估算两空格或四空格层级，混合缩进的屏外父级属于近似值。设置隔离 `LT_VIS` 后运行 `cargo +1.100.0 test --locked preview_indent_guides -- --ignored` 可生成深浅色预览。
+
+### v0.5.0 第九轮 · 1× 文字清晰度
+
+- `src/tool_ui.rs` 在 1× 直接排版短标签；`src/typography/raster.rs` 在 egui 0.31 的 `on_end_pass` 中调整 1× 字形图集待上传区域，避开白点和矢量圆点，保留缓存原图。多种倍率同时存在时 egui 会强制覆盖整张图集，回到单一 1× 后请求一次重绘恢复。升级 egui 时复核此行为。
+- `src/tool_ui/display_tests.rs` 覆盖增量上传、跨倍率恢复和深浅色对比。设置隔离的 `LT_VIS` 后执行 `cargo +1.100.0 test --locked preview_display_sampling -- --ignored` 可生成 `typography-1x.png`。实际跨屏拖动与阅读体验待验证。
+
+### v0.5.0 第八轮 · 文字间距
+
+- `src/typography.rs` 定义文字间距档位与预览，`src/preferences.rs` 持久化 `text_spacing`。`src/editor.rs` 和 `src/large_editor.rs` 在布局前应用参数，大文件换行缓存键包含间距档位。表格绘制与编辑框共用单行字距。HEX 和 Markdown 分栏保留独立行高。
+- `src/typography/tests.rs` 校验多种显示比例下混排文本的高亮边界与换行。将 `LT_VIS` 指向隔离的临时目录，运行 `cargo +1.100.0 test --locked preview_typography -- --ignored` 可生成对比图和设置页截图。
+
+### v0.5.0 第七轮 · 表头筛选与选列复制
+
+- `src/data_tools/columns.rs` 负责表头筛选、选列、复制和「更多」菜单，替代工作区的表格悬浮窗。表头文字选列，箭头打开菜单。`TableView.options` 保存当前标签已应用的筛选与排序，不写入偏好；尚未应用的输入和选列状态只属于当前表格。
+- `src/data_tools/scan.rs` 的 `csv_matches` 同时用于解析和单元格修改后的筛选判断。多列条件按“且”组合。复制、导出和提取按当前结果行序、从左到右的所选列输出 TSV。独立分析窗口仍使用原单列控件。
+
+### v0.5.0 第六轮 · 表格单元格编辑
+
+- `src/data_tools/cells.rs` 负责工作区单元格输入和提交。`src/data_tools/scan.rs` 保留记录原始字节位置；提交前核对标签、版本、已应用筛选、字段边界和编码，随后走 `text_tools::replace_range`。单次提交更新该条记录、后续偏移与筛选结果；撤销和重做使用原文编辑器历史，后台重新解析。
+- 工作区双击数据格或 F2 编辑，双击行号定位；独立工具继续只读。单格上限 64 KiB。已提交的修改参与正常保存；编辑未确认时暂停该标签的空闲保存和自动重载。回归时注意输入法确认、同帧保存、筛选后修改记录、跨行引号及原文/表格跨视图撤销。
+
+### v0.5.0 第五轮 · CSV / TSV 表格工作区
+
+- `src/view_picker.rs` 是 Markdown 和 CSV / TSV 共用的状态栏视图菜单，放在换行格式右侧。收起只画当前模式图标，展开显示各模式名称；预览时保留换行格式和视图入口，禁用原文转换。
+- 入口与限制见[表格工作区](../README.md#csv--tsv-表格工作区)。`src/data_tools/workspace.rs` 负责后缀识别、视图切换与工作区表格。`EditorState.table_view` 只保留当前会话的显示和筛选配置，`LiteTextApp.table_workspace` 只缓存活动表格及其可取消的后台任务。切换原文或定位时用 `leave_table()`，不要清掉标签的配置。独立数据窗口与实时追踪仍由 `data_tools` 管理。
+- `src/data_tools/view.rs` 共用筛选控件和虚拟表格。`src/data_tools.rs` 的 `finish_data` 共用跳转、提取与导出。切换回来时先按最后应用的条件解析，避免把尚未应用的输入混进结果。`src/data_tools/workspace/tests.rs` 包含离屏交互测试；将 `LT_VIS` 设为临时目录后用 `cargo +1.100.0 test --locked preview_workspace_tables -- --ignored` 生成预览。
+
+### v0.5.0 第四轮 · 悬浮按钮、混排与选区处理
+
+- 主面板有关闭、展开和悬浮三种状态。菜单、命令面板与子工具返回均可恢复展开。悬浮按钮使用单独的 egui Area，拖动不移动主面板。
+- `src/tool_ui.rs` 的 `label_job` 只处理界面文字。`src/text_processing.rs` 的 `replace_in_place` 让选区改写与定位跳转分开；`src/large_editor.rs` 复用行索引与不变的未换行行高。复测选区跳动时观察操作后的连续两帧，不能只检查最终偏移。测量方法和边界见 [开发记录](PROGRESS.md)。
+
+### v0.5.0 第三轮 · 文本处理界面
+
+- `src/text_processing/launcher.rs` 负责分类、窄窗口导航和操作入口；`src/tool_ui.rs` 负责工具窗口、图标、动效和主题对比度。局部样式只在窗口内部生效。`src/text_processing/captures.rs` 可在隔离环境中设置 `LT_VIS` 为已有的临时目录，运行 `cargo +1.100.0 test --locked preview_tool_windows -- --ignored` 保存合成数据的离屏预览。
+- 子工具的返回和关闭走同一条清理路径。返回时再打开对应分类；关闭剪贴板对比后仍须消费已经请求的粘贴事件，避免误写编辑器。保存基线和本地历史对比使用独立标题栏，不显示返回文本处理按钮。
+
+### v0.5.0 第二轮
+
+- `src/save_all.rs`：当前窗口按文档 ID 和版本排队，在本帧编辑完成后分帧调用原有保存流程。取消另存为、覆盖或失败提示会停止本批次。`src/auto_save.rs` 在队列执行时暂停自动保存。
+- `src/local_history.rs`、`src/local_history/tests.rs`：默认关闭。`commit_save` 在写盘前捕获即将被覆盖的文本，仅在写盘成功后记录快照。`src/preferences.rs` 保存开关、期限、总容量和目录排除项；`src/text_diff.rs` 复用只读快照对比。测试同时隔离偏好和恢复目录。
+- `src/json_view.rs`、`src/json_view/model.rs`、`src/json_view/tests.rs`：基于原文位置建立树索引，后台解析和对比，按文档 ID 和版本复核定位。对象键按解码结果与重复次序配对，数组按下标比较，数字保留原写法。
+
+### v0.5.0 第一轮
+
+- `src/advanced_search/folder.rs`、`src/advanced_search/folder/tests.rs`：目录遍历与可取消的磁盘搜索。复用高级查找匹配器和定位逻辑，跳转时复核磁盘状态与工作副本。新增 `walkdir` 直接依赖；快捷键、文本处理和命令面板均已接入。
+- `src/data_tools/highlights.rs`：日志视图的四组关键词高亮。`src/data_tools.rs`、`src/data_tools/view.rs`、`src/data_tools/tests.rs`：结果导出。写盘复用 `advanced_search::export`，对当前窗口打开的原件及其路径别名做保护。
+- `scripts/verify_release.py`、`scripts/release_names.py`、`scripts/test_verify_release.py` 和 `.github/workflows/release.yml`：停止生成五份旧名副本，保留更新器读取历史包的能力。
+
+### v0.4.0 历史开发快照
 
 | 阶段 | 当前结论 |
 | --- | --- |
@@ -35,11 +94,11 @@ LiteText 是 Rust 2024 + eframe/egui 0.31 的轻量原生编辑器，面向临�
 | 本地改动八 | 配对与高亮、行书签、搜索历史和替换预览、标签菜单、置顶和只读、保存基线对比。 |
 | 本地改动九 | 日志追踪与筛选、JSONL / JSONPath、CSV / TSV、时间戳、书签列表与提取、光标历史。入口与限制见[数据与导航](../README.md#数据与导航)。另已修正分屏标签标题对齐。 |
 | 本地改动十 | 发布主包使用完整 tag、amd64 / arm64 和 Windows setup / portable 后缀。发布时另生成五份兼容副本，新更新器优先按目标 tag 查找主包。 |
-| 尚未完成 | 候选提交五平台 CI、真实安装升级、失败回退、用户数据恢复和产物核验。**本机测试通过不代表正式发布条件已满足。** |
+| 发布记录 | 五平台 CI 已通过，v0.4.0 七份主包、五份兼容副本和校验清单已发布。真实安装升级和回退另行验收。 |
 
-以上十轮改动纳入 v0.4.0，详见[更新说明](releases/v0.4.0.md)。文件夹搜索、日志自定义高亮与直接导出、工作区与数据管理、流式只读与性能仍是[后续规划](ROADMAP.md)。
+以上十轮改动纳入 v0.4.0，详见[更新说明](releases/v0.4.0.md)。工作区与数据管理、流式只读与性能见[后续规划](ROADMAP.md)。
 
-## 3. 代码清单与入口
+## 3. v0.4.0 基线代码清单与入口
 
 以下路径均相对仓库根目录。十轮改动共修改 33 个已有 Rust 文件、新增 29 个 Rust 文件；同一文件可能同时包含多轮工作。另有 `Cargo.toml`、`Cargo.lock` 的原生窗口与数据解析依赖调整。
 
@@ -89,7 +148,7 @@ assert (root / 'Cargo.toml').is_file() and (root / 'src/main.rs').is_file()
 with tempfile.TemporaryDirectory(prefix='litetext-test-') as home:
     env = dict(os.environ, HOME=home)
     for args in [
-        ['test', '--locked', '-q', '--', 'data_tools::', 'navigation::', 'text_processing::', 'shortcuts::', 'external_files_tests::', 'auto_save::', 'command_palette::'],
+        ['test', '--locked', '-q', '--', 'save_all::', 'local_history::', 'json_view::', 'shortcuts::', 'editing::', 'command_palette::', 'text_processing::', 'settings_popup_tests::', 'text_diff::', 'file_actions::', 'preferences::', 'auto_save::'],
         ['test', '--locked', '-q'],
         ['clippy', '--locked', '--all-targets', '--', '-D', 'warnings'],
         ['build', '--locked', '--bin', 'litetext', '--target-dir', str(root / 'target')],
@@ -105,6 +164,28 @@ git status --short --branch -uall
 
 ### 上次验证及复现样例
 
+v0.5.0 第十一轮：macOS arm64 隔离 HOME，完整 Rust 回归 **1053 通过、16 忽略、0 失败**，严格 Clippy 通过。另行运行三档字距离屏预览，验证切换时设置按钮及预览起点固定。
+
+v0.5.0 第十轮：macOS arm64 隔离 HOME，完整 Rust 回归 **1053 通过、16 忽略、0 失败**，严格 Clippy 通过。另行生成缩进参考线深浅色预览，实际窗口体验待确认。
+
+v0.5.0 第九轮：macOS arm64 隔离 HOME，完整 Rust 回归 **1050 通过、15 忽略、0 失败**，严格 Clippy 通过。另行执行显示倍率、工具窗口和表格离屏预览。
+
+v0.5.0 第八轮：macOS arm64 隔离 HOME，完整 Rust 回归 **1049 通过、14 忽略、0 失败**，严格 Clippy 通过。另行执行文字间距离屏预览，原生显示器的实际阅读体验待确认。
+
+v0.5.0 第七轮：macOS arm64 隔离 HOME，完整 Rust 回归 **1047 通过、13 忽略、0 失败**，数据工具专项含离屏截图 30 项通过，严格 Clippy 通过。表头菜单、多条件筛选、选列复制及提取导出已做离屏交互验证，原生桌面跨应用粘贴仍待体验。
+
+v0.5.0 第六轮：macOS arm64 隔离 HOME，完整 Rust 回归 **1046 通过、13 忽略、0 失败**。数据工具专项含离屏截图 29 项通过，严格 Clippy 与独立 Debug 构建通过。原生平台的输入法、剪贴板和触控板交互待实机体验。
+
+v0.5.0 第五轮：macOS arm64 隔离 HOME，完整 Rust 回归 **1041 通过、13 忽略、0 失败**。另运行数据工具测试（含手动离屏预览），24 项通过。严格 Clippy 与独立 Debug 构建通过。已核对深浅色和英文窄窗口预览；原生桌面的滚动、拖动和多屏缩放待体验。
+
+v0.5.0 第四轮：macOS arm64 隔离 HOME，完整 Rust 回归 **1034 通过、12 忽略、0 失败**，严格 Clippy 通过。单独运行离屏预览；覆盖按钮拖动与恢复、连续选区转换和跨行操作、滚出选区后复制、各档缩放的混排对齐。原生窗口实际显示与输入仍待体验。
+
+v0.5.0 第三轮：macOS arm64 隔离 HOME，文本工具定向测试 65 项通过；完整 Rust 回归 **1031 通过、12 忽略、0 失败**。新增忽略项为手动离屏截图测试，已另行执行。验证了只读文档选区、分类返回、窄窗口滚动、关闭与返回时停止日志追踪、主题对比度。严格 Clippy 和独立 Debug 构建通过。原生桌面的实际动效与多屏缩放待体验。
+
+v0.5.0 第二轮：macOS arm64 隔离 HOME，定向测试 128 项通过；完整 Rust 回归 **1027 通过、11 忽略、0 失败**。严格 Clippy 和独立 Debug 构建通过。已验证合成文件保存冲突、自动保存历史、快照校验与恢复、目录排除、过期和容量清理，以及离屏 JSON 树点击与双标签定位。系统保存对话框及其他平台待实测。
+
+2026-12-16，v0.5.0 第一轮：隔离 HOME，73 项定向测试通过；Rust 完整回归 **1011 通过、11 忽略、0 失败**，Python 脚本测试 25 项通过，严格 Clippy、独立 Debug 构建通过。目录选择、保存对话框与真实跨版本升级仍待实测。
+
 2026-12-16，注入 `LITETEXT_VERSION=v0.4.0` 后在隔离 HOME 验证候选版本：macOS arm64 完整 Rust 回归（双线程）1001 通过、11 忽略、0 失败，Python 脚本 25 项通过。严格 Clippy、Intel Mac 测试目标编译检查通过。五平台发布与实际升级结果另行核对。
 
 2026-12-16，发布命名：Python 脚本测试 25 项通过。首次并行运行 `updater::` 时更新检查冷却测试的手动请求断言失败，单测复跑通过，按 CI 双线程重跑更新器测试 40 通过、1 忽略，默认并行完整回归 **1001 通过、11 忽略、0 失败**。严格 Clippy 和独立 Debug 构建通过。尚未执行线上打包与跨版本真实升级。
@@ -119,8 +200,8 @@ git status --short --branch -uall
 
 可单独运行测试过滤词 `unsaved_logs_to_new_tab_count_undo_and_deduplicate_in_source_order`，见[跨标签集成测试](../src/advanced_search/tests.rs)。两个未保存标签分别为 `ignore\nreq-7 发起\nreq-7 接收 req-7` 和 `req-7 发起\nunrelated\nreq-7 完成`（`\n` 表示换行）。查 `req-7` 应为 5 处、4 行；提取到新标签，直接「重复计数」得到 3 行、次数依次为 2／1／1。撤销恢复 4 行，再「保序去重」得到 3 行。两个源标签保持不变。不要先去重再计数。
 
-## 5. v0.4.0 正式版还缺什么
+## 5. v0.5.0 发布前验收
 
 - [ ] 经用户确认后准备完整候选提交，核对[主分支 CI](../.github/workflows/ci.yml)和[发布工作流](../.github/workflows/release.yml)对应的候选提交、测试、严格 Clippy、原生冒烟与产物。普通推送 `main` 不发布；重跑旧标签也不会带入新修复。
 - [ ] 按[实机验收表](RELEASING.md#发布验收建议)在隔离测试机逐格记录：macOS arm64／amd64、Windows amd64／arm64 各自的安装版与便携版、Linux amd64，共五个平台组合、七种分发场景。验证首装与升级、安装前失败、启动失败回退、草稿与偏好恢复及原文件哈希。记录版本、提交、系统、脱敏证据和问题编号。
-- [ ] 核对七份主包、五份旧更新器兼容副本、含 12 条记录的 `SHA256SUMS` 与中文更新说明；五份 build-info 仅供 CI。未通过的项目保持待验收，发现数据丢失、错误覆盖、回退失败时阻止发布。发布流程与权限以[发布手册](RELEASING.md)为准。
+- [ ] 核对七份主包、含 7 条记录的 `SHA256SUMS` 与中文更新说明；五份 build-info 仅供 CI。验证 v0.4.0 能发现并安装新版。发布流程与权限以[发布手册](RELEASING.md)为准。

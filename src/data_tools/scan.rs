@@ -29,6 +29,9 @@ pub(super) struct Table {
 
 pub(super) struct Row {
     pub line: usize,
+    // Byte address of the original CSV record, independent of the displayed
+    // order and of line breaks inside quoted fields. Input is capped at 64 MiB.
+    pub byte: u32,
     pub cells: Vec<String>,
     pub error: bool,
     pub level: usize,
@@ -38,6 +41,7 @@ impl Row {
     pub fn single(line: usize, value: String) -> Self {
         Self {
             line,
+            byte: 0,
             cells: vec![value],
             error: false,
             level: 4,
@@ -60,6 +64,12 @@ impl Table {
     }
 
     pub fn extract(&self, column: Option<usize>) -> Result<String, String> {
+        self.extract_columns(column.as_slice())
+    }
+
+    /// An empty selection means all columns. Reuse the same TSV quoting and
+    /// size limit for clipboard, new tabs and disk exports.
+    pub(super) fn extract_columns(&self, selected: &[usize]) -> Result<String, String> {
         let mut out = String::new();
         if self.headers.is_empty() {
             for row in &self.rows {
@@ -67,14 +77,26 @@ impl Table {
             }
             return Ok(out);
         }
-        // Quote embedded tabs, quotes and newlines so the result is a valid TSV.
+        let all;
+        let columns = if selected.is_empty() {
+            all = (0..self.headers.len()).collect::<Vec<_>>();
+            &all[..]
+        } else {
+            selected
+        };
+        if columns.iter().any(|&i| i >= self.headers.len()) {
+            return Err("所选列已不存在 / Selected column no longer exists".into());
+        }
         let mut writer = csv::WriterBuilder::new()
             .delimiter(b'\t')
             .from_writer(Vec::new());
         for row in self.rows.iter().filter(|row| !row.error) {
-            let columns = column.map_or(0..self.headers.len(), |n| n..n + 1);
             writer
-                .write_record(columns.map(|i| row.cells.get(i).map_or("", String::as_str)))
+                .write_record(
+                    columns
+                        .iter()
+                        .map(|&i| row.cells.get(i).map_or("", String::as_str)),
+                )
                 .map_err(|e| e.to_string())?;
             if writer.get_ref().len() > LIMIT {
                 return Err(TOO_MUCH.into());
@@ -274,6 +296,7 @@ fn json(text: &str, opt: &Options, cancel: &AtomicBool) -> Result<Table, String>
         }
         table.push(Row {
             line,
+            byte: 0,
             cells,
             error: false,
             level: 4,
@@ -333,6 +356,20 @@ fn detect(text: &str) -> u8 {
         .map_or(b',', |v| v.1)
 }
 
+fn csv_matches<'a>(
+    opt: &Options,
+    fields: impl Iterator<Item = &'a str>,
+    get: impl Fn(usize) -> Option<&'a str>,
+) -> bool {
+    opt.filters
+        .iter()
+        .all(|(&col, keyword)| get(col).is_some_and(|value| value.contains(keyword)))
+        && (opt.include.is_empty()
+            || fields
+                .enumerate()
+                .any(|(i, s)| opt.column.is_none_or(|col| col == i) && s.contains(&opt.include)))
+}
+
 fn csv_table(text: &str, opt: &Options, cancel: &AtomicBool) -> Result<Table, String> {
     let sep = opt.delimiter.unwrap_or_else(|| detect(text));
     let mut table = Table {
@@ -347,7 +384,10 @@ fn csv_table(text: &str, opt: &Options, cancel: &AtomicBool) -> Result<Table, St
         if record.len() > 512 {
             return Err("列数超过 512 / More than 512 columns".into());
         }
-        let at = record.position().unwrap().byte() as usize;
+        let mut at = record.position().unwrap().byte() as usize;
+        if at == 0 && text.starts_with('\u{feff}') {
+            at = '\u{feff}'.len_utf8();
+        }
         let at = at
             + text[at..]
                 .bytes()
@@ -363,36 +403,91 @@ fn csv_table(text: &str, opt: &Options, cancel: &AtomicBool) -> Result<Table, St
             table.headers.push(format!("#{}", table.headers.len() + 1));
         }
         table.total += 1;
-        if !opt.include.is_empty()
-            && !record
-                .iter()
-                .enumerate()
-                .any(|(i, s)| opt.column.is_none_or(|col| col == i) && s.contains(&opt.include))
-        {
+        if !csv_matches(opt, record.iter(), |i| record.get(i)) {
             continue;
         }
         table.push(Row {
             line,
+            byte: at as u32,
             cells: record.iter().map(str::to_owned).collect(),
             error: false,
             level: 4,
         })?;
     }
-    if opt.column.is_some_and(|i| i >= table.headers.len()) {
+    if opt.column.is_some_and(|i| i >= table.headers.len())
+        || opt.filters.keys().any(|&i| i >= table.headers.len())
+    {
         return Err("筛选列已不存在，请重新选择 / Filter column no longer exists".into());
     }
-    if let Some((col, desc)) = opt.sort {
-        table.rows.sort_by(|a, b| {
-            let a = a.cells.get(col).map_or("", String::as_str);
-            let b = b.cells.get(col).map_or("", String::as_str);
-            let ord = match (a.parse::<f64>(), b.parse::<f64>()) {
-                (Ok(a), Ok(b)) => a.total_cmp(&b),
-                (Ok(_), _) => std::cmp::Ordering::Less,
-                (_, Ok(_)) => std::cmp::Ordering::Greater,
-                _ => a.cmp(b),
-            };
-            if desc { ord.reverse() } else { ord }
-        });
+    if let Some(sort) = opt.sort {
+        table.rows.sort_by(|a, b| csv_order(a, b, sort));
     }
     Ok(table)
+}
+
+fn csv_order(a: &Row, b: &Row, (col, desc): (usize, bool)) -> std::cmp::Ordering {
+    let x = a.cells.get(col).map_or("", String::as_str);
+    let y = b.cells.get(col).map_or("", String::as_str);
+    let order = match (x.parse::<f64>(), y.parse::<f64>()) {
+        (Ok(x), Ok(y)) => x.total_cmp(&y),
+        (Ok(_), _) => std::cmp::Ordering::Less,
+        (_, Ok(_)) => std::cmp::Ordering::Greater,
+        _ => x.cmp(y),
+    };
+    (if desc { order.reverse() } else { order }).then_with(|| a.byte.cmp(&b.byte))
+}
+
+impl Table {
+    /// Update just the edited record. The document has already accepted the
+    /// replacement; re-evaluate the filter and reinsert only if the sort key moved.
+    pub(super) fn edited(
+        &mut self,
+        opt: &Options,
+        index: usize,
+        col: usize,
+        value: String,
+        delta: isize,
+    ) -> Option<usize> {
+        let row = &mut self.rows[index];
+        let byte = row.byte;
+        if col >= row.cells.len() {
+            self.cells += col + 1 - row.cells.len();
+            row.cells.resize(col + 1, String::new());
+        }
+        let old = std::mem::replace(&mut row.cells[col], value);
+        self.bytes = self.bytes - old.len() + row.cells[col].len();
+        let breaks = |s: &str| s.bytes().filter(|&b| b == b'\n').count() as isize;
+        let lines = breaks(&row.cells[col]) - breaks(&old);
+        let matches = csv_matches(opt, row.cells.iter().map(String::as_str), |i| {
+            row.cells.get(i).map(String::as_str)
+        });
+        if delta != 0 || lines != 0 {
+            let start = if opt.sort.is_some() { 0 } else { index + 1 };
+            for other in &mut self.rows[start..] {
+                if other.byte > byte {
+                    other.byte = (other.byte as isize + delta) as u32;
+                    other.line = other.line.saturating_add_signed(lines);
+                }
+            }
+        }
+        if !matches {
+            let removed = self.rows.remove(index);
+            self.cells -= removed.cells.len();
+            self.bytes -= removed.cells.iter().map(String::len).sum::<usize>();
+            return None;
+        }
+        if let Some(sort) = opt.sort.filter(|&(key, _)| key == col) {
+            let row = self.rows.remove(index);
+            let dest = self
+                .rows
+                .partition_point(|other| csv_order(other, &row, sort).is_lt());
+            self.rows.insert(dest, row);
+            return Some(dest);
+        }
+        Some(index)
+    }
+
+    pub(super) fn can_fill(&self, row: &Row, col: usize) -> bool {
+        self.cells + (col + 1).saturating_sub(row.cells.len()) <= 2_000_000
+    }
 }

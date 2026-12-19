@@ -44,11 +44,13 @@ mod indentation;
 mod insert_time;
 mod json_plugin;
 mod json_tools;
+mod json_view;
 mod large_editor;
 mod line_commands;
 mod line_endings;
 mod line_tools;
 mod linkage;
+mod local_history;
 mod markdown;
 mod markdown_export;
 mod markdown_parser;
@@ -73,6 +75,7 @@ mod recent_closed;
 mod recovery;
 mod reload;
 mod rename_draft;
+mod save_all;
 mod scratch;
 mod search_history;
 #[cfg(test)]
@@ -96,6 +99,8 @@ mod text_conversion;
 mod text_diff;
 mod text_processing;
 mod text_tools;
+mod tool_ui;
+mod typography;
 mod timing;
 mod typing_effects;
 mod ui_material;
@@ -103,6 +108,7 @@ mod undo_settings;
 mod update_diagnostics;
 mod updater;
 mod vertical_tabs;
+mod view_picker;
 mod web_tools;
 mod whitespace;
 mod windows;
@@ -186,6 +192,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             ime::install(&cc.egui_ctx);
+            typography::install_font_rendering(&cc.egui_ctx);
             #[cfg(target_os = "macos")]
             file_open::macos::bind(&cc.egui_ctx);
             let mut app: LiteTextApp = {
@@ -406,6 +413,7 @@ fn apply_style(ctx: &egui::Context, pal: &Palette) {
 /// 读入后直接在内存中把 lineGap 置 0，行盒恢复正常，中文基线与拉丁自然对齐。
 /// 剩余的微小偏差（中文墨迹中心 0.376em vs 数字 0.313em）用 y_offset_factor 光学校正。
 fn setup_fonts(ctx: &egui::Context) {
+    typography::install_font_rendering(ctx);
     ctx.set_fonts(build_font_definitions());
     ctx.data_mut(|data| data.insert_temp(egui::Id::new("cjktext_fonts"), true));
 }
@@ -652,6 +660,7 @@ struct LiteTextApp {
     legacy_theme: Option<Theme>,
     workspace_theme: workspace_theme::WorkspaceTheme,
     workspace_font_size: f32,
+    text_spacing: typography::Spacing,
     /// Last Markdown view chosen from the status bar. New Markdown documents
     /// open in this mode; it is persisted across app launches.
     #[serde(default)]
@@ -689,6 +698,14 @@ struct LiteTextApp {
     /// zero (the default) keeps manual saving only.
     #[serde(default)]
     auto_save_seconds: u32,
+    #[serde(default)]
+    history_settings: local_history::Settings,
+    #[serde(skip)]
+    local_history: local_history::State,
+    #[serde(skip)]
+    save_all: save_all::State,
+    #[serde(skip)]
+    json_view: json_view::State,
     #[serde(skip)]
     auto_save_state: std::collections::HashMap<u64, (u64, std::time::Instant)>,
     /// Optional visual feedback in source editors; legacy configurations stay off.
@@ -778,7 +795,11 @@ struct LiteTextApp {
     #[serde(skip)]
     advanced_search: advanced_search::State,
     #[serde(skip)]
+    folder_search: advanced_search::folder::State,
+    #[serde(skip)]
     data_tools: data_tools::State,
+    #[serde(skip)]
+    table_workspace: Option<Box<data_tools::State>>,
     #[serde(skip)]
     navigation: navigation::History,
     #[serde(skip)]
@@ -884,6 +905,7 @@ impl Default for LiteTextApp {
             legacy_theme: None,
             workspace_theme: Default::default(),
             workspace_font_size: 14.0,
+            text_spacing: Default::default(),
             markdown_mode: markdown::Mode::Source,
             scratch_dir: None,
             scratch: scratch::State::default(),
@@ -898,6 +920,10 @@ impl Default for LiteTextApp {
             minimap_mode: minimap::Mode::default(),
             restore_session_on_startup: true,
             auto_save_seconds: 0,
+            history_settings: Default::default(),
+            local_history: Default::default(),
+            save_all: Default::default(),
+            json_view: Default::default(),
             auto_save_state: Default::default(),
             typing_effects: false,
             command_palette: Default::default(),
@@ -941,7 +967,9 @@ impl Default for LiteTextApp {
             on_top: false,
             text_processing: Default::default(),
             advanced_search: Default::default(),
+            folder_search: Default::default(),
             data_tools: Default::default(),
+            table_workspace: None,
             navigation: Default::default(),
             hex_search: Default::default(),
             external_diff: Default::default(),
@@ -1270,6 +1298,8 @@ enum TabAction {
 enum MenuAction {
     Open,
     SaveAs,
+    SaveAll,
+    LocalHistory,
     ExportHtml,
     NewWindow,
     ReopenClosed,
@@ -1534,10 +1564,12 @@ impl LiteTextApp {
             );
             return false;
         }
+        let history_root = self.history_settings.enabled.then(|| self.history_root()).flatten();
         let Some(file) = self.files.iter_mut().find(|f| f.id == id) else {
             return false;
         };
         let mirror = file.scratch_path.clone();
+        let capture = local_history::Capture::before(&self.history_settings, file, target, expected);
         match recovery::save_document_checked(file, target, expected) {
             Ok(()) => {
                 if self
@@ -1549,6 +1581,9 @@ impl LiteTextApp {
                     self.io_error = None;
                 }
                 let path = file.path.clone();
+                if let Some(capture) = capture {
+                    self.local_history.record(history_root, &self.history_settings, file, capture);
+                }
                 self.recent_files.retain(|p| p != &path);
                 self.recent_files.insert(0, path);
                 self.recent_files.truncate(10);
@@ -2185,13 +2220,10 @@ fn paint_tab_label(
         return;
     }
     let font = FontId::proportional(12.0);
-    let title = elide_tab_title(title, text_rect.width(), |text| {
-        painter
-            .layout_no_wrap(text.to_owned(), font.clone(), color)
-            .size()
-            .x
-    });
-    let galley = painter.layout_no_wrap(title, font, color);
+    let spacing = typography::Spacing::current(painter.ctx());
+    let layout = |text: &str| painter.layout_job(spacing.caption(text, font.clone(), color));
+    let title = elide_tab_title(title, text_rect.width(), |text| layout(text).size().x);
+    let galley = layout(&title);
     // Center on the whole tab. Only move as far as a control requires.
     let mut pos = tab.center() - galley.size() * 0.5;
     pos.x = pos.x.min(text_rect.right() - galley.size().x).max(text_rect.left());
@@ -2426,6 +2458,7 @@ impl eframe::App for LiteTextApp {
             .enabled
             .then(std::time::Instant::now);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        self.text_spacing.publish(ctx);
         // Sizes are whole points: the shortcuts step by 1 and the settings
         // control has no half-point precision.
         self.workspace_font_size = if self.workspace_font_size.is_finite() {
@@ -2575,6 +2608,9 @@ impl eframe::App for LiteTextApp {
                 if shortcuts_blocked {
                     ui.disable();
                 }
+                if self.show_table_workspace(ui, pal) {
+                    return;
+                }
                 let file = active_id.and_then(|id| self.files.iter_mut().find(|f| f.id == id));
                 match file {
                     None => welcome_screen(ui, self, pal),
@@ -2611,10 +2647,13 @@ impl eframe::App for LiteTextApp {
         self.observe_diagnostics();
         self.command_palette(ctx, pal);
         self.settings_window(ctx, pal);
-        self.text_processing_window(ctx);
+        self.text_processing_window(ctx, pal);
         self.advanced_search_window(ctx, pal);
+        self.folder_search_window(ctx, pal);
         self.data_window(ctx, pal);
-        self.plugin_error_window(ctx);
+        self.json_view_window(ctx, pal);
+        self.local_history_window(ctx, pal);
+        self.plugin_error_window(ctx, pal);
         self.curl_target_menu(ctx, pal);
         self.text_diff_window(ctx, pal);
         self.external_diff_window(ctx, pal);
@@ -2622,6 +2661,7 @@ impl eframe::App for LiteTextApp {
         self.inspector_popup_window(ctx, pal);
         // Handle save after TextEdit so this frame's input is included.
         self.finish_shortcut_save(ctx, pending_shortcut);
+        self.save_all_tick(ctx, pal);
         // Let edits, Save As and tab-close requests reset or suspend idle save
         // before a timer that expired in this frame can write the original.
         self.auto_save_tick(ctx);
@@ -2783,6 +2823,14 @@ impl LiteTextApp {
                         if save_as.clicked() {
                             action = Some(MenuAction::SaveAs);
                         }
+                        let save_all = if self.lang == Lang::ZhCn { "全部保存" } else { "Save all" };
+                        if ui.add_enabled_ui(!self.shortcuts_blocked() && self.can_save_all(), |ui| app_menu_row(ui, save_all, false, pal)).inner.clicked() {
+                            action = Some(MenuAction::SaveAll);
+                        }
+                        let history = if self.lang == Lang::ZhCn { "本地历史版本" } else { "Local history" };
+                        if ui.add_enabled_ui(!self.shortcuts_blocked(), |ui| app_menu_row(ui, history, false, pal)).inner.clicked() {
+                            action = Some(MenuAction::LocalHistory);
+                        }
                         let export_enabled = self.active().is_some_and(markdown::is_markdown)
                             && !self.shortcuts_blocked();
                         let export_label = if self.lang == Lang::ZhCn {
@@ -2835,7 +2883,7 @@ impl LiteTextApp {
                         app_menu_separator(ui, pal);
                         let processing = ui
                             .add_enabled_ui(!self.shortcuts_blocked(), |ui| {
-                                app_menu_row(ui, processing_label, self.text_processing.open, pal)
+                                app_menu_row(ui, processing_label, self.text_processing.is_open(), pal)
                             })
                             .inner;
                         if processing.clicked() {
@@ -2912,7 +2960,7 @@ impl LiteTextApp {
                             ));
                             let enabled = !self.shortcuts_blocked()
                                 && self.active().is_some_and(|f| {
-                                    f.view == ViewMode::Text
+                                    f.view == ViewMode::Text && !f.in_table()
                                         && !f.is_binary
                                         && f.draft_text.is_some()
                                 });
@@ -3014,6 +3062,7 @@ impl LiteTextApp {
                             let enabled = !self.shortcuts_blocked()
                                 && self.active().is_some_and(|f| {
                                     f.view == ViewMode::Text
+                                        && !f.in_table()
                                         && !f.is_binary
                                         && f.draft_text.is_some()
                                 });
@@ -3065,6 +3114,7 @@ impl LiteTextApp {
                             let enabled = !self.shortcuts_blocked()
                                 && self.active().is_some_and(|f| {
                                     f.view == ViewMode::Text
+                                        && !f.in_table()
                                         && !f.is_binary
                                         && f.draft_text.is_some()
                                 });
@@ -3206,10 +3256,12 @@ impl LiteTextApp {
             Some(MenuAction::SaveAs) => {
                 self.save_as();
             }
+            Some(MenuAction::SaveAll) => self.request_save_all(),
+            Some(MenuAction::LocalHistory) => self.open_local_history(self.active_id),
             Some(MenuAction::ExportHtml) => self.export_markdown_html(),
             Some(MenuAction::NewWindow) => self.open_new_window(),
             Some(MenuAction::ReopenClosed) => self.reopen_closed_tab(),
-            Some(MenuAction::TextProcessing) => self.text_processing.open = true,
+            Some(MenuAction::TextProcessing) => self.text_processing.open(),
             Some(MenuAction::CompareText) => self.text_diff.open = true,
             Some(MenuAction::Recent(path)) => self.open_paths(vec![path]),
             Some(MenuAction::Settings) => {
@@ -3665,6 +3717,7 @@ impl LiteTextApp {
         if let Some(file) = self.active_mut()
             && file.view == ViewMode::Text
             && file.draft_text.is_some()
+            && !file.in_table()
         {
             // Rendered Markdown has no source TextEdit to wrap,
             // reveal whitespace in or paint marks on. Huge
@@ -3718,11 +3771,15 @@ impl LiteTextApp {
         // or the value popup must not turn the status menus into dead zones.
         let language_enabled = !self.status_controls_blocked() && !file.is_binary;
         let markdown_picker = file.view == ViewMode::Text && markdown::is_markdown(file);
+        let table_format = file.table_format();
+        let preview = file.in_table();
+        let source_enabled = language_enabled && !preview;
         let mut language_change = None;
         let mut tab_change = None;
         let mut ending_change = None;
         let mut encoding_change = None;
         let mut markdown_change = None;
+        let mut table_change = None;
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::new()
@@ -3731,65 +3788,74 @@ impl LiteTextApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    // Reserve the end of the metadata strip for LF and the view icon,
+                    // even with a vertical tab bar in a narrow window.
+                    let compact = table_format.is_some() && ui.available_width() < 640.;
                     if file.editor_state.read_only {
-                        ui.colored_label(pal.accent, if self.lang == Lang::ZhCn {"只读"} else {"Read only"});
+                        let label = if self.lang == Lang::ZhCn { "只读" } else { "Read only" };
+                        ui.colored_label(pal.accent, label);
                     }
-                    language_change = workspace_theme::language_picker(
-                        ui,
-                        file,
-                        self.lang,
-                        pal,
-                        language_enabled,
-                    );
-                    ui.separator();
+                    if !compact || ui.available_width() >= 400. {
+                        language_change = workspace_theme::language_picker(
+                            ui, file, self.lang, pal, source_enabled,
+                        );
+                        ui.separator();
+                    }
                     ui.label(RichText::new(&size_label).color(pal.accent).size(12.0));
+                    if !compact {
+                        ui.separator();
+                        ui.label(RichText::new(&info).color(pal.text_faint).size(12.0));
+                    }
                     ui.separator();
-                    ui.label(RichText::new(&info).color(pal.text_faint).size(12.0));
-                    ui.separator();
+                    let writable = source_enabled && !file.editor_state.read_only;
                     if file.draft_text.is_some() {
-                        encoding_change =
-                            encoding_ui::picker(ui, file, self.lang, pal, language_enabled && !file.editor_state.read_only);
+                        encoding_change = encoding_ui::picker(ui, file, self.lang, pal, writable);
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(t.encoding_binary)
-                                    .color(pal.text_faint)
-                                    .size(12.0),
+                                RichText::new(t.encoding_binary).color(pal.text_faint).size(12.0),
                             )
                             .selectable(false),
                         );
                     }
-                    ui.separator();
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(if file.editor_state.selected_characters == 0 {
-                                t.cursor_line.replace(
-                                    "{n}",
-                                    &(file.editor_state.cursor_line + 1).to_string(),
-                                )
-                            } else {
-                                t.selected_characters.replace(
-                                    "{n}",
-                                    &file.editor_state.selected_characters.to_string(),
-                                )
-                            })
-                            .color(pal.text_faint)
-                            .size(12.0),
-                        )
-                        .selectable(false),
-                    );
-                    ui.separator();
-                    tab_change =
-                        whitespace::picker(ui, self.tab_mode, self.lang, pal, language_enabled);
+                    if !compact {
+                        ui.separator();
+                        let cursor_info = if file.editor_state.selected_characters == 0 {
+                            t.cursor_line.replace("{n}", &(file.editor_state.cursor_line + 1).to_string())
+                        } else {
+                            t.selected_characters.replace("{n}", &file.editor_state.selected_characters.to_string())
+                        };
+                        if table_format.is_some() {
+                            // Keep the view icon in place when the cursor label changes to a preview notice.
+                            let notice = if self.lang == Lang::ZhCn { "表格视图" } else { "Table view" };
+                            let layout = |text| ui.painter().layout_no_wrap(text, FontId::proportional(12.), pal.text_faint);
+                            let cursor = layout(cursor_info);
+                            let notice = layout(notice.into());
+                            let size = cursor.size().max(notice.size());
+                            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                            let text = if preview { notice } else { cursor };
+                            ui.painter().galley(rect.center() - text.size() * 0.5, text, pal.text_faint);
+                        } else {
+                            ui.add(
+                                egui::Label::new(RichText::new(cursor_info).color(pal.text_faint).size(12.0))
+                                    .selectable(false),
+                            );
+                        }
+                    }
+                    if table_format.is_none() || ui.available_width() >= 285. {
+                        ui.separator();
+                        tab_change = whitespace::picker(ui, self.tab_mode, self.lang, pal, source_enabled);
+                    }
                     if file.view == ViewMode::Text && !file.is_binary {
                         ui.separator();
-                        ending_change =
-                            line_endings::picker(ui, file, self.lang, pal, language_enabled && !file.editor_state.read_only);
+                        ending_change = line_endings::picker(ui, file, self.lang, pal, writable);
                     }
                     if markdown_picker {
                         ui.separator();
-                        markdown_change =
-                            markdown::picker(ui, file, self.lang, pal, language_enabled);
+                        markdown_change = markdown::picker(ui, file, self.lang, pal, language_enabled);
+                    } else if let Some(format) = table_format {
+                        ui.separator();
+                        table_change = file.table_picker(ui, pal, self.lang, language_enabled, format);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3820,6 +3886,9 @@ impl LiteTextApp {
             })
             .response
             .on_hover_text(t.lines_info(file.line_count()));
+        if let Some(table) = table_change {
+            self.set_table_view(ctx, table);
+        }
         if let Some(language) = language_change {
             let theme = self.workspace_theme.clone();
             if let Some(file) = self.active_mut() {
@@ -4156,17 +4225,13 @@ impl LiteTextApp {
                                 }
                                 settings_row(ui, |ui| {
                                     let zh = self.lang == Lang::ZhCn;
-                                    ui.label(RichText::new(if zh { "文字删除特效" } else { "Text deletion effects" }).size(13.0))
-                                        .on_hover_text(if zh {
-                                            "删除文字时从右向左擦除；输入保持正常，编辑立即生效。仅源文本编辑区。"
-                                        } else {
-                                            "Wipe deleted text from right to left; normal typing and immediate editing. Source editors only."
-                                        });
+                                    ui.label(RichText::new(if zh { "本地历史版本" } else { "Local history" }).size(13.0))
+                                        .on_hover_text(if zh { "保存时在本机保留未加密快照。通过菜单 → 本地历史版本管理和清理。" } else { "Keep unencrypted local snapshots on save. Manage them via Menu → Local history." });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let options = vec![(if zh { "否" } else { "No" }.to_owned(), false), (if zh { "是" } else { "Yes" }.to_owned(), true)];
-                                        if let Some(value) = dropdown(ui, pal, egui::Id::new("settings_typing_effects"),
-                                            if self.typing_effects { options[1].0.clone() } else { options[0].0.clone() }, options, SETTINGS_SELECT_WIDTH) {
-                                            self.typing_effects = value; ui.ctx().request_repaint();
+                                        let options = vec![(if zh { "关闭" } else { "Off" }.to_owned(), false), (if zh { "开启" } else { "On" }.to_owned(), true)];
+                                        let current = options[usize::from(self.history_settings.enabled)].0.clone();
+                                        if let Some(enabled) = dropdown(ui, pal, egui::Id::new("settings_local_history"), current, options, SETTINGS_SELECT_WIDTH) {
+                                            self.history_settings.enabled = enabled;
                                         }
                                     });
                                 });
@@ -4450,6 +4515,28 @@ impl LiteTextApp {
                     .size(11.0)
                     .color(pal.text_faint),
             );
+            settings_row(ui, |ui| {
+                let label = if zh { "文字删除特效" } else { "Text deletion effects" };
+                ui.label(RichText::new(label).size(13.0)).on_hover_text(if zh {
+                    "删除文字时从右向左擦除；输入保持正常，编辑立即生效。仅源文本编辑区。"
+                } else {
+                    "Wipe deleted text from right to left; normal typing and immediate editing. Source editors only."
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let options = vec![
+                        (if zh { "否" } else { "No" }.to_owned(), false),
+                        (if zh { "是" } else { "Yes" }.to_owned(), true),
+                    ];
+                    let current = options[usize::from(self.typing_effects)].0.clone();
+                    if let Some(value) = dropdown(
+                        ui, pal, egui::Id::new("settings_typing_effects"), current, options, SETTINGS_SELECT_WIDTH,
+                    ) {
+                        self.typing_effects = value;
+                        ui.ctx().request_repaint();
+                    }
+                });
+            });
+            self.text_spacing.picker(ui, zh, self.workspace_font_size, pal);
         });
         ui.add_space(8.0);
         self.font_scan.poll();
@@ -4791,17 +4878,14 @@ fn app_menu_row(ui: &mut egui::Ui, label: &str, active: bool, pal: &Palette) -> 
         pal.text_main
     };
     let padding = app_menu_padding(ui, pal);
+    let layout = |text: &str| tool_ui::caption_galley(ui, text, font.clone(), color, f32::INFINITY);
     let text = elide_tab_title(label, (rect.width() - 2.0 * padding).max(0.0), |text| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), color)
-            .size()
-            .x
+        layout(text).size().x
     });
-    ui.painter_at(rect).text(
-        egui::pos2(rect.left() + padding, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        text,
-        font,
+    let galley = layout(&text);
+    ui.painter_at(rect).galley(
+        egui::pos2(rect.left() + padding, rect.center().y - galley.size().y * 0.5),
+        galley,
         color,
     );
     resp
@@ -4821,14 +4905,7 @@ fn app_menu_width(ui: &egui::Ui, labels: &[&str], pal: &Palette) -> f32 {
     labels
         .iter()
         .map(|label| {
-            ui.painter()
-                .layout_no_wrap(
-                    (*label).to_owned(),
-                    FontId::proportional(13.0),
-                    pal.text_main,
-                )
-                .size()
-                .x
+            tool_ui::caption_galley(ui, label, FontId::proportional(13.), pal.text_main, f32::INFINITY).size().x
         })
         .fold(0.0f32, f32::max)
         + 2.0 * app_menu_padding(ui, pal)
@@ -6000,7 +6077,7 @@ fn hex_view(
 
     let font_size = opts.font_size - 0.5;
     let mono = FontId::monospace(font_size);
-    let row_height = editor::row_height(ui, &mono) + 3.0;
+    let row_height = editor::native_row_height(ui, &mono) + 3.0;
     editor::scroll_style(ui, pal);
     // 字符间距必须取自真实排版的字形位置差（egui 逐字形做物理像素取整），
     // 用单字符 galley 的宽度测量会得到未取整值，导致高亮与字形错位。

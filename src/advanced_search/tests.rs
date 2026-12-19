@@ -233,6 +233,9 @@ fn selection_is_frozen_for_regex_replace_and_one_undo_in_both_editors() {
         draft(&mut app, &original);
         let file = app.active_mut().unwrap();
         file.encoding = crate::recovery::Encoding::Utf16Le;
+        if large {
+            file.activate_large(&ctx);
+        }
         let start = prefix.chars().count();
         file.editor_state.cursor = Some(egui::text::CCursorRange::two(
             egui::text::CCursor::new(start + selected.chars().count()),
@@ -252,7 +255,10 @@ fn selection_is_frozen_for_regex_replace_and_one_undo_in_both_editors() {
         app.focus_editor = None;
         run(&mut state, &mut app, &ctx, Action::Replace).unwrap();
         assert_eq!(app.focus_editor, app.active_id);
-        assert!(app.active().unwrap().editor_state.focus_requested);
+        let editor = &app.active().unwrap().editor_state;
+        assert!(editor.focus_requested);
+        assert!(editor.pending_selection.is_none());
+        assert_eq!(editor.cursor.unwrap().primary.index, start);
         assert_eq!(
             app.active().unwrap().draft_text.as_deref(),
             Some(format!("{prefix}狗1 和 狗22\r\n猫3").as_str())
@@ -374,6 +380,10 @@ fn export_is_utf8_and_refuses_an_open_original() {
     let mut app = LiteTextApp::default();
     app.open_paths(vec![from.clone()]);
     assert!(export(&app, &from, "other").is_err());
+    let alias = dir.path().join("alias.txt");
+    std::fs::hard_link(&from, &alias).unwrap();
+    assert!(export(&app, &alias, "other").is_err());
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), "original");
     assert_eq!(std::fs::read_to_string(from).unwrap(), "original");
     export(&app, &to, "中文\r\n").unwrap();
     assert_eq!(std::fs::read(to).unwrap(), "中文\r\n".as_bytes());

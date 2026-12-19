@@ -83,7 +83,7 @@ impl LiteTextApp {
             let Some(file) = self
                 .files
                 .iter_mut()
-                .find(|f| f.id == dest.id && multi_edit::available(f))
+                .find(|f| f.id == dest.id && (multi_edit::available(f) || f.in_table()))
             else {
                 continue;
             };
@@ -91,6 +91,7 @@ impl LiteTextApp {
             if let Some(prev) = history.current.replace(dest) {
                 to.push(prev);
             }
+            file.leave_table();
             let s = &mut file.editor_state;
             s.folds.expand_all();
             s.tools.current = None;
