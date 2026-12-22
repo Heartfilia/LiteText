@@ -125,7 +125,7 @@ fn cjk(c: char) -> bool {
 struct Probe {
     latin: f32,
     han: f32,
-    baseline_delta: f32,
+    latin_ascent: f32,
 }
 
 impl Probe {
@@ -145,7 +145,8 @@ impl Probe {
         Some(Self {
             latin: (center(&glyphs[0]) + center(&glyphs[1])) * 0.5,
             han: center(&glyphs[2]),
-            baseline_delta: ((glyphs[0].pos.y - glyphs[2].pos.y) * ppp).round(),
+            latin_ascent: glyphs[0].font_impl_ascent
+                + 0.5 * (glyphs[0].font_height - glyphs[0].font_impl_height),
         })
     }
 }
@@ -194,13 +195,18 @@ fn correct(fonts: &Fonts, galley: &mut Arc<Galley>, probes: &mut Vec<(FontId, Op
         let Some(reference) = probe(anchor) else {
             continue;
         };
-        let target = (anchor.pos.y * ppp).round()
-            + reference.latin
-            + if cjk(anchor.chr) {
-                reference.baseline_delta
-            } else {
-                0.
-            };
+        // Reproduce epaint's Latin baseline in THIS row. A natural-height
+        // probe and a Markdown cell round their leading differently. Adding
+        // the probe's rounded baseline delta can put a Han-only cell a whole
+        // pixel away from the adjacent number, especially at fractional DPI.
+        let baseline = if cjk(anchor.chr) {
+            let height = (row.rect.height() * ppp).round() / ppp;
+            let leading = format(anchor).valign.to_factor() * (height - anchor.line_height);
+            (row.rect.top() * ppp).round() + ((reference.latin_ascent + leading) * ppp).round()
+        } else {
+            (anchor.pos.y * ppp).round()
+        };
+        let target = baseline + reference.latin;
         // In epaint each nonempty glyph owns one quad. Decorations, selection
         // and cursor geometry are separate; leave their logical boxes intact.
         let glyphs = row
@@ -226,7 +232,9 @@ fn correct(fonts: &Fonts, galley: &mut Arc<Galley>, probes: &mut Vec<(FontId, Op
             };
             let center = (g.pos.y * ppp).round() + if is_cjk { sample.han } else { sample.latin };
             let limit = fmt.font_id.size * ppp * 0.25;
-            let dy = (target - center).clamp(-limit, limit).round() / ppp;
+            // Round ties consistently across runs on opposite sides of the
+            // target (regular, bold and inline code may share one row).
+            let dy = ((target - center).clamp(-limit, limit) + 0.5).floor() / ppp;
             if dy != 0. {
                 // Shape::scale changes mesh vertices but not the glyph metrics.
                 let scale = (quad[2].pos.y - quad[0].pos.y) / g.uv_rect.size.y;

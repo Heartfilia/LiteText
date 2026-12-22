@@ -100,6 +100,50 @@ pub(crate) fn painted(output: &FullOutput, label: &str) -> Arc<Galley> {
 }
 
 #[test]
+fn separate_markdown_cells_use_the_baseline_of_the_actual_line_box() {
+    let Some(ctx) = context() else { return };
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        let output = ctx.run(input(scale), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                for size in [14., 15.5, 17., 18.5, 21.] {
+                    for step in 0..10 {
+                        for (x, label) in [(10., "H0"), (100., "中")] {
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                label.into(),
+                                FontId::proportional(size),
+                                Color32::WHITE,
+                            );
+                            job.sections[0].format.line_height =
+                                Some(size * 1.35 + step as f32 * 0.1);
+                            ui.painter().galley(
+                                pos2(x, 30.),
+                                ui.painter().layout_job(job),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
+                }
+            });
+        });
+        let centers: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let Shape::Text(t) = &s.shape else {
+                    return None;
+                };
+                let v = &t.galley.rows[0].visuals.mesh.vertices;
+                Some((v[0].pos.y + v[2].pos.y) * 0.5 * scale)
+            })
+            .collect();
+        assert_eq!(centers.len(), 100);
+        for &[latin, han] in centers.as_chunks::<2>().0 {
+            assert!((latin - han).abs() <= 1.01, "{scale}×: {latin} vs {han}");
+        }
+    }
+}
+
+#[test]
 fn scrolling_a_shared_document_paints_only_nearby_rows_in_each_pane() {
     let Some(ctx) = context() else { return };
     let mut original = None;
