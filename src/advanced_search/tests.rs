@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+fn mixed_script_ink_in_search_result_title_and_preview() {
+    use crate::typography::ink_tests::{context, painted};
+    let Some(ctx) = context() else { return };
+    let row = scan::Row {
+        tab: 0,
+        line: 10,
+        column: 4,
+        characters: 3..6,
+        preview: "结果 H0中".into(),
+    };
+    ctx.set_pixels_per_point(1.25);
+    let output = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            tool_ui::style(ui, &crate::DARK);
+            search_row(ui, &crate::DARK, 28., "文件 H0中.log", &row);
+        });
+    });
+    painted(&output, "文件 H0中.log");
+    painted(&output, "结果 H0中");
+}
+
 fn draft(app: &mut LiteTextApp, source: &str) {
     app.new_document();
     let file = app.active_mut().unwrap();

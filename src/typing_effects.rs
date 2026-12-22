@@ -198,6 +198,13 @@ fn deleted_galley(
             row.visuals = Default::default();
             continue;
         }
+        // This paint-only copy has quads for deleted glyphs only. Keep their
+        // mapping exact for the shared text pass even after an ASCII prefix.
+        for (index, glyph) in row.glyphs.iter_mut().enumerate() {
+            if !columns.contains(&index) || glyph.chr.is_whitespace() {
+                glyph.uv_rect = Default::default();
+            }
+        }
         let source = &row.visuals.mesh;
         let mut mesh = egui::Mesh::with_texture(source.texture_id);
         let mut indices = vec![None; source.vertices.len()];
@@ -329,8 +336,8 @@ fn make_erase(old: &Snapshot, current: &Snapshot, range: Range<usize>, now: f64)
         column,
         left,
         right,
-        top: bounds.top(),
-        bottom: bounds.bottom(),
+        top: bounds.top().min(row.rect.top()),
+        bottom: bounds.bottom().max(row.rect.bottom()),
         started: now,
         duration: DURATION,
         source: old.clone(),
@@ -616,6 +623,39 @@ mod tests {
         edit.store(&ctx, egui::Id::new("erase_test"));
         frame(&ctx, &mut state, text, 0.01, vec![]);
         (ctx, state)
+    }
+
+    #[test]
+    fn mixed_script_ink_stays_aligned_in_deletion_after_ascii_prefix() {
+        use crate::typography::ink_tests::{context, painted};
+        let Some(ctx) = context() else { return };
+        let mut text = String::from("abcH0中xyz");
+        let mut state = State::default();
+        let id = egui::Id::new("erase_test");
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("typing_effects_enabled"), true));
+        ctx.memory_mut(|m| m.request_focus(id));
+        frame(&ctx, &mut state, &mut text, 0., vec![]);
+        let mut edit = egui::TextEdit::load_state(&ctx, id).unwrap();
+        edit.cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(3),
+                egui::text::CCursor::new(6),
+            )));
+        edit.store(&ctx, id);
+        let original = frame(&ctx, &mut state, &mut text, 0.01, vec![]);
+        let deleted = frame(
+            &ctx,
+            &mut state,
+            &mut text,
+            0.02,
+            vec![key(egui::Key::Backspace)],
+        );
+        assert_eq!(text, "abcxyz");
+        let before = painted(&original, "abcH0中xyz");
+        let ghost = painted(&deleted, "abcH0中xyz");
+        let row = &before.rows[0].visuals;
+        let quads = &row.mesh.vertices[row.glyph_vertex_range.clone()];
+        assert_eq!(ghost.rows[0].visuals.mesh.vertices, quads[12..24]);
     }
 
     #[test]

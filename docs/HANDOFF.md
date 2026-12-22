@@ -1,6 +1,6 @@
-# LiteText 开发交接 · v0.5.0
+# LiteText 开发交接 · v0.5.1
 
-**当前迭代：v0.5.0，开发中。** 基线为已发布的 [v0.4.0](https://github.com/Heartfilia/LiteText/releases/tag/v0.4.0)（`416f7f8`）。本轮操作与限制见 [保存与历史](../README.md#全部保存与本地历史版本) 和 [JSON 阅读与对比](../README.md#json-树形视图与结构化对比)，发布范围见 [更新说明草案](releases/v0.5.0.md)。
+**v0.5.1** 基于 [v0.5.0](https://github.com/Heartfilia/LiteText/releases/tag/v0.5.0)（`de9f888`），包含 Windows 重复打开文件、全局混排修复和两档字距调整。见[更新说明](releases/v0.5.1.md)与[发布页面](https://github.com/Heartfilia/LiteText/releases/tag/v0.5.1)。
 
 ## 1. 接手先确认现场
 
@@ -22,9 +22,15 @@ git diff --cached --stat
 
 LiteText 是 Rust 2024 + eframe/egui 0.31 的轻量原生编辑器，面向临时编辑、日志整理、结构化文本和只读 HEX。优先本地处理、可撤销和数据安全，不做 IDE。本轮不重写大文件存储。
 
-### v0.5.0 第十一轮 · 工作区字体与字距
+### v0.5.0 后续 · Windows 文件唤回
 
-- `src/main.rs` 的 `font_ui` 包含「文字删除特效」开关。`src/typography.rs` 的三档间距仅改变水平方向，统一沿用原舒适档行高。`src/editor.rs` 的 `native_row_height` 直接读取字体度量，供 HEX 和 Markdown 分栏使用。
+- 新增 `src/file_open/activation.rs` 和 `src/new_window/activation_tests.rs`。普通文件启动先经 `new_window::start_for_paths`，利用现有窗口锁和 `tab_transfer` 收件线程匹配路径；窗口回复后再决定是否创建新窗口。旧窗口缺少 `file-activation-v1` 标记时跳过，5 秒内未确认的路径按原流程打开。启动锁 `file-open.lock` 位于应用数据目录。
+- 隔离 HOME 回归 **1071 通过、16 忽略、0 失败**，严格 Clippy 通过。`cargo test --locked activation_tests` 可单独复测。临时工程略过 TLS 原生依赖和 Windows 资源嵌入后完成 Windows x64 / ARM64 类型检查，实机需确认 Explorer 文件关联指向新版，尤其是最小化窗口还原和前台焦点。
+
+### v0.5.0 后续 · 工作区字体与字距
+
+- `src/main.rs` 的 `font_ui` 包含「文字删除特效」开关。`src/typography.rs` 的「默认」「宽松」两档间距仅改变水平方向，统一沿用原舒适档行高。`src/editor.rs` 的 `native_row_height` 直接读取字体度量，供 HEX 和 Markdown 分栏使用。
+- `src/typography/alignment.rs` 与 `src/typography/alignment/tests.rs` 是新增文件。应用启动和测试均在字体图集上传前注册绘制校正。仅绘制副本可截取视口附近的行，原始布局仍供命中和编辑使用。避免在各模块重复调整基线。字体列表中的图片预览由 `src/fonts.rs` 独立栅格化。
 
 ### v0.5.0 第十轮 · 缩进参考线
 
@@ -163,6 +169,10 @@ git status --short --branch -uall
 4. **记录结果。** 按实际结果更新 README、路线图及相关发布说明；改动交接状态时更新本文日期、基线、未提交文件和剩余风险。报告本地验证与未验证项，不把上轮结果当作新提交的验证。
 
 ### 上次验证及复现样例
+
+v0.5.0 后续字距调整：`src/typography.rs` 保留 `Compact`（默认）和 `Comfortable`（宽松），旧配置中的 `Airy` 作为 `Comfortable` 的反序列化别名。隔离 HOME 回归 **1054 通过、16 忽略、0 失败**，严格 Clippy 和两档字距离屏预览通过。
+
+v0.5.0 后续全局混排：macOS arm64 隔离 HOME 回归 **1066 通过、16 忽略、0 失败**，严格 Clippy 通过。另行运行 `preview_typography`、`preview_display_sampling`、`preview_workspace_tables`、`preview_tool_windows` 四项离屏预览。Windows x64 / ARM64 MSVC 仅在临时工程中交叉检查字体加载、绘制和 Windows 专项测试代码；整包交叉检查受限于本地缺少 Windows C 头文件。待 Windows 实机运行 `cargo test --locked -- windows_system_fallbacks_align_across_dpi mixed_script_ink typography::alignment`，核对微软雅黑和其他已安装候选、125% / 150% 缩放及跨屏切换。
 
 v0.5.0 第十一轮：macOS arm64 隔离 HOME，完整 Rust 回归 **1053 通过、16 忽略、0 失败**，严格 Clippy 通过。另行运行三档字距离屏预览，验证切换时设置按钮及预览起点固定。
 

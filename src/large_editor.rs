@@ -41,7 +41,7 @@ pub(crate) struct State {
     visual_starts: Vec<usize>,
     visual_rows: Vec<usize>,
     visual_width: Option<u32>,
-    font_key: Option<(u32, u32, crate::typography::Spacing)>,
+    font_key: Option<(u32, u32, crate::typography::Spacing, u64)>,
     fold_generation: Option<u64>,
     visible_lines: Vec<usize>,
     fingerprints: Vec<u64>,
@@ -73,7 +73,7 @@ pub(crate) struct Viewport {
     visual_starts: Vec<usize>,
     visual_rows: Vec<usize>,
     visual_width: Option<u32>,
-    font_key: Option<(u32, u32, crate::typography::Spacing)>,
+    font_key: Option<(u32, u32, crate::typography::Spacing, u64)>,
     fold_generation: Option<u64>,
     visible_lines: Vec<usize>,
     ime_selection: Option<egui::text::CCursorRange>,
@@ -889,7 +889,12 @@ impl State {
         wrap: bool,
     ) {
         let spacing = crate::typography::Spacing::current(ui.ctx());
-        let font_key = (font.size.to_bits(), ui.pixels_per_point().to_bits(), spacing);
+        let font_key = (
+            font.size.to_bits(),
+            ui.pixels_per_point().to_bits(),
+            spacing,
+            crate::fonts::workspace_revision(ui.ctx()),
+        );
         if self.font_key != Some(font_key) {
             self.font_key = Some(font_key);
             self.wrap_key = None;
@@ -2360,6 +2365,34 @@ mod tests {
     }
 
     #[test]
+    fn changing_workspace_face_rebuilds_mixed_line_wraps_at_the_same_size() {
+        let ctx = egui::Context::default();
+        let font = FontId::monospace(14.);
+        let text = "iiiiii中文".repeat(25);
+        let choice = crate::fonts::Choice {
+            family: "HarmonyOS Sans".into(),
+            path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/fonts/HarmonyOS_Sans_Regular.ttf"),
+            index: 0,
+        };
+        let mut state = State::default();
+        state.index(&text);
+        let mut counts = Vec::new();
+        for selected in [None, Some(&choice), None] {
+            crate::fonts::apply(&ctx, selected);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    state.visual_index(ui, &text, &font, &crate::DARK, 240., true);
+                });
+            });
+            counts.push(state.visual_rows[0]);
+        }
+        assert!(counts[1] < counts[0]);
+        assert_eq!(counts[0], counts[2]);
+        assert_eq!(state.revision, 0);
+    }
+
+    #[test]
     fn changing_spacing_rebuilds_wrap_cache_without_editing() {
         use crate::typography::Spacing;
         let ctx = egui::Context::default();
@@ -2369,7 +2402,7 @@ mod tests {
         let mut state = State::default();
         state.index(&text);
         let mut counts = Vec::new();
-        for spacing in [Spacing::Compact, Spacing::Airy, Spacing::Compact] {
+        for spacing in [Spacing::Compact, Spacing::Comfortable, Spacing::Compact] {
             spacing.publish(&ctx);
             let _ = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {

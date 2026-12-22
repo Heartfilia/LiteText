@@ -3,6 +3,10 @@
 use crate::{LiteTextApp, Palette, paint_tab_title, tab_close_button};
 use eframe::egui::{self, Context, Id, Pos2, Rect, Vec2, pos2, vec2};
 
+pub(crate) fn preview_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Tooltip, Id::new("dragged_tab"))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Drag {
     pub(crate) id: u64,
@@ -198,10 +202,7 @@ impl LiteTextApp {
         let Some(file) = self.files.iter().find(|f| f.id == id) else {
             return;
         };
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Tooltip,
-            Id::new("dragged_tab"),
-        ));
+        let painter = ctx.layer_painter(preview_layer());
         let shadow = egui::epaint::Shadow {
             offset: [0, 3],
             blur: 10,

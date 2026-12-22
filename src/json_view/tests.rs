@@ -1,5 +1,30 @@
 use super::*;
 
+#[test]
+fn mixed_script_ink_in_tree_and_structural_diff() {
+    use crate::typography::ink_tests::{context, painted};
+    let Some(ctx) = context() else { return };
+    ctx.set_pixels_per_point(1.5);
+    for compare in [false, true] {
+        let result = Snapshot::build(
+            r#"{"key":"H0中"}"#.into(),
+            compare.then(|| r#"{"key":"new"}"#.into()),
+        )
+        .unwrap();
+        let mut state = State {
+            compare,
+            result: Some(result),
+            ..Default::default()
+        };
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                state.rows(ui, &crate::LIGHT, true);
+            });
+        });
+        painted(&output, "H0中");
+    }
+}
+
 fn add(app: &mut LiteTextApp, json: &str) {
     app.new_document();
     let file = app.active_mut().unwrap();

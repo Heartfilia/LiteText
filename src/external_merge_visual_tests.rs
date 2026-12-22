@@ -253,7 +253,7 @@ fn conflict_capture_background(ctx: &egui::Context, app: &LiteTextApp) {
 fn capture_conflict_ui(app: &mut LiteTextApp, overwrite: bool, output_path: &str) {
     let ctx = egui::Context::default();
     ctx.set_pixels_per_point(1.0);
-    ctx.set_fonts(crate::build_font_definitions());
+    crate::setup_fonts(&ctx);
     crate::apply_style(&ctx, &crate::LIGHT);
     let mut textures = HashMap::new();
     const FRAMES: usize = 10;
@@ -407,7 +407,7 @@ fn capture_settings_material() {
         app.applied = Some(pal);
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
-        ctx.set_fonts(crate::build_font_definitions());
+        crate::setup_fonts(&ctx);
         crate::apply_style(&ctx, &pal);
         if output_path.contains("settings-font") {
             app.font_page = true;

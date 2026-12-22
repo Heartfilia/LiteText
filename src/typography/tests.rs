@@ -11,7 +11,7 @@ fn mixed_text_keeps_positions_across_highlight_boundaries() {
             CentralPanel::default().show(ctx, |ui| {
                 let font = FontId::monospace(14.);
                 let mut previous = None;
-                for spacing in [Spacing::Compact, Spacing::Comfortable, Spacing::Airy] {
+                for spacing in Spacing::ALL {
                     let metrics = spacing.metrics(ui, &font);
                     let text = "2026-12-18 订单更新\n\n状态：已发货\n";
                     let mut plain =
@@ -98,7 +98,7 @@ fn preview_typography() {
                 CentralPanel::default()
                     .frame(egui::Frame::new().fill(pal.bg_window).inner_margin(24))
                     .show(ctx, |ui| {
-                        for mode in [Spacing::Compact, Spacing::Comfortable, Spacing::Airy] {
+                        for mode in Spacing::ALL {
                             mode.publish(ctx);
                             let font = FontId::monospace(14.);
                             let metrics = mode.metrics(ui, &font);
@@ -164,7 +164,9 @@ fn preview_typography() {
         );
         let mut textures = Default::default();
         update_textures(&mut textures, &output.textures_delta);
-        rasterize(&ctx.tessellate(output.shapes, 1.), &textures)
+        let image = rasterize(&ctx.tessellate(output.shapes, 1.), &textures);
+        image::imageops::crop_imm(&image, 0, 0, 1200, 514)
+            .to_image()
             .save(root.join(format!("typography-{name}.png")))
             .unwrap();
     }

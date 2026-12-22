@@ -2,18 +2,38 @@
 //! wrapping and painted glyphs all use the same geometry.
 use eframe::egui::{self, Color32, FontId, Ui, text::LayoutJob};
 
+mod alignment;
 mod raster;
-pub(crate) use raster::install_font_rendering;
+
+#[cfg(test)]
+pub(crate) use alignment::tests as ink_tests;
+
+pub(crate) fn install_font_rendering(ctx: &egui::Context) {
+    install_alignment(ctx);
+    raster::install_font_rendering(ctx);
+}
+
+pub(crate) fn install_alignment(ctx: &egui::Context) {
+    // Measure any missing reference glyphs before uploading the font atlas.
+    ctx.on_end_pass(
+        "litetext_text_alignment",
+        std::sync::Arc::new(alignment::paint),
+    );
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Spacing {
-    Compact,
     #[default]
+    Compact,
+    // Keep the v0.5.0 preference names. Map the removed widest setting to
+    // the closest remaining gap when loading preferences or window state.
+    #[serde(alias = "Airy")]
     Comfortable,
-    Airy,
 }
 
 impl Spacing {
+    const ALL: [Self; 2] = [Self::Compact, Self::Comfortable];
+
     pub(crate) fn publish(self, ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("text_spacing"), self));
     }
@@ -25,12 +45,10 @@ impl Spacing {
 
     fn label(self, zh: bool) -> &'static str {
         match (self, zh) {
-            (Self::Compact, true) => "紧凑",
-            (Self::Compact, false) => "Compact",
-            (Self::Comfortable, true) => "舒适",
-            (Self::Comfortable, false) => "Comfortable",
-            (Self::Airy, true) => "宽松",
-            (Self::Airy, false) => "Airy",
+            (Self::Compact, true) => "默认",
+            (Self::Compact, false) => "Default",
+            (Self::Comfortable, true) => "宽松",
+            (Self::Comfortable, false) => "Wide",
         }
     }
 
@@ -39,7 +57,7 @@ impl Spacing {
             // Keep the controls stationary while the sample changes below.
             ui.label(egui::RichText::new(if zh { "文字间距" } else { "Letter spacing" }).size(13.));
             ui.spacing_mut().button_padding.x = 8.;
-            for mode in [Self::Compact, Self::Comfortable, Self::Airy] {
+            for mode in Self::ALL {
                 let label = egui::RichText::new(mode.label(zh)).size(13.);
                 if ui.selectable_value(self, mode, label).changed() {
                     self.publish(ui.ctx());
@@ -78,7 +96,6 @@ impl Spacing {
         size * match self {
             Self::Compact => 0.,
             Self::Comfortable => 0.035,
-            Self::Airy => 0.055,
         }
     }
 
@@ -92,14 +109,10 @@ impl Spacing {
     pub(crate) fn metrics(self, ui: &Ui, font: &FontId) -> Metrics {
         let ppp = ui.pixels_per_point();
         let native = ui.fonts(|f| f.row_height(font));
-        // epaint rounds the pen after every glyph. Keep the three gaps
-        // distinct even when two of them would round to the same pixel.
-        let em_px = font.size * ppp;
-        let comfortable_px = (em_px * 0.038).round().max(1.);
+        // epaint rounds after each glyph, so use whole physical pixels.
         let gap_px = match self {
             Self::Compact => 0.,
-            Self::Comfortable => comfortable_px,
-            Self::Airy => (em_px * 0.067).round().max(comfortable_px + 1.),
+            Self::Comfortable => (font.size * ppp * 0.038).round().max(1.),
         };
         // Use the default editor line box independently of tracking.
         let height = native.max(font.size * 1.40);

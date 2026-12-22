@@ -286,7 +286,7 @@ mod tests {
         first.terminal.custom = true;
         first.terminal.custom_path = "/Applications/Otty.app".into();
         first.workspace_font_size = 18.0;
-        first.text_spacing = crate::typography::Spacing::Airy;
+        first.text_spacing = crate::typography::Spacing::Comfortable;
         first.workspace_theme.preset = crate::workspace_theme::Preset::Nord;
         first.diagnostics_settings = crate::diagnostics::Settings {
             unlocked: true,
@@ -323,7 +323,10 @@ mod tests {
         assert_eq!(reinstalled.workspace_font, first.workspace_font);
         assert_eq!(reinstalled.terminal, first.terminal);
         assert_eq!(reinstalled.workspace_font_size, 18.0);
-        assert_eq!(reinstalled.text_spacing, crate::typography::Spacing::Airy);
+        assert_eq!(
+            reinstalled.text_spacing,
+            crate::typography::Spacing::Comfortable
+        );
         assert_eq!(reinstalled.tab_close_mode, crate::TabCloseMode::MiddleClick);
         assert_eq!(
             reinstalled.workspace_theme.preset,

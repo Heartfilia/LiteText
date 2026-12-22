@@ -88,6 +88,38 @@ impl Scan {
     }
 }
 
+pub(crate) const WINDOWS_CJK: &[&str] = &[
+    "msyh.ttc",
+    "msyh.ttf",
+    "Deng.ttf",
+    "simhei.ttf",
+    "simsun.ttc",
+    "msjh.ttc",
+];
+
+#[cfg(windows)]
+fn windows_fonts() -> PathBuf {
+    ["SystemRoot", "WINDIR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .find(|dir| dir.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts")
+}
+
+/// Use the same Windows installation as the font picker, including systems
+/// installed on another drive. Do not scan the whole directory at startup.
+pub(crate) fn system_paths(_windows: &[&str], _unix: &[&str]) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let root = windows_fonts();
+        _windows.iter().map(|name| root.join(name)).collect()
+    }
+    #[cfg(not(windows))]
+    _unix.iter().map(PathBuf::from).collect()
+}
+
 fn font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(target_os = "macos")]
@@ -105,7 +137,7 @@ fn font_dirs() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        dirs.push(windows_fonts());
         if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
             dirs.push(local.join(r"Microsoft\Windows\Fonts"));
         }
@@ -612,7 +644,7 @@ fn rasterize(text: &str, bytes: &[u8], index: u32) -> Option<egui::ColorImage> {
         if let Some(previous) = previous {
             pen += scaled.kern(previous, id);
         }
-        positions.push((id, pen));
+        positions.push((id, pen, crate::text_conversion::is_cjk(character)));
         pen += scaled.h_advance(id);
         previous = Some(id);
     }
@@ -621,16 +653,45 @@ fn rasterize(text: &str, bytes: &[u8], index: u32) -> Option<egui::ColorImage> {
     }
     let width = pen.ceil() as u32 + 1;
     let ascent = scaled.ascent();
-    let height = (scaled.ascent() - scaled.descent()).ceil() as u32 + 1;
+    // Preview names are textures, not egui text shapes. For names containing
+    // both scripts, use the same cap/digit reference at the texture resolution.
+    // Individual sample groups are already centered after trimming.
+    let offset = if text.bytes().any(|b| b.is_ascii_alphanumeric())
+        && positions.iter().any(|&(_, _, cjk)| cjk)
+    {
+        let center = |ch| {
+            let id = font.glyph_id(ch);
+            if id.0 == 0 {
+                return None;
+            }
+            let bounds = font
+                .outline_glyph(id.with_scale_and_position(PX, ab_glyph::point(0., ascent)))?
+                .px_bounds();
+            Some((bounds.min.y + bounds.max.y) * 0.5)
+        };
+        match (center('H'), center('0'), center('中')) {
+            (Some(h), Some(zero), Some(han)) => ((h + zero) * 0.5 - han)
+                .clamp(-PX * 0.25, PX * 0.25)
+                .round(),
+            _ => 0.,
+        }
+    } else {
+        0.
+    };
+    let height = (ascent - scaled.descent()).ceil() as u32 + 1 + offset.abs() as u32;
+    let ascent = ascent - offset.min(0.);
     if width == 0 || height == 0 || width > 4096 {
         return None;
     }
     let mut coverage = vec![0u8; (width * height) as usize];
-    for (id, pen) in positions {
+    for (id, pen, cjk) in positions {
         let glyph = Glyph {
             id,
             scale: PxScale::from(PX),
-            position: Point { x: pen, y: ascent },
+            position: Point {
+                x: pen,
+                y: if cjk { ascent + offset } else { ascent },
+            },
         };
         // Spaces and other blank glyphs have no outline; they still advance.
         // `draw` reports pixel coordinates relative to the glyph's own
@@ -683,9 +744,9 @@ fn trim_bounds(
 /// Load an installed bold face, including nonzero faces in CJK collections.
 /// Check the font's OS/2 weight rather than trusting a filename. Never copies
 /// system fonts into the application or downloads a replacement.
-pub(crate) fn installed_bold(paths: &[&str], chinese: bool) -> Option<egui::FontData> {
+pub(crate) fn installed_bold(paths: &[impl AsRef<Path>], chinese: bool) -> Option<egui::FontData> {
     for path in paths {
-        let path = Path::new(path);
+        let path = path.as_ref();
         for (_, index, offset, _) in families_in_file(path) {
             let Some((start, length)) = table_range(path, offset, b"OS/2") else {
                 continue;
@@ -724,9 +785,6 @@ pub(crate) fn installed_bold(paths: &[&str], chinese: bool) -> Option<egui::Font
             }
             let mut data = egui::FontData::from_owned(bytes);
             data.index = index;
-            if chinese {
-                data.tweak.y_offset_factor = 0.04;
-            }
             return Some(data);
         }
     }
@@ -738,6 +796,14 @@ pub(crate) enum Applied {
     BuiltIn,
     Selected,
     Fallback,
+}
+
+/// The named Monospace family can change faces without changing FontId.
+pub(crate) fn workspace_revision(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| {
+        d.get_temp(egui::Id::new("workspace_font_revision"))
+            .unwrap_or_default()
+    })
 }
 
 /// Layer the chosen font over the built-in stack and install it. Invalid or
@@ -771,6 +837,9 @@ pub(crate) fn apply(ctx: &egui::Context, choice: Option<&Choice>) -> Applied {
     }
     ctx.set_fonts(definitions);
     ctx.data_mut(|data| {
+        let revision =
+            data.get_temp_mut_or_default::<u64>(egui::Id::new("workspace_font_revision"));
+        *revision = revision.wrapping_add(1);
         data.insert_temp(egui::Id::new("cjktext_fonts"), true);
         data.insert_temp(egui::Id::new("workspace_font_applied"), outcome);
     });
@@ -924,6 +993,25 @@ mod tests {
         std::fs::write(dir.path().join("garbage.ttf"), b"nope").unwrap();
         let fonts = scan(&[dir.path().to_owned()]);
         assert!(fonts.is_empty());
+    }
+
+    #[test]
+    fn mixed_script_ink_in_rasterized_font_names() {
+        let definitions = crate::build_font_definitions();
+        let Some(face) = definitions.font_data.get("cjk") else {
+            return;
+        };
+        let Some(image) = rasterize("H0    中", &face.font, face.index) else {
+            return;
+        };
+        let [w, h] = image.size;
+        let center = |columns: std::ops::Range<usize>| {
+            let ink = |&y: &usize| columns.clone().any(|x| image[(x, y)].a() > 0);
+            let top = (0..h).find(ink).unwrap();
+            let bottom = (0..h).rfind(ink).unwrap();
+            (top + bottom) as f32 * 0.5
+        };
+        assert!((center(0..w / 2) - center(w / 2..w)).abs() <= 1.);
     }
 
     #[test]

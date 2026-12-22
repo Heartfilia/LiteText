@@ -220,6 +220,27 @@ fn press(app: &mut LiteTextApp, ctx: &egui::Context, key: egui::Key, modifiers: 
 }
 
 #[test]
+fn mixed_script_ink_in_headers_cells_and_active_cell_editor() {
+    use crate::typography::ink_tests::{context, painted};
+    let Some(ctx) = context() else { return };
+    for (name, sep, scale) in [("a.csv", ',', 1.25), ("a.tsv", '\t', 1.75)] {
+        ctx.set_pixels_per_point(scale);
+        let mut app = LiteTextApp::default();
+        let source = format!("列H0中{sep}qty\n值H0中{sep}12\n");
+        let id = document(&mut app, name, &source);
+        app.set_table_view(&ctx, true);
+        let out = settle(&mut app, &ctx);
+        painted(&out, "列H0中");
+        painted(&out, "值H0中");
+        click_at(&mut app, &ctx, locate(&out, "值H0中"), 2);
+        assert!(app.editing_table_cell(id));
+        draw(&mut app, &ctx, vec![Event::Text("编辑H0中".into())]);
+        painted(&draw(&mut app, &ctx, vec![]), "编辑H0中");
+        assert_eq!(app.active().unwrap().draft_text.as_ref(), Some(&source));
+    }
+}
+
+#[test]
 fn edit_filtered_csv_preserves_source_and_shared_history() {
     use egui::{Key, Modifiers};
     let temp = tempfile::tempdir().unwrap();

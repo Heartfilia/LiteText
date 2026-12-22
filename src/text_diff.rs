@@ -800,6 +800,25 @@ mod tests {
         check_coverage(&d);
     }
     #[test]
+    fn mixed_script_ink_in_both_diff_columns() {
+        use crate::typography::ink_tests::{context, painted};
+        let Some(ctx) = context() else { return };
+        ctx.set_pixels_per_point(1.25);
+        let snapshot = Snapshot {
+            left_name: "旧 H0中.txt".into(),
+            right_name: "新 H0中.txt".into(),
+            options: Options::default(),
+            diff: compare("原文 H0中", "修改 H0中"),
+        };
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| snapshot.rows(ui, &crate::DARK, None));
+        });
+        for label in ["旧 H0中.txt", "新 H0中.txt", "原文 H0中", "修改 H0中"] {
+            painted(&output, label);
+        }
+    }
+
+    #[test]
     fn window_renders_snapshots_in_both_languages_without_touching_documents() {
         for lang in [Lang::ZhCn, Lang::En] {
             let mut app = LiteTextApp {

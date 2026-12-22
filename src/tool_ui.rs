@@ -218,12 +218,10 @@ pub(crate) fn muted(pal: &Palette) -> Color32 {
     ink(pal.bg_panel, pal.text_faint)
 }
 
-/// Align mixed-script UI copy by the actual glyph ink, rather than assuming
-/// that the Latin and platform fallback fonts have identical ascenders.
-/// Only layout sections change; the label and any embedded file name stay intact.
+/// Keep the visual gap between scripts without inserting any characters.
+/// Vertical alignment is shared with the other widgets at paint time.
 fn label_job(ui: &Ui, text: String, font: FontId, color: Color32) -> egui::text::LayoutJob {
     use crate::text_conversion::is_cjk;
-    use egui::emath::GuiRounding;
     use egui::text::{LayoutJob, TextFormat};
     let gap_per_letter = crate::typography::Spacing::current(ui.ctx()).caption_gap(font.size);
     if !text.bytes().any(|b| b.is_ascii_alphanumeric()) || !text.chars().any(is_cjk) {
@@ -231,19 +229,6 @@ fn label_job(ui: &Ui, text: String, font: FontId, color: Color32) -> egui::text:
         job.sections[0].format.extra_letter_spacing = gap_per_letter;
         return job;
     }
-    // The font cache shares this small probe between all labels of a given
-    // size. Re-measuring at the current scale also covers moving between displays.
-    let sample = ui
-        .painter()
-        .layout_no_wrap("H中".into(), font.clone(), Color32::PLACEHOLDER);
-    let center =
-        |g: &egui::epaint::text::Glyph| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y * 0.5;
-    let glyphs = &sample.rows[0].glyphs;
-    // Keep the optical correction proportional at both native and 2× sizes.
-    let limit = font.size / 7.;
-    let offset = (center(&glyphs[1]) - center(&glyphs[0]))
-        .clamp(-limit, limit)
-        .round_to_pixels(ui.pixels_per_point());
     let mut job = LayoutJob {
         text,
         break_on_newline: false,
@@ -258,8 +243,6 @@ fn label_job(ui: &Ui, text: String, font: FontId, color: Color32) -> egui::text:
     let mut previous = ' ';
     for (at, ch) in text.char_indices().chain([(text.len(), ' ')]) {
         if at == text.len() || cjk != is_cjk(ch) {
-            let lower = if cjk { -offset } else { offset };
-            format.line_height = Some(sample.size().y - lower.max(0.));
             job.sections.push(egui::text::LayoutSection {
                 byte_range: first..at,
                 leading_space: gap,
@@ -775,31 +758,43 @@ mod tests {
     fn mixed_labels_align_across_display_scales_without_changing_text() {
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
-        for scale in [1., 1.25, 1.5, 2.] {
+        let label = "JSON 中英文.csv";
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
             ctx.set_pixels_per_point(scale);
-            let _ = ctx.run(Default::default(), |ctx| {
+            let output = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     style(ui, &crate::DARK);
                     for kind in [TextStyle::Small, TextStyle::Button, TextStyle::Heading] {
                         let font = kind.resolve(ui.style());
-                        let label = "JSON 中英文.csv";
-                        let job = label_job(ui, label.into(), font.clone(), Color32::WHITE);
-                        let galley = ui.painter().layout_job(job);
-                        assert_eq!(galley.text(), label);
-                        assert_eq!(galley.rows.len(), 1);
-                        if ui.fonts(|f| f.has_glyph(&font, '中')) {
-                            let glyphs = &galley.rows[0].glyphs;
-                            let center = |i: usize| {
-                                glyphs[i].pos.y
-                                    + glyphs[i].uv_rect.offset.y
-                                    + glyphs[i].uv_rect.size.y * 0.5
-                            };
-                            let drift = (center(3) - center(5)).abs() * ui.pixels_per_point();
-                            assert!(drift <= 1.1, "{font:?}, {scale}x: {drift} px");
-                        }
+                        let galley = caption_galley(ui, label, font, Color32::WHITE, 400.);
+                        ui.add(egui::Label::new(galley).selectable(false));
                     }
                 });
             });
+            // Check actual quads, including captions downsampled at fractional DPI.
+            let mut seen = 0;
+            for shape in output.shapes {
+                let egui::Shape::Text(text) = shape.shape else {
+                    continue;
+                };
+                if text.galley.text() != label {
+                    continue;
+                }
+                seen += 1;
+                assert_eq!(text.galley.rows.len(), 1);
+                let font = &text.galley.job.sections[0].format.font_id;
+                if ctx.fonts(|f| f.has_glyph(font, '中')) {
+                    let row = &text.galley.rows[0];
+                    let quads = row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()]
+                        .as_chunks::<4>()
+                        .0;
+                    let center = |i: usize| (quads[i][0].pos.y + quads[i][2].pos.y) * 0.5;
+                    // The space between N and 中 has no quad.
+                    let drift = (center(3) - center(4)).abs() * scale;
+                    assert!(drift <= 1.1, "{font:?}, {scale}x: {drift} px");
+                }
+            }
+            assert_eq!(seen, 3);
         }
     }
 

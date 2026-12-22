@@ -26,6 +26,8 @@ pub(crate) struct State {
     deferred_release: Option<Event>,
     sending: Option<mpsc::Receiver<io::Result<Pending>>>,
     pending: Option<Pending>,
+    #[cfg(any(windows, test))]
+    activation: crate::file_open::activation::State,
     #[cfg(test)]
     pub(crate) outside: Option<(u64, Pos2)>,
 }
@@ -40,7 +42,13 @@ struct Inbox {
 
 struct Incoming {
     path: PathBuf,
-    prepared: io::Result<Box<packet::Prepared>>,
+    payload: Payload,
+}
+
+enum Payload {
+    Tab(io::Result<Box<packet::Prepared>>),
+    #[cfg(any(windows, test))]
+    Activate(crate::file_open::activation::Request),
 }
 
 impl Inbox {
@@ -107,9 +115,14 @@ fn claim_offers(dir: &Path) -> impl Iterator<Item = Incoming> + '_ {
         .flatten()
         .flatten()
         .filter_map(|entry| {
-            if !entry.file_name().to_string_lossy().starts_with(OFFER)
-                || !entry.file_type().ok()?.is_dir()
-            {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let tab = name.starts_with(OFFER);
+            #[cfg(any(windows, test))]
+            let supported = tab || name.starts_with(crate::file_open::activation::PREFIX);
+            #[cfg(not(any(windows, test)))]
+            let supported = tab;
+            if !supported || !entry.file_type().ok()?.is_dir() {
                 return None;
             }
             let path = entry.path();
@@ -124,8 +137,16 @@ fn claim_offers(dir: &Path) -> impl Iterator<Item = Incoming> + '_ {
                 return None;
             }
             fs::rename(ready, path.join("claimed")).ok()?;
-            let prepared = packet::read(&path).map(Box::new);
-            Some(Incoming { path, prepared })
+            #[cfg(any(windows, test))]
+            if !tab {
+                let request = crate::file_open::activation::Request::read(&path).ok()?;
+                return Some(Incoming {
+                    path,
+                    payload: Payload::Activate(request),
+                });
+            }
+            let payload = Payload::Tab(packet::read(&path).map(Box::new));
+            Some(Incoming { path, payload })
         })
 }
 
@@ -189,15 +210,15 @@ fn live_target(root: &Path, hit: u64) -> io::Result<Option<PathBuf>> {
     let _lock = new_window::registry_lock(root)?;
     for id in new_window::live_windows(root)? {
         let dir = root.join("windows").join(id);
-        if fs::read_to_string(dir.join(WINDOW))
-            .ok()
-            .and_then(|s| s.parse().ok())
-            == Some(hit)
-        {
+        if registered_window(&dir) == Some(hit) {
             return Ok(Some(dir));
         }
     }
     Ok(None)
+}
+
+pub(crate) fn registered_window(dir: &Path) -> Option<u64> {
+    fs::read_to_string(dir.join(WINDOW)).ok()?.parse().ok()
 }
 
 // This is a live window number, not recovery data. Publish atomically for
@@ -406,6 +427,8 @@ impl LiteTextApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.finish_offer(ctx);
+        #[cfg(any(windows, test))]
+        self.poll_file_activation(ctx);
     }
 
     fn finish_offer(&mut self, ctx: &Context) {
@@ -494,11 +517,18 @@ impl LiteTextApp {
     }
 
     fn receive_offers(&mut self, ctx: &Context, offers: impl IntoIterator<Item = Incoming>) {
-        for Incoming { path, prepared } in offers {
+        for Incoming { path, payload } in offers {
             if !path.join("claimed").is_file() {
                 continue;
             }
-            let result = prepared.and_then(|tab| self.accept_tab(ctx, *tab));
+            let result = match payload {
+                Payload::Tab(tab) => tab.and_then(|tab| self.accept_tab(ctx, *tab)),
+                #[cfg(any(windows, test))]
+                Payload::Activate(request) => {
+                    self.tab_transfer.activation.push(request);
+                    continue;
+                }
+            };
             match result {
                 Ok(()) => {
                     let _ = fs::File::create_new(path.join("accepted"));
@@ -508,6 +538,16 @@ impl LiteTextApp {
                 }
             }
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn poll_file_activation(&mut self, ctx: &Context) {
+        if self.tab_transfer.activation.is_empty() {
+            return;
+        }
+        let mut activation = std::mem::take(&mut self.tab_transfer.activation);
+        activation.poll(self, ctx);
+        self.tab_transfer.activation = activation;
     }
 
     fn accept_tab(&mut self, ctx: &Context, tab: packet::Prepared) -> io::Result<()> {

@@ -1844,8 +1844,9 @@ mod tests {
                                 _ => None,
                             })
                             .unwrap();
-                        let base = document
-                            .galley
+                        // The paint pass may only carry a slice of the rows;
+                        // the shared layout job still holds the full source.
+                        let base = document.galley.rows[0]
                             .text()
                             .split("\"row\":")
                             .nth(1)
@@ -1863,6 +1864,9 @@ mod tests {
                                 && number.pos.y < 550.0
                             {
                                 let row = &document.galley.rows[line - 1 - base];
+                                assert!(
+                                    row.text().starts_with(&format!("{{\"row\":{},", line - 1))
+                                );
                                 let expected = document.pos.y + row.rect.center().y;
                                 let actual = number.pos.y + number.galley.rows[0].rect.center().y;
                                 assert_eq!(

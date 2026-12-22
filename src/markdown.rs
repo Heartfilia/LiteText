@@ -3669,10 +3669,14 @@ fn paint_list_marker_at(
     // Rendered lists draw the marker in a 4 px offset + 18 px slot and center
     // it; the editing galley starts after the 22 px inset, so the slot centre
     // sits 9 px left of the text (13 px right of the content origin).
-    let pos = egui::pos2(
-        text_pos.x - 9.0 - galley.size().x * 0.5,
-        text_pos.y + row.rect.center().y - galley.size().y * 0.5,
-    );
+    // Numeric markers use the same font as body text. Its extra leading
+    // sits below the glyphs, so centering a natural-height number sinks it.
+    let y = if ordered {
+        row.rect.top()
+    } else {
+        row.rect.center().y - galley.size().y * 0.5
+    };
+    let pos = egui::pos2(text_pos.x - 9.0 - galley.size().x * 0.5, text_pos.y + y);
     ui.painter().galley(pos, galley, pal.accent);
 }
 
@@ -6033,7 +6037,9 @@ mod tests {
                                     .rows
                                     .iter()
                                     .flat_map(|r| {
-                                        r.glyphs.iter().map(|g| text.pos + g.pos.to_vec2())
+                                        r.glyphs
+                                            .iter()
+                                            .map(|g| text.pos + g.pos.to_vec2() + g.uv_rect.offset)
                                     })
                                     .collect::<Vec<_>>(),
                             ),
@@ -10843,6 +10849,87 @@ mod tests {
     }
 
     #[test]
+    fn mixed_script_ink_is_aligned_in_markdown_views() {
+        // Compare the actual painted rectangles. Equal logical baselines alone
+        // don't guarantee that a fallback face lines up with letters and digits.
+        let ctx = egui::Context::default();
+        let mut fonts = crate::build_font_definitions();
+        if !fonts.font_data.contains_key("cjk") {
+            return;
+        }
+        // Exercise a displaced fallback on hosts without Microsoft YaHei.
+        if !cfg!(windows) {
+            for name in ["cjk", "strong-cjk"] {
+                if let Some(face) = fonts.font_data.get_mut(name) {
+                    std::sync::Arc::make_mut(face).tweak.y_offset += 2.;
+                }
+            }
+        }
+        crate::typography::install_font_rendering(&ctx);
+        ctx.set_fonts(fonts);
+        let mut app = markdown_app();
+        let source = concat!(
+            "# H0中\n\n中 **H0中** `H0中`\n\n- H0中\n\n",
+            "| H0中 | H0 | 中 |\n| --- | --- | --- |\n| H0中 | H0 | 中 |\n\n",
+            "```text\nH0中\n```\n",
+        );
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some(source.into());
+        file.sync_draft();
+        file.editor_state.font_size = 14.;
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            ctx.set_pixels_per_point(scale);
+            for mode in [Mode::Live, Mode::Split, Mode::Source] {
+                app.active_mut().unwrap().markdown_mode = mode;
+                draw(&ctx, &mut app, vec![]);
+                let output = draw(&ctx, &mut app, vec![]);
+                let mut count = 0;
+                let mut worst = 0.0_f32;
+                let mut cells = [Vec::new(), Vec::new()];
+                for shape in &output.shapes {
+                    let egui::Shape::Text(t) = &shape.shape else {
+                        continue;
+                    };
+                    for row in &t.galley.rows {
+                        let quads =
+                            &row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()];
+                        let mut centers = Vec::new();
+                        let glyphs = row.glyphs.iter().filter(|g| !g.uv_rect.is_nothing());
+                        for (g, quad) in glyphs.zip(quads.as_chunks::<4>().0) {
+                            if matches!(g.chr, 'H' | '0' | '中')
+                                && quad[0].color != Color32::TRANSPARENT
+                            {
+                                centers.push((quad[0].pos.y + quad[2].pos.y) * 0.5);
+                            }
+                        }
+                        match t.galley.text() {
+                            "H0" => cells[0].push(t.pos.y + centers[0]),
+                            "中" => cells[1].push(t.pos.y + centers[0]),
+                            _ => {}
+                        }
+                        if centers.len() >= 3 {
+                            let top = centers.iter().copied().fold(f32::INFINITY, f32::min);
+                            let bottom = centers.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            worst = worst.max((bottom - top) * scale);
+                            count += 1;
+                        }
+                    }
+                }
+                if mode != Mode::Source {
+                    let [latin, han] = cells;
+                    assert_eq!((latin.len(), han.len()), (2, 2));
+                    for (a, b) in latin.into_iter().zip(han) {
+                        worst = worst.max((a - b).abs() * scale);
+                    }
+                }
+                assert!(count >= 6, "{mode:?}, {scale}×: only {count} mixed rows");
+                eprintln!("{mode:?}, {scale}×: max painted center difference {worst:.2} px");
+                assert!(worst <= 1.01, "{mode:?}, {scale}×: {worst} px drift");
+            }
+        }
+    }
+
+    #[test]
     fn mixed_heading_glyph_positions_match_live_preview_and_edit() {
         // Compare actual laid-out glyphs (including the CJK fallback), not just
         // TextShape origins: hidden syntax can move the visible run within it.
@@ -10868,7 +10955,9 @@ mod tests {
                         .map(|glyph| {
                             (
                                 glyph.chr,
-                                text.pos + glyph.pos.to_vec2(),
+                                text.pos
+                                    + glyph.pos.to_vec2()
+                                    + egui::vec2(0., glyph.uv_rect.offset.y),
                                 glyph.advance_width,
                             )
                         })
@@ -10880,6 +10969,8 @@ mod tests {
             for (title, scale, font_size) in [
                 ("打开app-享受底层", 1.0, 13.5),
                 ("English中文 app测试", 1.0, 13.5),
+                ("中文 Windows 11 版本 24H2", 1.25, 14.0),
+                ("中文 Windows 11 版本 24H2", 1.5, 14.0),
                 ("打开app-享受底层", 2.0, 13.5),
                 ("打开app-享受底层", 1.0, 16.0),
                 ("打开app-享受底层", 2.0, 20.0),

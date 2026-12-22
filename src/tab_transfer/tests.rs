@@ -2,6 +2,21 @@ use super::*;
 use crate::{recovery::Encoding, split::Direction, text_tools};
 
 impl LiteTextApp {
+    // Exercise the actual inbox worker without creating native windows.
+    pub(crate) fn activation_frame(&mut self, dir: &Path, ctx: &Context) -> egui::FullOutput {
+        let inbox = self
+            .tab_transfer
+            .inbox
+            .get_or_insert_with(|| Inbox::start(dir.to_owned(), false).unwrap());
+        let mut incoming = inbox.ready.try_recv().ok();
+        ctx.run(Default::default(), |ctx| {
+            if let Some(offer) = incoming.take() {
+                self.receive_offers(ctx, [offer]);
+            }
+            self.poll_file_activation(ctx);
+        })
+    }
+
     // Tests that inspect a ready packet synchronize here; the UI never waits.
     fn offer_tab(&mut self, ctx: &Context, id: u64, dir: &Path) -> io::Result<()> {
         let dir = dir.to_owned();

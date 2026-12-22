@@ -35,15 +35,15 @@ LiteText 使用 Rust + egui 构建，不依赖 WebView，面向日志查看、�
 
 请从本项目的 [GitHub Releases](https://github.com/Heartfilia/LiteText/releases) 获取安装包。
 
-以下文件名和命令以 `v0.5.0` 为例，请替换为下载版本的完整标签（包括 `-beta.3`、`-rc.1` 等后缀）。`amd64` 即 `x64` / `x86_64`，同时适用于 Intel 和 AMD 的 64 位 x86 处理器。
+以下文件名和命令以 `v0.5.1` 为例，请替换为下载版本的完整标签（包括 `-beta.3`、`-rc.1` 等后缀）。`amd64` 即 `x64` / `x86_64`，同时适用于 Intel 和 AMD 的 64 位 x86 处理器。
 
 | 平台 | 产物 | 安装方式 |
 | --- | --- | --- |
-| macOS Apple Silicon（M 系列） | `LiteText-v0.5.0-macos-arm64.dmg` | 将 App 拖入 Applications |
-| macOS Intel | `LiteText-v0.5.0-macos-amd64.dmg` | 将 App 拖入 Applications |
-| Windows AMD64 | `LiteText-v0.5.0-windows-amd64-setup.exe`（推荐）或 `LiteText-v0.5.0-windows-amd64-portable.exe` | 当前用户安装版或单文件便携版 |
-| Windows ARM64 | `LiteText-v0.5.0-windows-arm64-setup.exe`（推荐）或 `LiteText-v0.5.0-windows-arm64-portable.exe` | 当前用户安装版或单文件便携版 |
-| Linux AMD64 | `LiteText-v0.5.0-linux-amd64.zip` | 解压后运行，需要图形桌面 |
+| macOS Apple Silicon（M 系列） | `LiteText-v0.5.1-macos-arm64.dmg` | 将 App 拖入 Applications |
+| macOS Intel | `LiteText-v0.5.1-macos-amd64.dmg` | 将 App 拖入 Applications |
+| Windows AMD64 | `LiteText-v0.5.1-windows-amd64-setup.exe`（推荐）或 `LiteText-v0.5.1-windows-amd64-portable.exe` | 当前用户安装版或单文件便携版 |
+| Windows ARM64 | `LiteText-v0.5.1-windows-arm64-setup.exe`（推荐）或 `LiteText-v0.5.1-windows-arm64-portable.exe` | 当前用户安装版或单文件便携版 |
+| Linux AMD64 | `LiteText-v0.5.1-linux-amd64.zip` | 解压后运行，需要图形桌面 |
 
 从 v0.5.0 起只提供带版本号的安装包和 `SHA256SUMS`。[v0.4.0](https://github.com/Heartfilia/LiteText/releases/tag/v0.4.0) 保留旧名称的兼容副本。若旧客户端无法检测到新版，可先升级至 v0.4.0 再检查更新，或手动安装最新版本。
 
@@ -55,16 +55,16 @@ LiteText 使用 Rust + egui 构建，不依赖 WebView，面向日志查看、�
 
 ```sh
 # macOS（Intel 版将 arm64 换为 amd64）
-shasum -a 256 LiteText-v0.5.0-macos-arm64.dmg
+shasum -a 256 LiteText-v0.5.1-macos-arm64.dmg
 
 # Linux
-sha256sum LiteText-v0.5.0-linux-amd64.zip
+sha256sum LiteText-v0.5.1-linux-amd64.zip
 ```
 
 Windows PowerShell：
 
 ```powershell
-Get-FileHash .\LiteText-v0.5.0-windows-amd64-setup.exe -Algorithm SHA256
+Get-FileHash .\LiteText-v0.5.1-windows-amd64-setup.exe -Algorithm SHA256
 ```
 
 哈希校验用于检查完整性，**不等于独立的发布者签名**。请确认文件和清单均来自可信的本项目 Release；校验不一致时重新下载，不要继续安装。
@@ -108,7 +108,7 @@ DMG 内的 `安装后打开失败查看.txt` 也包含相关说明，软件不�
 **便携版**：将 `LiteText-*-windows-*-portable.exe` 放在当前用户可写的固定目录即可双击运行。两种版本都能拖入文件或从命令行传入路径：
 
 ```powershell
-.\LiteText-v0.5.0-windows-amd64-portable.exe "C:\work\example.log" "C:\work\config.json"
+.\LiteText-v0.5.1-windows-amd64-portable.exe "C:\work\example.log" "C:\work\config.json"
 ```
 
 如果出现 SmartScreen 或安全软件提示，请先核对来源，不要为了运行未知文件关闭安全软件。应用内更新需要程序目录可写，不会自动请求管理员权限。
@@ -119,7 +119,7 @@ DMG 内的 `安装后打开失败查看.txt` 也包含相关说明，软件不�
 
 ```sh
 mkdir -p "$HOME/.local/opt/litetext"
-unzip LiteText-v0.5.0-linux-amd64.zip -d "$HOME/.local/opt/litetext"
+unzip LiteText-v0.5.1-linux-amd64.zip -d "$HOME/.local/opt/litetext"
 chmod +x "$HOME/.local/opt/litetext/litetext"
 "$HOME/.local/opt/litetext/litetext"
 
@@ -148,6 +148,7 @@ chmod +x "$HOME/.local/opt/litetext/litetext"
 - **标签右键 → 与上次保存版本对比**：左边是上次打开或成功保存时的文本，右边是当前全文，包含未保存改动。用「刷新对比」重新取快照；外部程序改写磁盘不会直接改变左边的基线。每侧上限 8 MiB、20 万行，需要已关联文件的文本标签。
 
 - 文件支持多选打开；当前窗口已打开的同一路径只激活已有标签。
+- Windows 从资源管理器双击或从命令行再次打开同一路径时，LiteText 会唤回已打开该文件的窗口并显示原标签，保留未保存的修改。文件正在加载时也会复用该次读取。多选时只为尚未打开的文件启动新窗口。此功能需要已运行的窗口也支持该版本的唤回请求。
 - 文件打开失败会在本批队列结束后集中提示失败路径与系统原因；可「重试失败项」，不重复打开成功标签，也不切走当前标签。多选时其余文件继续打开，原有标签和内容保留。适用于文件对话框、拖入、最近文件及命令行／系统打开入口。
 - **菜单 → 另存为**：默认沿用文件名与目录，成功后当前标签关联到新文件并更新最近文件与恢复记录，原文件不变（除非选择原路径）。文本保留编码、换行及撤销记录，二进制文档原样复制字节；取消或失败保留工作区与原关联。覆盖已有目标需确认，目标在其他标签中打开时拒绝覆盖。
 - 在水平、垂直或水平动态展开布局中，按住普通标签拖动，浮动标签会跟随鼠标。对准空位或插入线松手即可排序；按 `Esc` 或在编辑区松手可取消。右键可关闭其他／左侧／右侧标签，或打开文件所在文件夹。
@@ -190,7 +191,8 @@ LiteText 不会主动修改系统默认应用。macOS 如需双击默认打开�
 - 正文及 HEX 工作区字号可在 **10～32 pt** 范围内按 1pt 缩放，不放大菜单和设置界面；也可在「系统设置 → 工作区字体」里直接查看和设置。
 - 「系统设置 → 工作区字体 → 文字删除特效」默认关闭。开启后，在源码编辑区删除文字时会显示从右向左的擦除动画，编辑立即生效。
 - 在 1× 显示缩放下，LiteText 自动增强文字笔画边缘的对比度，菜单和工具窗口的短标签按原生像素绘制。切换屏幕时跟随实际缩放倍率，无需手动切换。若小字号中文仍难辨认，可在「工作区字体」预览 15～16 pt。
-- 在「系统设置 → 工作区字体 → 文字间距」中选择「紧凑」「舒适」（默认）或「宽松」。三档只调整字符之间的水平间距，字号和行高保持一致。页面空间足够时，可用两行样例预览当前字体、字号和间距。设置即时生效并随偏好保存。表格、标签、菜单和内容处理工具的部分文字也会调整字距；HEX 与 Markdown 渲染、分栏视图使用各自的排版。
+- 中文与英文字母、数字混排时，编辑器、表格、搜索结果、标签、状态栏和弹窗会根据实际字体、字号和屏幕缩放自动校正字形的垂直位置。Windows 优先使用微软雅黑作为中文回退字体，也支持等线、黑体、宋体等已安装字体。
+- 「系统设置 → 工作区字体 → 文字间距」提供「默认」和「宽松」两档。「默认」使用字体原生字距，「宽松」稍微增加字符之间的水平间距。切换时字号和行高保持一致。页面空间足够时，可用两行样例预览当前字体、字号和间距。设置即时生效并随偏好保存。表格、标签、菜单和内容处理工具的部分文字也会调整字距；HEX 与 Markdown 渲染、分栏视图使用各自的排版。
 - 「系统设置 → 工作区字体」可为文档正文、行号、代码块和 HEX 视图选择系统字体，默认使用内置字体栈；扫描系统字体在后台线程完成（只读字体名称表），选中即实时生效并随偏好持久化，字体文件缺失时自动回退内置默认。列表按字族去重、优先显示英文名（隐藏的 `.SF` 系统私有字体已过滤）；macOS 会一并读取 `/System/Library/AssetsV2` 中的系统字体资产（PingFang 等）。界面语言为简体中文时只列出能映射常用简体汉字的字体，其余字体不展示。每一行用该字体本身绘制「名称 +【中文】[Aa 012] 样例」（首次可见时栅格化并缓存，滚动到可见才读取字体文件；字体渲染不了自己的名称时回退普通文字）。同一页还提供「字号」设置（10–32 的整数），数值可拖动或直接输入，与「放大工作区 / 缩小工作区」快捷键共用同一个值（每次 1pt）并即时生效、随偏好持久化。界面文字不受影响；建议选择等宽字体以免 HEX 字符列错位。
 - 状态栏显示编码、语言、光标逻辑行或选中字数；点击文件路径可复制完整地址。TAB 右侧显示当前文档的 `LF`、`CRLF` 或「混合」换行格式。
 - 回车沿用当前文档的主要换行格式（混合且数量相同时使用 LF，新建默认为 LF）；粘贴保留原始换行。点击换行选项可将当前全文统一转换为 LF／CRLF，支持一次撤销，遵循自动保存设置。无换行文本的选择也随会话恢复保留。
@@ -311,6 +313,7 @@ LiteText 不会主动修改系统默认应用。macOS 如需双击默认打开�
 
 ### Markdown 工作区
 
+- **中英文混排**：根据当前字体、字号和显示缩放，自动校正中文与英文字母、数字在同一行的垂直位置。源码、实时渲染和对比视图均支持。
 - 工作区语言为 Markdown（按 `.md`／`.markdown` 自动识别或手动选择）时，状态栏 TAB／换行控件右侧出现主题色视图图标；点击后向上弹出图标＋文字菜单，菜单宽度随文字自适应。
 - **源码**：普通编辑器，保留行号、语法高亮和完整编辑能力，首次使用默认该模式。之后选择的模式会被记住并持久化，新打开的 Markdown 文件沿用上次选择。
 - 独立的 `![说明](图片路径)` 行或 `<img src="...">` 标签会在实时渲染和对比视图中显示 PNG／JPEG／BMP 图片，按阅读栏宽度等比缩放；相对路径以 Markdown 文件所在目录为准。`http(s)://` 网络图片在后台线程下载、解码并缓存，不阻塞界面；单张上限 32 MB，缺失、超大或下载失败时显示占位提示。
@@ -437,7 +440,7 @@ LiteText 不会主动修改系统默认应用。macOS 如需双击默认打开�
 | --- | --- |
 | 语言 | 中文／英文 |
 | 主题 | 跟随系统或主题预设、语法高亮开关、自定义配色 |
-| 字体 | 工作区字体（字族、文件路径、face 索引）、字号 10～32 pt、文字间距（紧凑 / 舒适 / 宽松） |
+| 字体 | 工作区字体（字族、文件路径、face 索引）、字号 10～32 pt、文字间距（默认 / 宽松） |
 | 草稿 | 自定义草稿／未保存修改镜像目录 |
 | TAB | 默认制表符／2 空格／4 空格 |
 | 标签 | 关闭方式（双击／中键／两者） |

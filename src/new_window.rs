@@ -4,6 +4,7 @@ use std::{path::PathBuf, sync::OnceLock};
 
 static WINDOW: OnceLock<String> = OnceLock::new();
 static RUNTIME: OnceLock<std::sync::Mutex<Runtime>> = OnceLock::new();
+pub(crate) const ACTIVATION: &str = "file-activation-v1";
 
 struct Runtime {
     root: PathBuf,
@@ -94,7 +95,8 @@ fn retire_inactive_snapshots(root: &std::path::Path, keep: &[String]) -> std::io
 /// unrecognized (drafts, archives, damaged snapshots, symlinks) keeps the
 /// whole directory.
 fn prune_window_directories(root: &std::path::Path, keep: &[String]) -> std::io::Result<()> {
-    const ALLOWED: [&str; 6] = [
+    const ALLOWED: [&str; 7] = [
+        ACTIVATION,
         "tab-window-v1",
         ".DS_Store",
         "app.ron",
@@ -202,6 +204,10 @@ impl Runtime {
             .write(true)
             .open(directory.join("window.lock"))?;
         lock.try_lock_exclusive()?;
+        // Advertise before releasing the registry lock so a concurrent
+        // Explorer launch can already queue a request during GUI startup.
+        #[cfg(any(windows, test))]
+        let _ = std::fs::File::create_new(directory.join(ACTIVATION));
         let own_session = directory.join("recovery/session.json");
         let published = root.join("recovery/session.json");
         let restore = if requested.is_some() {
@@ -319,12 +325,36 @@ impl Runtime {
     }
 }
 
-pub(crate) fn start_runtime() -> std::io::Result<()> {
+/// Return false when Explorer only requested activation of existing tabs.
+/// In that case don't create a window, restore a session or publish a snapshot.
+pub(crate) fn start_runtime(paths: &mut Vec<PathBuf>) -> std::io::Result<bool> {
     let root = eframe::storage_dir("LiteText")
         .ok_or_else(|| std::io::Error::other("Application storage unavailable"))?;
-    let runtime = Runtime::start(root, WINDOW.get().map(String::as_str))?;
+    let Some(runtime) = start_for_paths(root, WINDOW.get().map(String::as_str), paths)? else {
+        return Ok(false);
+    };
     let _ = RUNTIME.set(std::sync::Mutex::new(runtime));
-    Ok(())
+    Ok(true)
+}
+
+fn start_for_paths(
+    root: PathBuf,
+    requested: Option<&str>,
+    _paths: &mut Vec<PathBuf>,
+) -> std::io::Result<Option<Runtime>> {
+    // Serialize ordinary file launches through registration. A second launch
+    // can then reach the first window's inbox even while its GUI is starting.
+    #[cfg(any(windows, test))]
+    let _launch = if requested.is_none() && !_paths.is_empty() {
+        let guard = crate::file_open::activation::route(&root, _paths).ok();
+        if _paths.is_empty() {
+            return Ok(None);
+        }
+        guard
+    } else {
+        None
+    };
+    Runtime::start(root, requested).map(Some)
 }
 
 pub(crate) fn restore_path() -> Option<PathBuf> {
@@ -593,6 +623,9 @@ impl crate::LiteTextApp {
         Ok(directory.keep())
     }
 }
+
+#[cfg(test)]
+mod activation_tests;
 
 #[cfg(test)]
 mod tests {

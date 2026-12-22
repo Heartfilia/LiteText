@@ -915,16 +915,19 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
         if t.galley.text() == "内置默认字体"))
     );
     // Choose through the actual font settings page, not just the model.
-    assert_eq!(app.text_spacing, crate::typography::Spacing::Comfortable);
+    assert_eq!(app.text_spacing, crate::typography::Spacing::Compact);
     let anchors = |frame: &egui::FullOutput| {
-        ["紧凑", "舒适", "宽松", "文字预览  LiteText 0123\n订单状态：已发货  16:30"]
-            .map(|label| option_text(frame, label))
+        [
+            "默认",
+            "宽松",
+            "文字预览  LiteText 0123\n订单状态：已发货  16:30",
+        ]
+        .map(|label| option_text(frame, label))
     };
     let initial = anchors(&output);
     for (label, spacing) in [
-        ("宽松", crate::typography::Spacing::Airy),
-        ("紧凑", crate::typography::Spacing::Compact),
-        ("舒适", crate::typography::Spacing::Comfortable),
+        ("宽松", crate::typography::Spacing::Comfortable),
+        ("默认", crate::typography::Spacing::Compact),
     ] {
         let frame = draw(&ctx, &mut app, &DARK, vec![]);
         click(&ctx, &mut app, &DARK, option_text(&frame, label) + egui::vec2(5., 5.));

@@ -153,14 +153,15 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     };
-    match new_window::start_runtime() {
-        Ok(()) => {}
+    let mut paths = file_open::argument_paths(smoke_args.into_iter().skip(1));
+    match new_window::start_runtime(&mut paths) {
+        Ok(false) => return Ok(()), // A running editor accepted every file.
+        Ok(true) => {}
         Err(error) => {
             eprintln!("Unable to lock window session: {error}");
             return Ok(());
         }
     }
-    let paths = file_open::argument_paths(std::env::args_os().skip(1));
     #[cfg(target_os = "macos")]
     let _file_open_handler = file_open::macos::install();
     let drop_pos = tab_transfer::startup_position();
@@ -408,10 +409,8 @@ fn apply_style(ctx: &egui::Context, pal: &Palette) {
 
 /// 加载系统中文字体，保证中文界面在各平台正常渲染。
 ///
-/// 根因修复：Hiragino 的 hhea.lineGap 高达 0.5em，使实现行高膨胀为 1.5 倍，
-/// egui 行盒居中时会把中文基线推高约 3pt（实测），这是"中文比英文数字高"的根源。
-/// 读入后直接在内存中把 lineGap 置 0，行盒恢复正常，中文基线与拉丁自然对齐。
-/// 剩余的微小偏差（中文墨迹中心 0.376em vs 数字 0.313em）用 y_offset_factor 光学校正。
+/// 例如 Hiragino 的 hhea.lineGap 高达 0.5em，egui 居中时会把中文基线推高。
+/// 在内存中清除回退字体的额外行隙；字形偏移由 typography 按字体及实际缩放计算。
 fn setup_fonts(ctx: &egui::Context) {
     typography::install_font_rendering(ctx);
     ctx.set_fonts(build_font_definitions());
@@ -448,18 +447,20 @@ fn build_font_definitions() -> egui::FontDefinitions {
         .push("harmonyos-medium".to_owned());
 
     // 系统中文字体回退（egui 默认字体不含 CJK 字形）
-    const CJK_CANDIDATES: &[&str] = &[
-        "/System/Library/Fonts/Hiragino Sans GB.ttc", // macOS 简体中文
-        "/System/Library/Fonts/STHeiti Light.ttc",    // macOS 旧版
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/System/Library/Fonts/PingFang.ttc", // 部分 macOS 版本
-        "C:\\Windows\\Fonts\\msyh.ttc",       // Windows 微软雅黑
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", // Debian/Ubuntu
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", // Arch
-    ];
+    let cjk_candidates = fonts::system_paths(
+        fonts::WINDOWS_CJK,
+        &[
+            "/System/Library/Fonts/Hiragino Sans GB.ttc", // macOS 简体中文
+            "/System/Library/Fonts/STHeiti Light.ttc",    // macOS 旧版
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/PingFang.ttc", // 部分 macOS 版本
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", // Debian/Ubuntu
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", // Arch
+        ],
+    );
     let mut cjk_loaded = false;
-    for path in CJK_CANDIDATES {
-        if let Some(data) = load_validated_cjk(path) {
+    for path in cjk_candidates {
+        if let Some(data) = load_validated_cjk(&path) {
             cjk_loaded = true;
             fonts
                 .font_data
@@ -480,13 +481,15 @@ fn build_font_definitions() -> egui::FontDefinitions {
     }
 
     // 符号字体回退：提供控制图片字形（␀ ␊ ␍ 等，用于"显示不可见内容"）
-    const SYMBOL_CANDIDATES: &[&str] = &[
-        "/System/Library/Fonts/Apple Symbols.ttf", // macOS
-        "C:\\Windows\\Fonts\\seguisym.ttf",        // Windows
-        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf", // Linux
-    ];
+    let symbol_candidates = fonts::system_paths(
+        &["seguisym.ttf"],
+        &[
+            "/System/Library/Fonts/Apple Symbols.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        ],
+    );
     let mut symbols_ok = false;
-    for path in SYMBOL_CANDIDATES {
+    for path in symbol_candidates {
         if let Ok(bytes) = std::fs::read(path)
             && let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, 0)
             && ab_glyph::Font::glyph_id(&font, '␀').0 != 0
@@ -529,30 +532,30 @@ fn build_font_definitions() -> egui::FontDefinitions {
     // weight, and the bundled HarmonyOS assets only contain Regular/Medium.
     // Keep brand/heading metrics unchanged and use a separate strong family.
     let mut bold = Vec::new();
-    if let Some(data) = fonts::installed_bold(
+    let bold_latin = fonts::system_paths(
+        &["arialbd.ttf", "segoeuib.ttf"],
         &[
             "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-            "C:\\Windows\\Fonts\\arialbd.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
         ],
-        false,
-    ) {
+    );
+    if let Some(data) = fonts::installed_bold(&bold_latin, false) {
         fonts
             .font_data
             .insert("strong-latin".into(), std::sync::Arc::new(data));
         bold.push("strong-latin".into());
     }
-    if let Some(data) = fonts::installed_bold(
+    let bold_cjk = fonts::system_paths(
+        &["msyhbd.ttc", "msyhbd.ttf", "Dengb.ttf", "msjhbd.ttc"],
         &[
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
             "/System/Library/Fonts/PingFang.ttc",
-            "C:\\Windows\\Fonts\\msyhbd.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
             "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
         ],
-        true,
-    ) {
+    );
+    if let Some(data) = fonts::installed_bold(&bold_cjk, true) {
         fonts
             .font_data
             .insert("strong-cjk".into(), std::sync::Arc::new(data));
@@ -568,17 +571,14 @@ fn build_font_definitions() -> egui::FontDefinitions {
 }
 
 /// 读取并校验一个系统字体文件：必须能被 ab_glyph 解析，且真的包含中文字形。
-fn load_validated_cjk(path: &str) -> Option<egui::FontData> {
-    const CJK_Y_OFFSET_FACTOR: f32 = 0.04;
+fn load_validated_cjk(path: &std::path::Path) -> Option<egui::FontData> {
     let mut bytes = std::fs::read(path).ok()?;
     let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, 0).ok()?;
     if ab_glyph::Font::glyph_id(&font, '中').0 == 0 {
         return None;
     }
     patch_cjk_line_gap(&mut bytes);
-    let mut data = egui::FontData::from_owned(bytes);
-    data.tweak.y_offset_factor = CJK_Y_OFFSET_FACTOR;
-    Some(data)
+    Some(egui::FontData::from_owned(bytes))
 }
 
 /// 将 sfnt/TTC 字体中 hhea 表的 lineGap 置 0。解析失败则原样返回（不影响使用）。
@@ -611,7 +611,7 @@ fn sfnt_base(data: &[u8]) -> Option<usize> {
         return None;
     }
     if &data[0..4] == b"ttcf" {
-        Some(u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize)
+        Some(u32::from_be_bytes(data.get(12..16)?.try_into().ok()?) as usize)
     } else {
         Some(0)
     }

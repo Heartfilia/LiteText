@@ -129,6 +129,8 @@ fn preview_display_sampling() {
     for before in [true, false] {
         let ctx = egui::Context::default();
         if before {
+            // Compare the sampling paths with identical optical alignment.
+            crate::typography::install_alignment(&ctx);
             ctx.set_fonts(crate::build_font_definitions());
         } else {
             crate::setup_fonts(&ctx);

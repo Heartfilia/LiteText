@@ -347,6 +347,27 @@ impl LiteTextApp {
                 self.scratch_maintenance();
             }
         }
+        // An explicit open may be queued before session restore finishes.
+        // Recheck restored copies before starting another read. Compare the
+        // already resolved paths here; don't re-probe every tab on the UI thread.
+        if !self.background_io.queue.is_empty() {
+            let mut selected = None;
+            self.background_io.queue.retain(|(path, _)| {
+                if let Some(file) = self.files.iter().find(|file| {
+                    file.path == *path || file.scratch_path.as_ref() == Some(path)
+                }) {
+                    selected = Some(file.id);
+                    false
+                } else {
+                    true
+                }
+            });
+            if self.background_io.allow_focus && let Some(id) = selected {
+                self.focus_opened(id, true);
+            }
+            self.background_io.queued_total = self.background_io.queue.len();
+            self.background_io.focus_owner = self.active_id;
+        }
     }
 
     /// Closing/saving during startup must never publish an empty placeholder session.
@@ -385,19 +406,28 @@ impl LiteTextApp {
     pub(crate) fn opening_files(&self) -> bool {
         self.background_io.opening.is_some() || !self.background_io.queue.is_empty()
     }
+    #[cfg(any(windows, test))]
+    pub(crate) fn pending_open_paths(&self) -> impl Iterator<Item = &Path> {
+        let state = &self.background_io;
+        state
+            .opening
+            .iter()
+            .map(|job| job.path.as_path())
+            .chain(state.queue.iter().map(|(path, _)| path.as_path()))
+    }
     pub(crate) fn queue_open(&mut self, paths: Vec<PathBuf>) {
         self.queue_open_inner(paths.into_iter().map(|path| (path, None)), true);
     }
     pub(crate) fn queue_reopen(&mut self, path: PathBuf, view: DiskView) {
         self.queue_open_inner([(path, Some(view))], true);
     }
-    fn focus_opened(&mut self, id: u64, reopen: bool) {
+    pub(crate) fn focus_opened(&mut self, id: u64, reveal: bool) {
         self.active_id = Some(id);
         self.selection = None;
         self.drag_anchor = None;
         self.inspector_popup = None;
         self.focus_editor = Some(id);
-        if reopen {
+        if reveal {
             self.reveal_tab = Some(id);
         }
     }
