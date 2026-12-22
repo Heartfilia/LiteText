@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           # GitHub's supported Apple Silicon image; macOS 14 is retired.
-          - runner: macos-15
+          - runner: macos-26
             os: macos
             arch: arm64
             target: aarch64-apple-darwin

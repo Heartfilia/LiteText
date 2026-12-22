@@ -8,7 +8,7 @@
 - 七份主包统一使用完整 tag（如 `v0.5.0`）：`LiteText-<tag>-macos-<arch>.dmg`、`LiteText-<tag>-windows-<arch>-setup.exe`、`LiteText-<tag>-windows-<arch>-portable.exe` 和 `LiteText-<tag>-linux-amd64.zip`。`<arch>` 为 `amd64` 或 `arm64`，对应 Rust 的 `x86_64` 或 `aarch64`。Windows 安装包内的编辑器与便携版字节一致，应用内更新下载后者，不执行 Setup。
 - v0.5.0 起：构建任务上传主包与内部 `build-info-*.json`。发布任务执行 `scripts/verify_release.py --prepare-publication --version <tag> --commit <sha>`，校验五平台的目标、版本、提交和七份文件的哈希，生成七条记录的 `SHA256SUMS`。Release 共八个项目附件，旧名称的多余文件会使验证失败。保留 v0.4.0 的原始附件作为旧客户端升级入口。
 - 发布说明：随待发布提交准备 `docs/releases/<完整 tag>.md`，如 [v0.4.0](releases/v0.4.0.md)。按用户视角写清相对上一稳定版的变化、附件选择、升级和限制。工作流仅使用精确匹配的非空文件，并保留 GitHub 自动变更记录；不存在对应说明的 beta／rc 等版本仍只生成自动记录。推 tag 前核对所有陈述与实际候选版本一致。
-- macOS 分别在 `macos-15`（`aarch64-apple-darwin`）和 `macos-15-intel`（`x86_64-apple-darwin`）上原生测试和打包，应用内更新按运行程序的架构选择 DMG。[GitHub 公告](https://github.com/actions/runner-images/issues/13045) 预计 Intel 托管镜像提供至 2027 年 8 月，届时需迁移构建和测试环境。
+- macOS 分别在 `macos-26`（`aarch64-apple-darwin`）和 `macos-15-intel`（`x86_64-apple-darwin`）上原生测试和打包，应用内更新按运行程序的架构选择 DMG。[GitHub 公告](https://github.com/actions/runner-images/issues/13045) 预计 Intel 托管镜像提供至 2027 年 8 月，届时需迁移构建和测试环境。
 - Windows 构建由 `build.rs` 使用 winresource 将 `assets/app-icon.ico` 的多尺寸图像嵌入 EXE（资源管理器图标），不是仅设置运行时窗口图标；Windows 测试检查图标组与图像资源。macOS DMG 根目录附 `安装后打开失败查看.txt`，不自动执行隔离标记移除命令。
 - `-rc.1` 等带连字符的 tag 发布为 prerelease；应用内查询 GitHub Releases 的 Atom 订阅并按 SemVer 选择当前平台的最高完整版本。稳定安装版只接受稳定版，beta／rc 安装版与 dev 同时接受稳定版和预发布版本；不会因发布时间顺序或 beta.9/beta.10 的字典序选错版本。
 - 配置目标仓库：**Heartfilia/LiteText**。发布前必须把 Cargo.lock、源码、assets、scripts 和 workflow 一并提交。失败任务的重跑仍使用原 tag 的旧提交，不会自动带入 main 上的修复；请在包含修复的提交上手动创建新版本 tag。
