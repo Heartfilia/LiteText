@@ -1,6 +1,10 @@
 //! Independent live buffers, serialized window membership and last-window restore.
 //! Normal closes retire private snapshots; crash/update handoff keeps recovery.
-use std::{path::PathBuf, sync::OnceLock};
+use crate::config;
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 static WINDOW: OnceLock<String> = OnceLock::new();
 static RUNTIME: OnceLock<std::sync::Mutex<Runtime>> = OnceLock::new();
@@ -188,15 +192,6 @@ impl Runtime {
         };
         let directory = root.join("windows").join(&id);
         std::fs::create_dir_all(&directory)?;
-        // Preserve preferences from pre-registry installations on first launch.
-        // Copy only settings, never revive all historical window snapshots.
-        if requested.is_none()
-            && !root.join("last-settings.json").exists()
-            && root.join("app.ron").is_file()
-            && !directory.join("app.ron").exists()
-        {
-            std::fs::copy(root.join("app.ron"), directory.join("app.ron"))?;
-        }
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -325,16 +320,59 @@ impl Runtime {
     }
 }
 
-/// Return false when Explorer only requested activation of existing tabs.
+pub(crate) struct Startup {
+    pub(crate) config: config::Files,
+    pub(crate) persistence_path: PathBuf,
+    seed: Option<Vec<u8>>,
+}
+
+impl Startup {
+    fn prepare(config: config::Files, directory: &Path, requested: bool) -> std::io::Result<Self> {
+        // Migrate even on an update restart, when the window's private app.ron
+        // takes precedence and eframe won't need the shared seed.
+        let shared = config.read(config::LAST_SETTINGS);
+        let persistence_path = directory.join("app.ron");
+        if !requested
+            && shared
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && !persistence_path.exists()
+            && config.data.join("app.ron").is_file()
+        {
+            // Pre-registry installations had no shared JSON seed.
+            std::fs::copy(config.data.join("app.ron"), &persistence_path)?;
+        }
+        let initial = directory.join("initial-settings.json");
+        let seed = if initial.is_file() {
+            std::fs::read(initial).ok()
+        } else {
+            shared.ok()
+        };
+        Ok(Self {
+            config,
+            persistence_path,
+            seed,
+        })
+    }
+
+    pub(crate) fn seed(&self) -> Option<crate::LiteTextApp> {
+        serde_json::from_slice(self.seed.as_deref()?).ok()
+    }
+}
+
+/// Return None when Explorer only requested activation of existing tabs.
 /// In that case don't create a window, restore a session or publish a snapshot.
-pub(crate) fn start_runtime(paths: &mut Vec<PathBuf>) -> std::io::Result<bool> {
-    let root = eframe::storage_dir("LiteText")
+pub(crate) fn start_runtime(paths: &mut Vec<PathBuf>) -> std::io::Result<Option<Startup>> {
+    let config = config::Files::for_user()
         .ok_or_else(|| std::io::Error::other("Application storage unavailable"))?;
-    let Some(runtime) = start_for_paths(root, WINDOW.get().map(String::as_str), paths)? else {
-        return Ok(false);
+    let requested = WINDOW.get().map(String::as_str);
+    let Some(runtime) = start_for_paths(config.data.clone(), requested, paths)? else {
+        return Ok(None);
     };
+    let directory = runtime.root.join("windows").join(&runtime.id);
+    let startup = Startup::prepare(config, &directory, requested.is_some())?;
     let _ = RUNTIME.set(std::sync::Mutex::new(runtime));
-    Ok(true)
+    Ok(Some(startup))
 }
 
 fn start_for_paths(
@@ -439,13 +477,6 @@ pub(crate) fn append_arguments(command: &mut std::process::Command) {
     if let Some(id) = WINDOW.get() {
         command.arg("--litetext-window").arg(id);
     }
-}
-
-pub(crate) fn seed() -> Option<crate::LiteTextApp> {
-    let directory = directory()?;
-    let path = directory.join("initial-settings.json");
-    let fallback = eframe::storage_dir("LiteText")?.join("last-settings.json");
-    serde_json::from_slice(&std::fs::read(if path.exists() { path } else { fallback }).ok()?).ok()
 }
 
 impl crate::LiteTextApp {
@@ -630,6 +661,48 @@ mod activation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_seed_precedes_legacy_ron_and_is_imported_even_for_a_private_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let root = temp.path().join(".litetext");
+        let config = || config::Files {
+            data: data.clone(),
+            root: root.clone(),
+        };
+        let private = data.join("windows/restart");
+        let fresh = data.join("windows/fresh");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(data.join("app.ron"), "legacy").unwrap();
+        std::fs::write(private.join("app.ron"), "private").unwrap();
+        std::fs::write(
+            private.join("initial-settings.json"),
+            r#"{"workspace_font_size":18}"#,
+        )
+        .unwrap();
+        let shared = r#"{"workspace_font_size":20}"#;
+        std::fs::write(data.join(config::LAST_SETTINGS), shared).unwrap();
+        let restart = Startup::prepare(config(), &private, true).unwrap();
+        assert_eq!(
+            std::fs::read(&restart.persistence_path).unwrap(),
+            b"private"
+        );
+        assert_eq!(restart.seed().unwrap().workspace_font_size, 18.0);
+        assert_eq!(
+            std::fs::read_to_string(root.join(config::LAST_SETTINGS)).unwrap(),
+            shared
+        );
+        std::fs::remove_file(data.join(config::LAST_SETTINGS)).unwrap();
+        let ordinary = Startup::prepare(config(), &fresh, false).unwrap();
+        assert!(!ordinary.persistence_path.exists());
+        assert_eq!(ordinary.seed().unwrap().workspace_font_size, 20.0);
+        std::fs::remove_file(root.join(config::LAST_SETTINGS)).unwrap();
+        let legacy = Startup::prepare(config(), &fresh, false).unwrap();
+        assert_eq!(std::fs::read(legacy.persistence_path).unwrap(), b"legacy");
+    }
+
     #[test]
     fn startup_consumes_old_snapshots_without_touching_running_windows() {
         let temp = tempfile::tempdir().unwrap();

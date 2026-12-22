@@ -35,15 +35,15 @@ LiteText 使用 Rust + egui 构建，不依赖 WebView，面向日志查看、�
 
 请从本项目的 [GitHub Releases](https://github.com/Heartfilia/LiteText/releases) 获取安装包。
 
-以下文件名和命令以 `v0.5.1` 为例，请替换为下载版本的完整标签（包括 `-beta.3`、`-rc.1` 等后缀）。`amd64` 即 `x64` / `x86_64`，同时适用于 Intel 和 AMD 的 64 位 x86 处理器。
+以下文件名和命令以 `v0.5.2` 为例，请替换为下载版本的完整标签（包括 `-beta.3`、`-rc.1` 等后缀）。`amd64` 即 `x64` / `x86_64`，同时适用于 Intel 和 AMD 的 64 位 x86 处理器。
 
 | 平台 | 产物 | 安装方式 |
 | --- | --- | --- |
-| macOS Apple Silicon（M 系列） | `LiteText-v0.5.1-macos-arm64.dmg` | 将 App 拖入 Applications |
-| macOS Intel | `LiteText-v0.5.1-macos-amd64.dmg` | 将 App 拖入 Applications |
-| Windows AMD64 | `LiteText-v0.5.1-windows-amd64-setup.exe`（推荐）或 `LiteText-v0.5.1-windows-amd64-portable.exe` | 当前用户安装版或单文件便携版 |
-| Windows ARM64 | `LiteText-v0.5.1-windows-arm64-setup.exe`（推荐）或 `LiteText-v0.5.1-windows-arm64-portable.exe` | 当前用户安装版或单文件便携版 |
-| Linux AMD64 | `LiteText-v0.5.1-linux-amd64.zip` | 解压后运行，需要图形桌面 |
+| macOS Apple Silicon（M 系列） | `LiteText-v0.5.2-macos-arm64.dmg` | 将 App 拖入 Applications |
+| macOS Intel | `LiteText-v0.5.2-macos-amd64.dmg` | 将 App 拖入 Applications |
+| Windows AMD64 | `LiteText-v0.5.2-windows-amd64-setup.exe`（推荐）或 `LiteText-v0.5.2-windows-amd64-portable.exe` | 当前用户安装版或单文件便携版 |
+| Windows ARM64 | `LiteText-v0.5.2-windows-arm64-setup.exe`（推荐）或 `LiteText-v0.5.2-windows-arm64-portable.exe` | 当前用户安装版或单文件便携版 |
+| Linux AMD64 | `LiteText-v0.5.2-linux-amd64.zip` | 解压后运行，需要图形桌面 |
 
 从 v0.5.0 起只提供带版本号的安装包和 `SHA256SUMS`。[v0.4.0](https://github.com/Heartfilia/LiteText/releases/tag/v0.4.0) 保留旧名称的兼容副本。若旧客户端无法检测到新版，可先升级至 v0.4.0 再检查更新，或手动安装最新版本。
 
@@ -55,16 +55,16 @@ LiteText 使用 Rust + egui 构建，不依赖 WebView，面向日志查看、�
 
 ```sh
 # macOS（Intel 版将 arm64 换为 amd64）
-shasum -a 256 LiteText-v0.5.1-macos-arm64.dmg
+shasum -a 256 LiteText-v0.5.2-macos-arm64.dmg
 
 # Linux
-sha256sum LiteText-v0.5.1-linux-amd64.zip
+sha256sum LiteText-v0.5.2-linux-amd64.zip
 ```
 
 Windows PowerShell：
 
 ```powershell
-Get-FileHash .\LiteText-v0.5.1-windows-amd64-setup.exe -Algorithm SHA256
+Get-FileHash .\LiteText-v0.5.2-windows-amd64-setup.exe -Algorithm SHA256
 ```
 
 哈希校验用于检查完整性，**不等于独立的发布者签名**。请确认文件和清单均来自可信的本项目 Release；校验不一致时重新下载，不要继续安装。
@@ -108,7 +108,7 @@ DMG 内的 `安装后打开失败查看.txt` 也包含相关说明，软件不�
 **便携版**：将 `LiteText-*-windows-*-portable.exe` 放在当前用户可写的固定目录即可双击运行。两种版本都能拖入文件或从命令行传入路径：
 
 ```powershell
-.\LiteText-v0.5.1-windows-amd64-portable.exe "C:\work\example.log" "C:\work\config.json"
+.\LiteText-v0.5.2-windows-amd64-portable.exe "C:\work\example.log" "C:\work\config.json"
 ```
 
 如果出现 SmartScreen 或安全软件提示，请先核对来源，不要为了运行未知文件关闭安全软件。应用内更新需要程序目录可写，不会自动请求管理员权限。
@@ -119,7 +119,7 @@ DMG 内的 `安装后打开失败查看.txt` 也包含相关说明，软件不�
 
 ```sh
 mkdir -p "$HOME/.local/opt/litetext"
-unzip LiteText-v0.5.1-linux-amd64.zip -d "$HOME/.local/opt/litetext"
+unzip LiteText-v0.5.2-linux-amd64.zip -d "$HOME/.local/opt/litetext"
 chmod +x "$HOME/.local/opt/litetext/litetext"
 "$HOME/.local/opt/litetext/litetext"
 
@@ -434,7 +434,7 @@ LiteText 不会主动修改系统默认应用。macOS 如需双击默认打开�
 
 ### 升级后保留哪些设置
 
-「系统设置」中的修改即时生效，常用偏好独立保存在 **`preferences.json`**，不放在安装包中。修改后约 0.5 秒自动保存，关闭设置、框架保存和安装更新前强制刷新；旧配置首次启动时迁移。
+「系统设置」中的修改即时生效，常用偏好独立保存在 **`~/.litetext/preferences.json`**（Windows 为 `%USERPROFILE%\.litetext\preferences.json`）。修改后约 0.5 秒自动保存，关闭设置、框架保存和安装更新前强制刷新。
 
 | 类别 | 持久化内容 |
 | --- | --- |
@@ -457,11 +457,23 @@ LiteText 不会主动修改系统默认应用。macOS 如需双击默认打开�
 
 macOS 和 Windows 11 的原生标题栏随标签栏配色变化，保留各自系统的窗口按钮和布局。Windows 10 使用系统支持的深浅外观，具体颜色由系统决定。
 
-**同一系统用户保留应用数据目录时，替换 App／EXE、应用内升级或重装均可保留这些选择。** 换账户、换电脑或主动删除用户数据不在此范围；当前没有云同步。未修改设置的旧窗口不会覆盖另一个窗口刚保存的偏好。最近文件路径、窗口尺寸和每个窗口的界面状态也保存在同一应用数据目录（`last-settings.json`、`window.json`、`windows/<窗口 ID>/`），同样不受替换安装包影响；打开的标签与未保存内容属于会话恢复，不在 `preferences.json` 中。
+**同一系统用户保留配置目录时，替换 App／EXE、应用内升级或重装均可保留这些选择。** 未修改设置的窗口不会覆盖另一个窗口刚保存的偏好。当前没有云同步。
 
 ### 数据目录
 
-| 平台 | 默认位置 |
+**共享配置目录**：macOS 和 Linux 为 `~/.litetext/`，Windows 为 `%USERPROFILE%\.litetext\`。如果只想备份编辑器偏好，复制 `preferences.json` 即可。
+
+| 文件 | 用途 |
+| --- | --- |
+| `preferences.json` | 上表中的常用偏好，不含文档正文 |
+| `window.json` | 窗口尺寸和位置 |
+| `last-settings.json` | 最近打开的文件路径和兼容设置 |
+
+**从 v0.5.1 或更早版本升级**：启动时逐个检查这三个文件。新目录缺少某个文件时，自动从下方旧目录复制对应文件，保留原件。即使新目录里已有更新记录，也会补齐缺失的配置。已有的新配置优先，后续修改只写入新目录。若删除某个新文件，下次启动时仍会从旧目录补回同名文件（如果存在）。
+
+**应用数据目录（也是旧版配置目录）**：草稿、会话恢复和本地历史仍保存在这里。请保留该目录。
+
+| 平台 | 应用数据目录 |
 | --- | --- |
 | macOS | `~/Library/Application Support/LiteText/` |
 | Windows | `%APPDATA%\LiteText\data\` |
@@ -471,13 +483,11 @@ macOS 和 Windows 11 的原生标题栏随标签栏配色变化，保留各自�
 
 | 文件／目录 | 用途 |
 | --- | --- |
-| `preferences.json` | 上表中的常用偏好，不含文档正文 |
 | `local-history/` | 可选的本地文件版本快照，按路径区分；独立于会话恢复和误关恢复 |
-| `window.json` | 主窗口尺寸和位置 |
 | `windows/<窗口 ID>/recovery/session.json` | 窗口的标签顺序、文件关联、视图样式与镜像路径（不内联正文）；关闭后保留到下次启动合并，随后清理空目录 |
 | `recovery/session.json` | 最后正常关闭窗口发布的会话；下次冷启动与各窗口快照合并后删除 |
 | `drafts/`（或自定义目录） | 未命名草稿镜像、真实文件未保存修改的 `edits/` 副本，以及草稿元数据 `.litetext-drafts.json`；会话只引用这些路径 |
-| `app.ron`、`last-settings.json`、窗口配置与锁文件 | 兼容设置、最近文件路径及跨窗口协调；并非每个标签的一份历史正文 |
+| `app.ron`、`windows/<窗口 ID>/` 下的窗口配置与锁文件 | 旧版兼容、各窗口界面状态及跨窗口协调 |
 
 最近文件只记录最多 10 条路径，不是正文备份。记号笔、撤销历史、临时选区和搜索状态不作为长期偏好保存。
 
@@ -565,11 +575,11 @@ macOS 和 Windows 11 的原生标题栏随标签栏配色变化，保留各自�
 
 - 程序目录必须可写，不自动提权；macOS 不支持在 DMG 或 App Translocation 路径原位更新。
 - 版本发现走 `releases.atom` 订阅而非 GitHub REST API，不受按 IP 的 API 限额约束，应用内也不会嵌入任何 GitHub token。更新的锁文件与暂存目录放在用户主目录 `~/.litetext/` 下，不会在程序所在目录（例如桌面）生成 `.litetext-update.lock` 或 `.litetext-stage-*`。
-- Windows 安装版会先在独立目录启动新版，确认启动后再切换快捷方式指向的版本，保留上一版。便携版仍更新原 EXE，不会自动变成安装版。两者都会等待安装助手就绪再退出，启动失败时尝试重新打开旧版。
+- Windows 安装版会先在独立目录启动新版，确认启动后再切换快捷方式指向的版本，并清理带有 LiteText 版本标记的旧程序。便携版仍更新原 EXE，不会自动变成安装版。两者都会等待安装助手就绪再退出，启动失败时尝试重新打开旧版。
 - Windows 更新未完成时，重新打开「系统设置 → 应用更新」查看结果。可用 `notepad "$env:USERPROFILE\.litetext\update-install.log"` 在 PowerShell 中查看安装阶段日志。请勿同时运行安装包和应用内更新。
 - 旧版仅识别 ZIP 的更新器需要手动安装新版一次，此后支持 DMG／EXE／ZIP 对应产物。
 - 没有稳定版或当前平台完整产物时，会提示暂无兼容版本；网络、权限或 GitHub 错误仍需处理。
-- 已进入安装交接的暂存目录、旧版本和诊断可能保留供回滚，不与标签缓存一起自动清理。
+- 更新成功后会自动清理本次更新的程序备份和暂存文件。macOS 还会清理能确认为 LiteText 的历史程序备份。更新失败时保留回退所需文件和诊断信息。更新锁、检查记录与安装日志会保留。
 - 包管理器管理的安装应使用相应包管理器更新；真实升级、回滚和权限行为仍需在目标平台验收。
 
 完整机制与验收建议见 [发布与应用内更新](docs/RELEASING.md)。

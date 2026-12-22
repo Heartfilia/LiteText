@@ -108,7 +108,7 @@ impl Installation {
     }
 
     pub(super) fn confirm(&self, plan: &Plan) -> Result<()> {
-        if let Self::Managed { root, old } = self {
+        if let Self::Managed { root, .. } = self {
             install_log(plan, "commit version pointer");
             if layout::selected(root)? != plan.target {
                 return Err("Installation changed during update".into());
@@ -117,18 +117,7 @@ impl Installation {
             file.write_all(plan.version.as_bytes())?;
             file.as_file().sync_all()?;
             publish(file, &root.join(CURRENT))?;
-            // Only after successful commit. Keep one rollback version and all
-            // unfamiliar files. An open file or failed cleanup is non-fatal.
-            if let Ok(entries) = fs::read_dir(root.join("versions")) {
-                for entry in entries.flatten() {
-                    let Ok(name) = entry.file_name().into_string() else {
-                        continue;
-                    };
-                    if name != *old && name != plan.version && version(&name).is_ok() {
-                        remove_owned(&entry.path(), &name);
-                    }
-                }
-            }
+            prune_previous(root, &plan.version);
         }
         Ok(())
     }
@@ -145,6 +134,33 @@ impl Installation {
             }
         }
         Ok(())
+    }
+}
+
+// Also called by the new editor after an older helper has switched current.txt.
+// Only remove marked, older editors from this installation. A busy file or an
+// unexpected layout must not turn a successful update into a rollback.
+pub(super) fn prune_previous(root: &Path, current: &str) {
+    let versions = root.join("versions");
+    let Ok(active) = version(current) else { return };
+    if !plain(root, true)
+        || !plain(&root.join(EXE), false)
+        || layout::selected(root).ok().as_ref() != Some(&versions.join(current).join(EXE))
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&versions) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if version(&name).is_ok_and(|v| v < active)
+            && tag(&root.join(CURRENT)).is_ok_and(|tag| tag == current)
+        {
+            remove_owned(&entry.path(), &name);
+        }
     }
 }
 

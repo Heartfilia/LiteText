@@ -19,6 +19,7 @@ mod cache_cleanup;
 mod changes;
 mod clipboard_diff;
 mod command_palette;
+mod config;
 mod conflict_ui;
 mod curl_plugin;
 mod diagnostics;
@@ -154,14 +155,14 @@ fn main() -> eframe::Result {
         }
     };
     let mut paths = file_open::argument_paths(smoke_args.into_iter().skip(1));
-    match new_window::start_runtime(&mut paths) {
-        Ok(false) => return Ok(()), // A running editor accepted every file.
-        Ok(true) => {}
+    let startup = match new_window::start_runtime(&mut paths) {
+        Ok(None) => return Ok(()), // A running editor accepted every file.
+        Ok(Some(startup)) => startup,
         Err(error) => {
-            eprintln!("Unable to lock window session: {error}");
+            eprintln!("Unable to initialize window session: {error}");
             return Ok(());
         }
-    }
+    };
     #[cfg(target_os = "macos")]
     let _file_open_handler = file_open::macos::install();
     let drop_pos = tab_transfer::startup_position();
@@ -176,7 +177,7 @@ fn main() -> eframe::Result {
         .with_min_inner_size([640.0, 420.0])
         .with_inner_size([1080.0, 720.0]);
     // 恢复上次关闭时的窗口大小与位置
-    if let Some(ws) = load_window_state() {
+    if let Some(ws) = load_window_state(&startup.config) {
         viewport = viewport.with_inner_size(ws.size).with_position(ws.pos);
     }
     if let Some(pos) = drop_pos {
@@ -184,7 +185,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport,
-        persistence_path: new_window::directory().map(|p| p.join("app.ron")),
+        persistence_path: Some(startup.persistence_path.clone()),
         ..Default::default()
     };
     eframe::run_native(
@@ -200,9 +201,10 @@ fn main() -> eframe::Result {
                 let _timing = timing::phase("startup.load_state");
                 cc.storage
                     .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
-                    .or_else(new_window::seed)
+                    .or_else(|| startup.seed())
                     .unwrap_or_default()
             };
+            app.preferences.config = Some(startup.config);
             app.migrate_legacy_theme();
             {
                 let _timing = timing::phase("startup.preferences");
@@ -627,24 +629,13 @@ struct WindowState {
     pos: [f32; 2],
 }
 
-fn window_state_path() -> Option<PathBuf> {
-    eframe::storage_dir("LiteText").map(|d| d.join("window.json"))
+fn load_window_state(config: &config::Files) -> Option<WindowState> {
+    serde_json::from_slice(&config.read(config::WINDOW).ok()?).ok()
 }
 
-fn load_window_state() -> Option<WindowState> {
-    let data = std::fs::read_to_string(window_state_path()?).ok()?;
-    serde_json::from_str(&data).ok()
-}
-
-fn save_window_state(ws: &WindowState) {
-    let Some(path) = window_state_path() else {
-        return;
-    };
-    if let Ok(json) = serde_json::to_string_pretty(ws) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, json);
+fn save_window_state(config: &config::Files, ws: &WindowState) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(ws) {
+        let _ = recovery::atomic_write(&config.root.join(config::WINDOW), &bytes);
     }
 }
 
@@ -2416,15 +2407,13 @@ impl eframe::App for LiteTextApp {
             self.io_error = Some(format!("Unable to save preferences: {error}"));
         }
         eframe::set_value(storage, eframe::APP_KEY, self);
-        #[cfg(not(test))]
-        if let Some(root) = eframe::storage_dir("LiteText")
-            && let Ok(bytes) = serde_json::to_vec(self)
-        {
-            let _ = recovery::atomic_write(&root.join("last-settings.json"), &bytes);
-        }
-        // 退出/自动保存时记录窗口几何
-        if let (Some(size), Some(pos)) = (self.window_size, self.window_pos) {
-            save_window_state(&WindowState { size, pos });
+        if let Some(config) = &self.preferences.config {
+            if let Ok(bytes) = serde_json::to_vec(self) {
+                let _ = recovery::atomic_write(&config.root.join(config::LAST_SETTINGS), &bytes);
+            }
+            if let (Some(size), Some(pos)) = (self.window_size, self.window_pos) {
+                save_window_state(config, &WindowState { size, pos });
+            }
         }
     }
 

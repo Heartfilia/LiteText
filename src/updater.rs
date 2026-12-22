@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod cleanup;
 #[path = "update_handoff.rs"]
 mod handoff;
 #[cfg(any(windows, test))]
@@ -647,16 +648,7 @@ fn update_work_root() -> Result<PathBuf> {
     if let Some(root) = work_root_override().lock().unwrap().clone() {
         return Ok(root);
     }
-    let home = if cfg!(windows) {
-        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-    } else {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    };
-    let root = home
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .ok_or("User home directory unavailable")?
-        .join(".litetext");
+    let root = crate::config::profile_dir().ok_or("User home directory unavailable")?;
     fs::create_dir_all(&root)?;
     Ok(root)
 }
@@ -718,7 +710,7 @@ fn work_root_override() -> &'static std::sync::Mutex<Option<PathBuf>> {
 fn prepare(settings: &Settings, release: &Release, progress: impl Fn(String)) -> Result<Prepared> {
     let target = installed_target(&std::env::current_exe()?.canonicalize()?)?;
     let work = update_work_root()?;
-    let lock_path = work.join(".litetext-update.lock");
+    let lock_path = work.join(cleanup::LOCK);
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -728,11 +720,9 @@ fn prepare(settings: &Settings, release: &Release, progress: impl Fn(String)) ->
     lock.try_lock_exclusive()
         .map_err(|_| "Another update is in progress")?;
     let stage = tempfile::Builder::new()
-        .prefix(".litetext-stage-")
+        .prefix(cleanup::STAGE)
         .tempdir_in(&work)?;
-    let root = tempfile::Builder::new()
-        .prefix("litetext-update-")
-        .tempdir()?;
+    let root = tempfile::Builder::new().prefix(cleanup::HELPER).tempdir()?;
     let name = release_package(release)?;
     let find = |name: &str| -> Result<&Asset> {
         let mut matches = release.assets.iter().filter(|a| a.name == name);
@@ -833,6 +823,8 @@ fn prepare(settings: &Settings, release: &Release, progress: impl Fn(String)) ->
     {
         return Err("Package version does not match release tag".into());
     }
+    // The verified candidate is self-contained; rollback uses the old app.
+    let _ = fs::remove_file(archive_path);
     #[cfg(windows)]
     let managed = matches!(
         windows_update::Installation::detect(&target)?,
@@ -1045,9 +1037,13 @@ fn install_with(
         }
     }
     #[cfg(windows)]
-    return install_windows(plan, runtime_lock, launch, startup_timeout);
+    install_windows(plan, runtime_lock, launch, startup_timeout)?;
     #[cfg(not(windows))]
-    install_unix(plan, runtime_lock, launch, startup_timeout)
+    install_unix(plan, runtime_lock, launch, startup_timeout)?;
+    // Both paths have acknowledged startup, and a managed Windows install
+    // has also committed current.txt. Keep the update lock until cleanup ends.
+    cleanup::committed(plan);
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -1127,7 +1123,9 @@ pub(crate) fn run_helper_if_requested() -> bool {
             Err(error) => format!("更新未完成 / Update failed: {error}"),
         };
         install_log(&plan, &message);
-        if let Err(error) = fs::write(&plan.status, message) {
+        // The new process reads this receipt concurrently. An empty/partial
+        // result must not suppress the real success notification and cleanup.
+        if let Err(error) = crate::recovery::atomic_write(&plan.status, message.as_bytes()) {
             install_log(&plan, &format!("unable to write result: {error}"));
         }
         result
@@ -1402,6 +1400,7 @@ impl LiteTextApp {
     fn read_update_result(&mut self) {
         if let Some(path) = status_path()
             && let Ok(message) = fs::read_to_string(&path)
+            && !message.is_empty()
         {
             let outcome = if message.starts_with("更新完成 / Updated to ") {
                 "installed"
@@ -1414,6 +1413,9 @@ impl LiteTextApp {
                 .diagnostics
                 .record("installer / 安装助手", outcome, None);
             self.updater.message_failed = outcome != "installed";
+            if VERSION != "dev" && message == format!("更新完成 / Updated to {VERSION}") {
+                cleanup::after_success();
+            }
             self.updater.message = message;
             let _ = fs::remove_file(path);
             self.updater.status_loaded = true;
@@ -1528,8 +1530,8 @@ impl LiteTextApp {
             .prepared
             .take()
             .expect("pending update owns preparation");
-        // Installer owns these private directories now. Backups are deliberately
-        // retained after handoff so rollback/diagnostics survive a failed restart.
+        // Ownership passes to the installer. Only a confirmed update can
+        // discard the backup; failure leaves the recovery material available.
         let _ = prepared.root.keep();
         let _ = prepared.stage.keep();
         self.updater.exit_lock = Some(prepared.lock);
@@ -2962,11 +2964,20 @@ mod tests {
     }
 
     fn plan_for_test(temp: &Path) -> Plan {
+        let stage = tempfile::Builder::new()
+            .prefix(cleanup::STAGE)
+            .tempdir_in(temp)
+            .unwrap()
+            .keep();
         let plan = Plan {
             target: temp.join("installed"),
-            staged: temp.join("new"),
-            backup: temp.join("backup"),
-            lock: temp.join("lock"),
+            staged: stage.join(if cfg!(windows) {
+                "litetext.exe"
+            } else {
+                "litetext"
+            }),
+            backup: stage.join("previous"),
+            lock: temp.join(cleanup::LOCK),
             ack: temp.join("ack"),
             version: "v1.0.1".into(),
             status: temp.join("status"),
@@ -2979,7 +2990,7 @@ mod tests {
         plan
     }
     #[test]
-    fn transaction_installs_only_after_exit_lock_and_preserves_backup_on_success() {
+    fn transaction_waits_for_exit_and_keeps_backup_only_until_ack() {
         let temp = tempfile::tempdir().unwrap();
         let plan = plan_for_test(temp.path());
         let lock = OpenOptions::new()
@@ -2993,6 +3004,7 @@ mod tests {
             install_with(
                 &plan,
                 |_, ack| {
+                    assert_eq!(fs::read(&plan.backup)?, b"old");
                     fs::write(ack.unwrap(), &plan.version)?;
                     Ok(None)
                 },
@@ -3006,7 +3018,8 @@ mod tests {
         drop(lock);
         let plan = thread.join().unwrap();
         assert_eq!(fs::read_to_string(plan.target).unwrap(), "new");
-        assert_eq!(fs::read_to_string(plan.backup).unwrap(), "old");
+        assert!(!plan.backup.parent().unwrap().exists());
+        assert!(plan.lock.is_file());
     }
 
     #[test]
@@ -3062,6 +3075,7 @@ mod tests {
                 Duration::ZERO,
             );
             assert!(result.is_err());
+            assert!(plan.staged.parent().unwrap().is_dir());
             assert_eq!(fs::read_to_string(plan.target).unwrap(), "old");
         }
     }

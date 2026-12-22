@@ -55,12 +55,21 @@ def smoke_updater(work, arch, helper, launcher, logs):
                 (original.parent / MARKER).write_bytes(old.encode())
                 (root / "current.txt").write_bytes(old.encode())
             shutil.copyfile(probes[old], original)
-            (root / "lock").touch()
-            plan = dict(target=str(original), staged=str(probes[new]), managed=managed, version=new,
-                        **{key: str(root / key) for key in ["backup", "lock", "status", "runtime_lock"]},
+            profile = root / "profile"
+            scratch = profile / ".litetext"
+            stage = scratch / ".litetext-stage-Smoke1"
+            stage.mkdir(parents=True)
+            staged = stage / "litetext.exe"
+            shutil.copyfile(probes[new], staged)
+            lock = scratch / ".litetext-update.lock"
+            lock.touch()
+            plan = dict(target=str(original), staged=str(staged), managed=managed, version=new,
+                        backup=str(stage / "previous"), lock=str(lock),
+                        **{key: str(root / key) for key in ["status", "runtime_lock"]},
                         ack=str(root / "startup-ack"))
             (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
             env = os.environ.copy()
+            env["USERPROFILE"] = str(profile)
             env.pop("PROBE_FAIL", None)
             if fail:
                 env["PROBE_FAIL"] = "1"
@@ -83,15 +92,20 @@ def smoke_updater(work, arch, helper, launcher, logs):
                 check_tag(receipt, expected)
                 subprocess.run([entry, "--litetext-print-version", root / "version"], cwd=root, check=True, timeout=15)
                 check_tag(root / "version", expected)
+                check(stage.exists() == fail, "Unexpected update stage retention")
                 if managed:
                     check_tag(root / "current.txt", expected)
-                    check(digest(original) == digest(probes[old]), "Previous editor changed")
+                    if fail:
+                        check(digest(original) == digest(probes[old]), "Previous editor changed")
+                    else:
+                        check(not original.parent.exists(), "Previous version still installed")
                 else:
-                    check(digest(root / "backup") == digest(probes[old]), "Invalid portable backup")
+                    if fail:
+                        check(digest(stage / "previous") == digest(probes[old]), "Invalid portable backup")
                     check(digest(original) == digest(probes[expected]), "Unexpected portable contents")
             finally:
-                if (root / "update-install.log").exists():
-                    shutil.copyfile(root / "update-install.log", logs / f"{name}.log")
+                if (scratch / "update-install.log").exists():
+                    shutil.copyfile(scratch / "update-install.log", logs / f"{name}.log")
 
 
 def smoke(work, arch, tag):

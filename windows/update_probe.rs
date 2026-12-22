@@ -36,7 +36,7 @@ fn main() -> io::Result<()> {
             // Keep the executable mapped after consent, without holding any
             // file locks. The helper must not begin the transaction yet.
             thread::sleep(Duration::from_millis(400));
-            let log = fs::read_to_string("update-install.log")?;
+            let log = fs::read_to_string("profile/.litetext/update-install.log")?;
             assert!(log.contains("helper started") && !log.contains("waiting for update"));
             Ok(())
         }

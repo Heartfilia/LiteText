@@ -1,6 +1,6 @@
-# LiteText 开发交接 · v0.5.1
+# LiteText 开发交接 · v0.5.2
 
-**v0.5.1** 基于 [v0.5.0](https://github.com/Heartfilia/LiteText/releases/tag/v0.5.0)（`de9f888`），包含 Windows 重复打开文件、全局混排修复和两档字距调整。见[更新说明](releases/v0.5.1.md)与[发布页面](https://github.com/Heartfilia/LiteText/releases/tag/v0.5.1)。
+**v0.5.2** 基于 [v0.5.1](https://github.com/Heartfilia/LiteText/releases/tag/v0.5.1)（`bcd2b96`），包含共享配置迁移和应用内更新成功后的清理。见[更新说明](releases/v0.5.2.md)与[发布页面](https://github.com/Heartfilia/LiteText/releases/tag/v0.5.2)。
 
 ## 1. 接手先确认现场
 
@@ -21,6 +21,17 @@ git diff --cached --stat
 ## 2. 目标、进度和优先级
 
 LiteText 是 Rust 2024 + eframe/egui 0.31 的轻量原生编辑器，面向临时编辑、日志整理、结构化文本和只读 HEX。优先本地处理、可撤销和数据安全，不做 IDE。本轮不重写大文件存储。
+
+### v0.5.2 · 用户配置迁移（2026-12-22）
+
+- 新增 `src/config.rs` 和 `src/config/tests.rs`。`config::Files` 区分共享配置根目录 `root`（`~/.litetext/`）和应用数据根目录 `data`（旧版配置所在位置）。更新器复用 `config::profile_dir()`。测试和原生冒烟仍可通过 `preferences.path_override` 指定隔离位置。
+- `new_window::Startup` 在加载私有窗口状态前补齐 `last-settings.json`，包括更新重启。`window.json` 在构造视口时加载，`preferences.json` 在恢复窗口后加载，优先于窗口中的偏好。`history_root()` 继续使用 `data/local-history/`。
+- 隔离 HOME 回归 1083 通过、16 忽略、0 失败；严格 Clippy 和 Python 25 项通过。Windows x64 / ARM64 临时工程类型检查通过，略过 TLS 原生依赖和资源嵌入。跨平台实机升级仍待验收。
+
+### v0.5.2 · 成功更新后清理
+
+- `src/updater/cleanup.rs` 和 `src/updater/cleanup/tests.rs` 为新增文件。助手成功提交后清理本次暂存；从旧客户端升级时，新版在收到匹配的成功结果后，通过启动参数、安装计划、实际运行路径及更新锁复核并补清。macOS 只处理布局、应用标识和版本符合要求的旧包，Windows 安装版核对 `current.txt` 和版本标记。
+- 隔离 HOME 回归 1075 通过、16 忽略、0 失败；严格 Clippy 和 Python 25 项通过。Windows 两架构在临时工程中交叉检查通过，更新助手与安装版、便携版的真实交接仍需平台验收。
 
 ### v0.5.0 后续 · Windows 文件唤回
 

@@ -19,7 +19,7 @@ fn managed(root: &Path) -> Plan {
 }
 
 #[test]
-fn managed_switches_only_after_ack_and_keeps_previous_and_foreign_files() {
+fn managed_removes_only_older_owned_versions_after_ack_and_commit() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let plan = managed(root);
@@ -28,12 +28,15 @@ fn managed_switches_only_after_ack_and_keeps_previous_and_foreign_files() {
     fs::write(&note, "personal").unwrap();
     let unknown = put_version(root, "v0.9.2");
     fs::remove_file(unknown.with_file_name(MARKER)).unwrap();
+    let newer = put_version(root, "v2.0.0");
     let candidate = root.join("versions").join(&plan.version).join(EXE);
     install_windows(
         &plan,
         None,
         |path, ack| {
             assert_eq!(selected(root)?, plan.target);
+            assert_eq!(fs::read(&plan.target)?, b"old");
+            assert!(obsolete.is_file());
             assert_eq!(path, candidate);
             assert_eq!(fs::read(path)?, b"new");
             fs::write(ack.unwrap(), &plan.version)?;
@@ -43,10 +46,14 @@ fn managed_switches_only_after_ack_and_keeps_previous_and_foreign_files() {
     )
     .unwrap();
     assert_eq!(selected(root).unwrap(), candidate);
-    assert_eq!(fs::read(&plan.target).unwrap(), b"old");
+    assert!(!plan.target.parent().unwrap().exists());
+    assert!(newer.is_file());
     assert_eq!(fs::read(root.join(EXE)).unwrap(), b"launcher");
     assert!(unknown.is_file() && !obsolete.exists() && note.is_file());
-    assert!(windows_update::Installation::detect(&plan.target).is_err());
+    assert!(matches!(
+        windows_update::Installation::detect(&candidate).unwrap(),
+        windows_update::Installation::Managed { .. }
+    ));
     assert!(
         fs::read_to_string(root.join("update-install.log"))
             .unwrap()
@@ -99,7 +106,7 @@ fn both_windows_modes_reopen_original_after_failure() {
 }
 
 #[test]
-fn portable_keeps_path_and_backup_and_does_not_create_launcher() {
+fn portable_keeps_backup_through_startup_and_does_not_create_launcher() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let plan = plan_for_test(root);
@@ -109,13 +116,16 @@ fn portable_keeps_path_and_backup_and_does_not_create_launcher() {
         |path, ack| {
             assert_eq!(path, plan.target);
             assert_eq!(fs::read(path)?, b"new");
+            assert_eq!(fs::read(&plan.backup)?, b"old");
             fs::write(ack.unwrap(), &plan.version)?;
             Ok(None)
         },
         Duration::from_secs(1),
     )
     .unwrap();
-    assert_eq!(fs::read(plan.backup).unwrap(), b"old");
+    cleanup::committed(&plan);
+    assert!(!plan.backup.parent().unwrap().exists());
+    assert_eq!(fs::read(&plan.target).unwrap(), b"new");
     assert!(!root.join(CURRENT).exists());
 }
 

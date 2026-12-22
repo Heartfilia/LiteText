@@ -1,9 +1,9 @@
 //! Installation-independent user preferences; never stores document content.
-use crate::{LiteTextApp, recovery};
+use crate::{LiteTextApp, config, recovery};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -133,12 +133,20 @@ pub(crate) struct State {
     observed: Option<Vec<u8>>,
     pending_since: Option<Instant>,
     initialize_only: bool,
+    pub(crate) config: Option<config::Files>,
     /// Explicit isolated store for tests and the opt-in native smoke runner.
     pub(crate) path_override: Option<PathBuf>,
 }
 
-fn load(path: &Path, app: &mut LiteTextApp) -> io::Result<bool> {
-    match std::fs::read(path) {
+fn load(app: &mut LiteTextApp) -> io::Result<bool> {
+    let data = if let Some(path) = &app.preferences.path_override {
+        config::read_file(path)
+    } else if let Some(config) = &app.preferences.config {
+        config.read(config::PREFERENCES)
+    } else {
+        return Ok(false);
+    };
+    match data {
         Ok(bytes) => {
             serde_json::from_slice::<Preferences>(&bytes)
                 .map_err(io::Error::other)?
@@ -151,30 +159,21 @@ fn load(path: &Path, app: &mut LiteTextApp) -> io::Result<bool> {
 }
 
 impl LiteTextApp {
-    pub(crate) fn preferences_path(&self) -> Option<PathBuf> {
+    fn preferences_path(&self) -> Option<PathBuf> {
         if let Some(path) = &self.preferences.path_override {
             return Some(path.clone());
         }
-        #[cfg(test)]
-        {
-            None
-        }
-        #[cfg(not(test))]
-        {
-            eframe::storage_dir("LiteText").map(|p| p.join("preferences.json"))
-        }
+        let config = self.preferences.config.as_ref()?;
+        Some(config.root.join(config::PREFERENCES))
     }
 
     pub(crate) fn load_preferences(&mut self) -> io::Result<()> {
-        let result = self
-            .preferences_path()
-            .map(|path| load(&path, self))
-            .transpose();
+        let result = load(self);
         // Even a failed load establishes a baseline. Do not replace unreadable
         // or corrupt data just because the first GUI frame is being rendered.
         self.preferences.observed =
             Some(serde_json::to_vec(&Preferences::capture(self)).map_err(io::Error::other)?);
-        self.preferences.initialize_only = result?.unwrap_or(false);
+        self.preferences.initialize_only = result?;
         self.preferences.pending_since = self.preferences.initialize_only.then(Instant::now);
         Ok(())
     }
@@ -188,9 +187,9 @@ impl LiteTextApp {
     /// Debounce typing, but flush when closing settings, exiting or installing.
     /// An unchanged live window must not overwrite another window's preferences.
     pub(crate) fn save_preferences(&mut self, force: bool) -> io::Result<()> {
-        let Some(path) = self.preferences_path() else {
+        if self.preferences.config.is_none() && self.preferences.path_override.is_none() {
             return Ok(());
-        };
+        }
         let bytes = serde_json::to_vec(&Preferences::capture(self)).map_err(io::Error::other)?;
         if self.preferences.observed.as_ref() != Some(&bytes) {
             self.preferences.observed = Some(bytes.clone());
@@ -199,6 +198,7 @@ impl LiteTextApp {
         }
         if let Some(since) = self.preferences.pending_since
             && (force || since.elapsed() >= Duration::from_millis(500))
+            && let Some(path) = self.preferences_path()
         {
             // Back off all failures, including lock/read/backup failures.
             self.preferences.pending_since = Some(Instant::now());
@@ -213,17 +213,23 @@ impl LiteTextApp {
                 .write(true)
                 .open(path.with_extension("lock"))?;
             fs2::FileExt::lock_exclusive(&lock)?;
-            let previous = match std::fs::read(&path) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            // A different window may already have completed first-run migration.
-            if self.preferences.initialize_only && previous.is_some() {
+            // Migration can run concurrently without taking the save lock.
+            // Only an explicit edit may replace an existing preferences file.
+            if self.preferences.initialize_only {
+                match config::publish(&path, &bytes) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
                 self.preferences.pending_since = None;
                 self.preferences.initialize_only = false;
                 return Ok(());
             }
+            let previous = match config::read_file(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
             // Preserve invalid previous settings before replacing them on an
             // explicit edit; an unreadable file is never overwritten.
             if let Some(previous) = previous

@@ -1,6 +1,6 @@
 # LiteText 版本路线图
 
-**已发布基线：[v0.5.0](https://github.com/Heartfilia/LiteText/releases/tag/v0.5.0)。** 当前跟进发布后的兼容性修复。本页是版本范围和验收状态的依据，不是已发布功能清单。
+**当前版本：[v0.5.2](releases/v0.5.2.md)。** 正式发布状态以 [GitHub Releases](https://github.com/Heartfilia/LiteText/releases) 为准。本页记录版本范围和验收状态。
 
 产品方向：轻量、原生、本地优先。让用户在一个窗口里完成临时编辑、文本整理、日志分析与数据阅读，不以扩展成 IDE 为目标。
 
@@ -11,7 +11,16 @@
 - `[ ]` 表示待做或待验收；`[x]` 表示该条已实现且按条目要求验证，**不代表已经发布**。每次实现后补测试和使用说明，再更新本页。需要移期时记录原因与承接版本，不直接删项。
 - 正式发布前核对未完成项、回归结果、平台实测和面向用户的更新说明；发布后补版本链接并移动当前里程碑。版本与发布步骤见 [发布手册](RELEASING.md)，历史设计记录见 [开发记录](PROGRESS.md)。
 
-## v0.5.1 · Windows 文件唤回与中英文混排
+## v0.5.2 · 配置迁移与更新清理
+
+[版本说明](releases/v0.5.2.md) · [GitHub Release](https://github.com/Heartfilia/LiteText/releases/tag/v0.5.2)
+
+- [x] 共享偏好、窗口位置及最近设置优先读写 `~/.litetext/`，逐文件从旧目录补齐；保留旧配置和原有草稿、历史、会话位置。
+- [x] 应用内更新成功后清理程序备份、暂存文件和安装助手；macOS 补清可识别的旧版备份，Windows 安装版在版本指针提交后清理受管旧程序。
+- [ ] 跨平台实机验收旧版升级后的首启与再次启动，核对偏好、最近文件和本地历史。
+- [ ] 从 v0.5.1 实际升级，验证成功清理及失败回退，覆盖 macOS、Windows 安装版和便携版、Linux。
+
+## v0.5.1 · Windows 文件唤回与中英文混排（已发布）
 
 [版本说明](releases/v0.5.1.md) · [GitHub Release](https://github.com/Heartfilia/LiteText/releases/tag/v0.5.1)
 

@@ -50,7 +50,7 @@ python3 scripts/smoke_binary.py --binary target/debug/litetext --output /tmp/lit
 2. 系统设置中选择直连或专用 HTTP(S)/SOCKS5 代理，点击「检查更新」。两分钟内相同代理配置重复检查使用内存缓存；配置变动后重新检查。
 3. 点击「下载更新」，后台下载对应 OS/CPU 的 DMG/EXE/ZIP 和 SHA256SUMS，检查大小与哈希。macOS 只读挂载 DMG、检查应用树与签名、复制应用到暂存目录并卸载映像；Windows 暂存 EXE；Linux 安全解压。运行版本查询核对 tag，Windows GUI 程序使用显式版本结果文件，不依赖控制台 stdout。
 4. 先关闭其他 LiteText 窗口，再点击「安装并重启」。Windows 检查目录写权限与安装布局，启动临时助手；助手读取计划、打开父进程句柄并报告就绪。15 秒内未就绪则当前窗口不退出。就绪后保存当前工作区与偏好，成功才授权助手并退出；助手等待实际进程结束和运行锁释放。其他系统在启动助手前保存。安装交接不执行普通关闭的私有会话清空。
-5. Windows 安装版将新版本放入独立目录，直接试运行，收到首帧的目标版本确认后才原子切换 `current.txt`。保留上一版，尝试清理更早的受管版本；指针写入失败时不终止已确认的窗口。便携版先备份再通过同目录临时文件原子替换，短暂占用时有限重试。macOS／Linux 继续使用原有移动和跨盘复制机制。新版启动失败或 45 秒未确认时，助手尝试停止未确认进程、回退并重新启动旧版本，不写入原文档。
+5. Windows 安装版将新版本放入独立目录，直接试运行，收到首帧的目标版本确认后才原子切换 `current.txt`。指针提交成功后尝试清理带版本标记的旧程序；指针写入失败时保留旧版且不终止已确认的窗口。便携版先备份再通过同目录临时文件原子替换，短暂占用时有限重试。macOS／Linux 继续使用原有移动和跨盘复制机制。新版启动失败或 45 秒未确认时，助手尝试停止未确认进程、回退并重新启动旧版本，不写入原文档。
 
 开发构建仅能检查版本，不自动覆盖 `target/` 中的程序。只读安装目录会报错，不自动提权。macOS 磁盘映像和 App Translocation 位置拒绝原位更新。
 
@@ -58,7 +58,9 @@ python3 scripts/smoke_binary.py --binary target/debug/litetext --output /tmp/lit
 
 代理只用于本模块的发布订阅（Atom feed）、资产探测与下载请求。关闭代理时明确不读取 `HTTP_PROXY` 等环境变量。填写 `http://127.0.0.1:7890` 或 `socks5h://127.0.0.1:1080`，**不是** GitHub 镜像 URL 前缀。输入框明文显示地址，随设置持久化，不做加密；建议使用本机无凭据代理，不在共享机器的配置里保存密码。
 
-常用设置单独保存到应用数据目录的 `preferences.json`，不随安装包替换。旧版窗口配置先加载并迁移，再由独立偏好覆盖；同一用户保留应用数据目录时，手动重装与应用内升级均保留选择。设置修改延迟约 500 ms 保存，关闭设置、框架保存和更新交接前强制刷新；偏好保存失败会取消本次安装重启，不丢弃已下载的更新。此文件不含文档／恢复记录，也不代表 macOS 系统隐私授权可以继承。
+共享配置位于 `~/.litetext/`（Windows 为 `%USERPROFILE%\.litetext\`）。普通启动与更新重启均按文件检查 `preferences.json`、`window.json` 和 `last-settings.json`，缺失时从 [旧应用数据目录](../README.md#数据目录) 复制，保留旧文件。更新器清理暂存文件时必须保留同目录的用户配置。回退到旧版仍读取旧目录，两个版本之间不双向同步。
+
+窗口状态先加载，再由 `preferences.json` 覆盖偏好。设置修改延迟约 500 ms 保存，关闭设置、框架保存和更新交接前强制刷新；偏好保存失败会取消本次安装重启，不丢弃已下载的更新。此文件不含文档／恢复记录，也不代表 macOS 系统隐私授权可以继承。
 
 版本发现使用仓库的 `releases.atom` 订阅（含预发布、最新在前），不调用 REST API，因此不受按 IP 的 API 限额约束，也不需要嵌入任何 GitHub token。`/releases/latest` 在只有预发布时返回 404，同样不再使用。资产 URL 由 tag 构造并用 HEAD 探测确认存在；正在上传或缺少当前平台产物/SHA256SUMS 的 tag 自动跳过，回退到上一个发布。订阅为空、没有匹配通道时显示「暂无可用版本」；真正的 HTTP 错误仍报错，不掩盖连接或仓库权限问题。
 
@@ -68,7 +70,7 @@ python3 scripts/smoke_binary.py --binary target/debug/litetext --output /tmp/lit
 - SHA256SUMS 用于完整性检查，**不是独立的发布者签名**；GitHub 账户、Release 和配置代理的信任仍是前提。不要安装不可信来源的更新。
 - macOS 当前仅 ad-hoc 签名，**没有 Apple Developer ID 签名或 notarization**。应用及更新助手不会自动去除 quarantine 或绕过 Gatekeeper；可信安装包的手动首次打开方法及风险说明见 [README](../README.md#macosapple-silicon-和-intel)。面向公开分发前建议配置 Developer ID、公证与签名验证。
 - ad-hoc 签名无法保证更新前后满足同一稳定的代码身份要求；Downloads 等目录的 TCC 隐私授权可能在替换程序后重新询问。移除 quarantine 不等于 TCC 授权；不要自动重置权限或要求用户开启完全磁盘访问。长期方案是稳定的 Developer ID 签名身份，并在真实升级中验证授权保留。
-- 更新锁 `.litetext-update.lock` 与暂存目录 `.litetext-stage-*` 位于用户主目录 `~/.litetext/`，不会出现在程序所在目录或桌面（便携版直接放在桌面时尤其重要）；除 Windows 安装版外，安装后的旧版本保留在暂存目录的 `previous`，系统临时目录中的 `litetext-update-*` 保留助手和诊断。未进入安装的下载/解压失败与取消会自动清理；安装交接后的目录故意保留供回退，不自动递归清理历史安装。
+- 更新锁 `.litetext-update.lock` 与暂存目录 `.litetext-stage-*` 位于 `~/.litetext/`。安装助手收到新版启动确认并成功提交后，在更新锁保护下清理本次暂存目录和 `previous`。失败时保留回退材料。新版收到对应版本的成功结果后，核对启动确认、安装计划和实际运行路径，在后台补清旧助手留下的本次备份、下载包与助手；macOS 还检查历史 `previous` 的版本、应用标识及目录结构。跳过链接、未知布局和正在更新的目录，不按前缀递归删除。
 - Windows 的安装结果和阶段日志分别为 `%USERPROFILE%\.litetext\update-result.txt`、`%USERPROFILE%\.litetext\update-install.log`。其他平台的结果在应用恢复目录。应用读取结果后在设置页显示并移除结果文件；助手失败时临时目录还保留 `install-error.txt`。
 - 不支持包管理器托管的安装升级（例如 Homebrew/apt）；应使用相应包管理器。Windows 安装包为 Inno Setup EXE 而非 MSI；Linux 为 ZIP。
 - macOS 本机编译与模拟事务已测；真实 GitHub tag 构建、跨平台首次安装、权限/Gatekeeper、真实版本升级和回退仍需 Release 验收。尚未替换用户当前应用或触发真实安装。

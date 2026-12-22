@@ -334,7 +334,12 @@ fn clear(root: &Path, scope: Option<&str>) -> io::Result<()> {
 
 impl LiteTextApp {
     pub(crate) fn history_root(&self) -> Option<PathBuf> {
-        Some(self.preferences_path()?.parent()?.join("local-history"))
+        // Document snapshots stay with application data when settings move.
+        let data = match &self.preferences.path_override {
+            Some(path) => path.parent()?,
+            None => &self.preferences.config.as_ref()?.data,
+        };
+        Some(data.join("local-history"))
     }
 
     pub(crate) fn open_local_history(&mut self, id: Option<u64>) {
