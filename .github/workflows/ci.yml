@@ -79,7 +79,25 @@ jobs:
         run: cargo test --locked --target ${{ matrix.target }} --no-run
       - name: Run tests
         timeout-minutes: 10
-        run: cargo test --locked --target ${{ matrix.target }} -- --test-threads=2 --nocapture
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --target ${{ matrix.target }} -- --test-threads=2 --nocapture 2>&1 | tee "$RUNNER_TEMP/rust-tests.log"
+      - name: Annotate failing Rust tests
+        if: failure()
+        shell: python
+        run: |
+          import os, pathlib, re
+          log = pathlib.Path(os.environ['RUNNER_TEMP']) / 'rust-tests.log'
+          if log.is_file():
+              for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
+                  match = re.search(r"thread '([\w:]+)' .*panicked at (src[/\\][\w./\\-]+\.rs):(\d+):", line)
+                  if match:
+                      test, file, number = match.groups()
+                      file = file.replace('\\', '/')
+                      print(f'::error file={file},line={number}::{test} panicked at {file}:{number}')
+                  elif re.fullmatch(r'test [\w:]+ \.\.\. FAILED', line):
+                      print(f'::error::{line}')
       - name: Strict Clippy
         timeout-minutes: 20
         run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
