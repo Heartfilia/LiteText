@@ -903,14 +903,34 @@ fn launch(target: &Path, ack: Option<&Path>) -> Result<Option<std::process::Chil
     ))
 }
 
+/// An update move always expects a vacant slot, including when rolling back.
+/// A normal rename may replace a file or even an empty directory.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn move_into_empty_slot(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+// Windows uses its own installer in production. The portable helper tests
+// also exercise this Unix copy path on Windows, where rename can replace
+// an existing file even if the source is a directory.
+#[cfg(all(not(any(target_os = "macos", target_os = "linux")), any(not(windows), test)))]
+fn move_into_empty_slot(source: &Path, destination: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::rename(source, destination),
+        Err(error) => Err(error),
+    }
+}
+
 /// Rename within a volume; fall back to a copy next to the destination when
 /// the stage directory in the user profile and the installation live on
 /// different volumes. Handles plain executables and `.app` bundle trees.
 #[cfg(any(not(windows), test))]
 fn move_path(source: &Path, destination: &Path) -> std::io::Result<()> {
-    if let Err(error) = fs::rename(source, destination) {
-        // ERROR_NOT_SAME_DEVICE (Windows) / EXDEV (Unix).
-        if !matches!(error.raw_os_error(), Some(17) | Some(18)) {
+    if let Err(error) = move_into_empty_slot(source, destination) {
+        if error.kind() != std::io::ErrorKind::CrossesDevices {
             return Err(error);
         }
         copy_across_volumes(source, destination)?;
@@ -925,7 +945,7 @@ fn copy_across_volumes(source: &Path, destination: &Path) -> std::io::Result<()>
     let incoming = stage.path().join("payload");
     copy_tree(source, &incoming)?;
     // TempDir only cleans this transaction's private directory on failure.
-    fs::rename(&incoming, destination)?;
+    move_into_empty_slot(&incoming, destination)?;
     let _ = remove_tree(source);
     Ok(())
 }
@@ -3076,6 +3096,39 @@ mod tests {
         fs::write(&plan.lock, "").unwrap();
         plan
     }
+    #[test]
+    fn occupied_install_and_rollback_slots_never_replace_existing_files() {
+        for copy in [false, true] {
+            for directory in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let source = root.path().join("candidate");
+                let target = root.path().join("occupied");
+                if directory {
+                    fs::create_dir(&source).unwrap();
+                    fs::write(source.join("bin"), b"new").unwrap();
+                    fs::create_dir(&target).unwrap();
+                } else {
+                    fs::write(&source, b"new").unwrap();
+                    fs::write(&target, b"keep").unwrap();
+                }
+                let result = if copy {
+                    copy_across_volumes(&source, &target)
+                } else {
+                    move_path(&source, &target)
+                };
+                assert!(result.is_err());
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+                if directory {
+                    assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+                    assert_eq!(fs::read(source.join("bin")).unwrap(), b"new");
+                } else {
+                    assert_eq!(fs::read(target).unwrap(), b"keep");
+                    assert_eq!(fs::read(source).unwrap(), b"new");
+                }
+            }
+        }
+    }
+
     #[test]
     fn cross_volume_staging_never_removes_a_preexisting_incoming_directory() {
         let dir = tempfile::tempdir().unwrap();

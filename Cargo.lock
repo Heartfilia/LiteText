@@ -1969,6 +1969,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rfd",
+ "rustix 1.1.6",
  "same-file",
  "semver",
  "serde",

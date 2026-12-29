@@ -2713,10 +2713,12 @@ mod tests {
     fn changing_workspace_face_rebuilds_mixed_line_wraps_at_the_same_size() {
         let ctx = egui::Context::default();
         let text = "iiiiii中文".repeat(25);
+        // The system CJK fallback varies by platform. Use a wide, fixed-pitch
+        // Latin face and compare the cached row count with a fresh layout.
         let choice = crate::fonts::Choice {
-            family: "HarmonyOS Sans".into(),
+            family: "JetBrains Mono".into(),
             path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("assets/fonts/HarmonyOS_Sans_Regular.ttf"),
+                .join("assets/fonts/reading/JetBrainsMono-Regular.ttf"),
             index: 0,
         };
         let mut state = State::default();
@@ -2733,11 +2735,17 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let font = crate::fonts::prose(ui, 14.);
                     state.visual_index(ui, &text, &font, &crate::DARK, 240., true);
+                    let mut job = egui::text::LayoutJob::simple(
+                        text.clone(), font.clone(), crate::DARK.text_main, 240.,
+                    );
+                    job.wrap.break_anywhere = true;
+                    crate::typography::Spacing::current(ctx).metrics(ui, &font).apply(&mut job);
+                    assert_eq!(state.visual_rows[0], ui.painter().layout_job(job).rows.len());
                 });
             });
             counts.push(state.visual_rows[0]);
         }
-        assert!(counts[1] < counts[0]);
+        assert!(counts[1] > counts[0], "wrap counts: {counts:?}");
         assert_eq!(counts[0], counts[2]);
         assert_eq!(state.revision, 0);
     }
