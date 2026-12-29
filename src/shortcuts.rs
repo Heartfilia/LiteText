@@ -405,6 +405,12 @@ fn load_overrides<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Overrides, 
 }
 
 impl Keymap {
+    pub(crate) fn has_conflicts(&self) -> bool {
+        ACTIONS
+            .iter()
+            .any(|&action| self.conflict(action).is_some())
+    }
+
     pub(crate) fn binding(&self, action: Action) -> Option<KeyboardShortcut> {
         self.overrides
             .get(&action)
@@ -530,7 +536,7 @@ pub(crate) struct SaveRequest {
 
 // Rendered Markdown and search inputs don't share the source editor's
 // composing flag. Remember the IME owner between preedit and commit events.
-fn ime_busy(ctx: &egui::Context) -> bool {
+pub(crate) fn ime_busy(ctx: &egui::Context) -> bool {
     let id = egui::Id::new("shortcut_ime_owner");
     let focus = ctx.memory(|m| m.focused());
     let mut owner = ctx
@@ -538,7 +544,8 @@ fn ime_busy(ctx: &egui::Context) -> bool {
         .filter(|&o| Some(o) == focus);
     let mut busy = owner.is_some();
     ctx.input(|i| {
-        for event in &i.events {
+        // Editor previews can consume the events before the idle-save tick.
+        for event in &i.raw.events {
             if let egui::Event::Ime(ime) = event {
                 busy = true;
                 owner = match ime {
@@ -749,6 +756,13 @@ impl LiteTextApp {
 
     /// Defer both save commands so this frame's editor input is included.
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) -> Option<SaveRequest> {
+        if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("projected_edit_blocked"))).is_some() {
+            self.io_error = Some(if self.lang == Lang::ZhCn {
+                "编辑范围包含未显示的内容，已取消这次编辑。请重新定位光标后重试。"
+            } else {
+                "Edit canceled because the range includes hidden text. Reposition the caret and try again."
+            }.into());
+        }
         if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("multi_paste_limit"))).is_some() {
             self.io_error = Some(if self.lang == Lang::ZhCn {
                 "多光标粘贴总量超过 128 MiB，未更改文档。"
@@ -805,8 +819,11 @@ impl LiteTextApp {
             let text = self
                 .active()
                 .is_some_and(|f| f.view == ViewMode::Text && f.draft_text.is_some());
-            let hex = self.active().is_some_and(|f| f.view == ViewMode::Hex);
-            if (action.group() == 2 && action != Action::FolderSearch || matches!(action, Action::DeleteLine | Action::Comment))
+            let hex = self
+                .active()
+                .is_some_and(|f| f.view == ViewMode::Hex && f.disk.unavailable.is_none());
+            if (action.group() == 2 && action != Action::FolderSearch
+                || matches!(action, Action::DeleteLine | Action::Comment))
                 && !text
             {
                 continue;
@@ -831,6 +848,12 @@ impl LiteTextApp {
                 {
                     self.run_multi_edit(ctx, action);
                 }
+                continue;
+            }
+            if composing && action == Action::Save {
+                // Consume a custom binding as well, so that e.g. Backspace
+                // cannot turn a blocked save into a deletion in TextEdit.
+                take_binding(ctx, self.shortcut_keys.binding(action));
                 continue;
             }
             if matches!(action, Action::GoToLine | Action::FolderSearch | Action::SaveAs | Action::SaveAll | Action::PreviousBookmark
@@ -1071,129 +1094,144 @@ impl LiteTextApp {
         ctx.input_mut(|i| i.events = output);
     }
 
-    pub(crate) fn shortcuts_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+    fn control_options(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        use crate::{TabCloseMode, scroll_motion::Feel};
         let zh = self.lang == Lang::ZhCn;
         let t = tr(self.lang);
-        ui.label(
-            egui::RichText::new(t.shortcuts_desc)
-                .size(13.0)
-                .color(pal.text_faint),
-        );
-        ui.add_space(10.0);
-        let options = vec![
-            (
-                t.close_tab_double.to_owned(),
-                crate::TabCloseMode::DoubleClick,
-            ),
-            (
-                t.close_tab_middle.to_owned(),
-                crate::TabCloseMode::MiddleClick,
-            ),
-            (
-                t.close_tab_both.to_owned(),
-                crate::TabCloseMode::DoubleOrMiddle,
-            ),
-            (t.close_tab_button.to_owned(), crate::TabCloseMode::Button),
-            (
-                t.close_tab_button_double.to_owned(),
-                crate::TabCloseMode::ButtonOrDouble,
-            ),
-            (
-                t.close_tab_button_middle.to_owned(),
-                crate::TabCloseMode::ButtonOrMiddle,
-            ),
+        ui.spacing_mut().item_spacing.y = crate::SETTINGS_ROW_GAP;
+        let modes = [
+            TabCloseMode::DoubleClick,
+            TabCloseMode::MiddleClick,
+            TabCloseMode::DoubleOrMiddle,
+            TabCloseMode::Button,
+            TabCloseMode::ButtonOrDouble,
+            TabCloseMode::ButtonOrMiddle,
         ];
-        let selector_width = options
-            .iter()
-            .map(|(label, _)| {
-                ui.painter()
-                    .layout_no_wrap(
-                        label.clone(),
-                        egui::FontId::proportional(13.0),
-                        pal.text_main,
-                    )
-                    .size()
-                    .x
-                    + 56.0
-            })
-            .fold(230.0_f32, f32::max);
-        let label_width = ui
-            .painter()
-            .layout_no_wrap(
-                t.close_tab_mode.to_owned(),
-                egui::FontId::proportional(13.0),
-                pal.text_main,
-            )
-            .size()
-            .x;
-        let width = ui.available_width();
-        let stacked = label_width + selector_width + 18.0 > width;
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, crate::SETTINGS_ROW_HEIGHT),
-            if stacked {
-                egui::Layout::top_down(egui::Align::Min)
-            } else {
-                egui::Layout::left_to_right(egui::Align::Center)
-            },
-            |ui| {
-                let label = ui.label(egui::RichText::new(t.close_tab_mode).size(13.0));
+        let feel = if zh { "滚动手感" } else { "Scrolling" };
+        let speed = if zh { "滚动速度" } else { "Scroll speed" };
+        let motion = if zh { "界面动效" } else { "Interface motion" };
+        let measure = |label: &str| {
+            ui.painter()
+                .layout_no_wrap(label.into(), egui::FontId::proportional(13.), pal.text_main)
+                .size().x
+        };
+        let label_width = [t.close_tab_mode, feel, speed, motion]
+            .into_iter().map(measure).fold(0.0_f32, f32::max);
+        let width = modes.iter()
+            .map(|mode| measure(mode.label(self.lang)) + 56.)
+            .fold(230.0_f32, f32::max)
+            .min(ui.available_width());
+        let rows = ControlRows { label_width, width, pal };
+        let hint = if zh {
+            "仅作用于普通标签，固定标签不受影响。"
+        } else {
+            "Applies to regular tabs. Pinned tabs stay protected."
+        };
+        rows.row(ui, t.close_tab_mode, hint, |ui| {
+            rows.select(ui, "settings_tab_close_mode", &mut self.tab_close_mode,
+                modes.map(|mode| (mode.label(self.lang), mode)));
+        });
+        let hint = if zh {
+            "经典沿用原有手感。丝滑让滚轮逐渐减速，触控板跟随系统惯性。"
+        } else {
+            "Classic keeps the original feel. Smooth eases wheel steps and follows trackpad momentum."
+        };
+        rows.row(ui, feel, hint, |ui| {
+            rows.select(ui, "settings_scroll_feel", &mut self.scrolling.feel, [
+                (if zh { "经典" } else { "Classic" }, Feel::Classic),
+                (if zh { "丝滑" } else { "Smooth" }, Feel::Smooth),
+            ]);
+        });
+        let hint = if zh {
+            "调整每次滚动正文的距离。点击百分比恢复 100%。"
+        } else {
+            "Adjust how far the document scrolls. Click the percentage to reset to 100%."
+        };
+        rows.row(ui, speed, hint, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().interact_size.y = 24.;
+                ui.spacing_mut().button_padding = egui::vec2(5., 2.);
+                let label = format!("{}%", self.scrolling.speed);
+                let reset = ui
+                    .add_sized([50., 24.], egui::Button::new(label).frame(false))
+                    .on_hover_text(if zh { "恢复为 100%" } else { "Reset to 100%" });
+                if reset.clicked() {
+                    self.scrolling.speed = 100;
+                }
+                ui.spacing_mut().slider_width =
+                    width - reset.rect.width() - ui.spacing().item_spacing.x;
+                ui.visuals_mut().selection.bg_fill = pal.accent;
+                let slider = ui.add(
+                    egui::Slider::new(&mut self.scrolling.speed, 50..=200)
+                        .step_by(10.)
+                        .show_value(false)
+                        .trailing_fill(true),
+                );
+                #[cfg(test)]
                 ui.ctx().data_mut(|d| {
-                    d.insert_temp(egui::Id::new("shortcuts_tab_close_label_rect"), label.rect)
+                    d.insert_temp(egui::Id::new("settings_scroll_speed"), (slider.rect, reset.rect))
                 });
-                if !stacked {
-                    ui.add_space(10.0);
-                }
-                if let Some(mode) = crate::dropdown(
-                    ui,
-                    pal,
-                    egui::Id::new("settings_tab_close_mode"),
-                    self.tab_close_mode.label(self.lang).to_owned(),
-                    options,
-                    selector_width.min(width),
-                ) {
-                    self.tab_close_mode = mode;
-                    ui.ctx().request_repaint();
-                }
-            },
-        );
-        ui.add_space(10.0);
+                slider.on_hover_text(format!("{}%", self.scrolling.speed));
+            });
+        });
+        let hint = if zh {
+            "切换标签、悬停菜单和按钮时显示短暂过渡。"
+        } else {
+            "Animate tab changes and hover effects on menus and buttons."
+        };
+        rows.row(ui, motion, hint, |ui| {
+            if rows.select(ui, "settings_ui_motion", &mut self.ui_motion, [
+                (if zh { "关闭" } else { "Off" }, false),
+                (if zh { "开启" } else { "On" }, true),
+            ]) {
+                crate::ui_motion::publish(ui.ctx(), self.ui_motion);
+            }
+        });
+    }
+
+    fn shortcut_options(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let t = tr(self.lang);
+        let zh = self.lang == Lang::ZhCn;
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if zh {
-                    "恢复全部默认"
-                } else {
-                    "Reset all defaults"
-                })
-                .clicked()
-            {
+            ui.label(egui::RichText::new(t.shortcuts).size(15.).strong());
+            let reset = ui.button(if zh { "恢复默认快捷键" } else { "Reset shortcuts" });
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("shortcut_reset_rect"), reset.rect));
+            if reset.clicked() {
                 self.shortcut_keys = Keymap::default();
                 self.shortcut_recording = None;
                 self.shortcut_error = None;
                 self.shortcut_conflict = None;
             }
-            if let Some(action) = self.shortcut_recording {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} · {}",
-                        action.label(self.lang),
-                        if zh {
-                            "输入新快捷键；Delete 清空，Esc 取消"
-                        } else {
-                            "Press new keys; Delete clears, Esc cancels"
-                        }
-                    ))
-                    .color(pal.accent),
-                );
-            }
         });
-        if let Some(error) = &self.shortcut_error {
-            ui.label(egui::RichText::new(error).color(pal.danger));
-        }
+        ui.label(egui::RichText::new(t.shortcuts_desc).size(13.0).color(pal.text_faint));
         ui.label(egui::RichText::new(if zh {
             "快捷键全局去重：即使作用于不同视图，也不能重复分配。Markdown 快捷键仅实时视图中正在编辑的正文／标题生效，代码块及输入法组合输入期间不生效。"
         } else {
             "Bindings must be unique globally, even across different views. Markdown shortcuts apply only to edited prose/headings in Live view, not code blocks or IME composition."
         }).small().color(pal.text_faint));
+    }
+
+    pub(crate) fn shortcuts_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let zh = self.lang == Lang::ZhCn;
+        // Recording feedback must stay visible even at the bottom of the list.
+        if let Some(action) = self.shortcut_recording {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {}",
+                    action.label(self.lang),
+                    if zh {
+                        "输入新快捷键；Delete 清空，Esc 取消"
+                    } else {
+                        "Press new keys; Delete clears, Esc cancels"
+                    }
+                ))
+                .color(pal.accent),
+            );
+        }
+        if let Some(error) = &self.shortcut_error {
+            ui.label(egui::RichText::new(error).color(pal.danger));
+        }
         let groups = if zh {
             ["文件与标签页", "基础编辑", "查找替换", "Markdown 实时编辑"]
         } else {
@@ -1206,12 +1244,16 @@ impl LiteTextApp {
         };
         // Two cards per row at most: three columns made the page (and every
         // label/control pair inside a card) unnecessarily wide on large screens.
-        let columns = if ui.available_width() >= 660.0 { 2 } else { 1 };
         let scroll = egui::ScrollArea::vertical()
             .id_salt("shortcuts_scroll")
             .auto_shrink([false, true])
             .max_height(ui.available_height().max(80.0))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                crate::settings_card(ui, pal, |ui| self.control_options(ui, pal));
+                ui.add_space(6.0);
+                self.shortcut_options(ui, pal);
+                let columns = if ui.available_width() >= 660.0 { 2 } else { 1 };
                 ui.spacing_mut().item_spacing = egui::vec2(16.0, 12.0);
                 for start in (0..groups.len()).step_by(columns) {
                     ui.columns(columns, |uis| {
@@ -1277,6 +1319,59 @@ impl LiteTextApp {
                 egui::Id::new("shortcut_scroll_geometry"),
                 (scroll.inner_rect, scroll.content_size),
             );
+        });
+    }
+}
+
+/// Keep the four controls aligned and put the explanations beside them only
+/// when there is room. The label tooltip is also available on small screens.
+struct ControlRows<'a> {
+    label_width: f32,
+    width: f32,
+    pal: &'a Palette,
+}
+
+impl ControlRows<'_> {
+    fn select<T: Copy + PartialEq + 'static, const N: usize>(
+        &self,
+        ui: &mut egui::Ui,
+        id: &str,
+        value: &mut T,
+        options: [(&str, T); N],
+    ) -> bool {
+        let selected = options.iter().find(|(_, v)| v == value).unwrap().0;
+        let options = options.into_iter().map(|(s, v)| (s.to_owned(), v)).collect();
+        if let Some(picked) = crate::dropdown(ui, self.pal, egui::Id::new(id), selected.into(), options, self.width) {
+            *value = picked;
+            ui.ctx().request_repaint();
+            return true;
+        }
+        false
+    }
+
+    fn row(&self, ui: &mut egui::Ui, title: &str, hint: &str, draw: impl FnOnce(&mut egui::Ui)) {
+        let available = ui.available_width();
+        let stacked = self.label_width + self.width + 18. > available;
+        let layout = if stacked {
+            egui::Layout::top_down(egui::Align::Min)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Center)
+        };
+        ui.allocate_ui_with_layout(egui::vec2(available, crate::SETTINGS_ROW_HEIGHT), layout, |ui| {
+            let label = ui.label(egui::RichText::new(title).size(13.)).on_hover_text(hint);
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("control_label", title)), label.rect));
+            if !stacked {
+                ui.add_space(self.label_width - label.rect.width() + 10.);
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(self.width, crate::SETTINGS_ROW_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                draw,
+            );
+            if !stacked && ui.available_width() >= 260. {
+                ui.add(egui::Label::new(egui::RichText::new(hint).size(12.).color(self.pal.text_faint)).wrap());
+            }
         });
     }
 }
@@ -1536,7 +1631,7 @@ mod markdown_keymap_tests {
                 }
                 let label = ctx
                     .data(|d| {
-                        d.get_temp::<egui::Rect>(egui::Id::new("shortcuts_tab_close_label_rect"))
+                        d.get_temp::<egui::Rect>(egui::Id::new(("control_label", tr(lang).close_tab_mode)))
                     })
                     .unwrap();
                 let id = egui::Id::new("settings_tab_close_mode");

@@ -214,6 +214,14 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn release_source(&mut self, id: u64) {
+        if self.docs.iter().any(|target| target.id == id) {
+            self.reset();
+            self.error = true;
+            self.status = STALE.into();
+        }
+    }
+
     fn reset(&mut self) {
         self.job = None;
         self.docs = Default::default();
@@ -414,24 +422,17 @@ pub(crate) fn export(
     path: &std::path::Path,
     output: &str,
 ) -> Result<(), String> {
-    let target = crate::linkage::resolved(path);
-    if app.files.iter().any(|f| {
-        [
-            Some(f.path.as_path()),
-            f.source_path.as_deref(),
-            f.scratch_path.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|p| {
-            !p.as_os_str().is_empty()
-                && (crate::linkage::resolved(p) == target
-                    || same_file::is_same_file(p, &target).unwrap_or(false))
-        })
-    }) {
+    let fresh = matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if app.output_in_use(path, None) {
         return Err("不能覆盖打开的文档 / Cannot overwrite an open document".into());
     }
-    crate::recovery::atomic_write(path, output.as_bytes()).map_err(|e| e.to_string())
+    let target = crate::linkage::resolved(path);
+    if fresh {
+        crate::config::publish(&target, output.as_bytes())
+    } else {
+        crate::recovery::atomic_write(&target, output.as_bytes())
+    }
+    .map_err(|e| e.to_string())
 }
 
 fn apply(file: &mut LoadedFile, ctx: &egui::Context, change: scan::Change, scope: Scope) {
@@ -449,8 +450,7 @@ fn apply(file: &mut LoadedFile, ctx: &egui::Context, change: scan::Change, scope
             .large
             .commit_prepared(file.draft_text.as_mut().unwrap(), *prepared);
         file.character_count = file.editor_state.large.characters;
-        file.bytes.clear();
-        file.lines.clear();
+        file.bytes = Default::default();
         file.bytes_dirty = true;
         file.editor_state.selection = None;
         file.editor_state.cursor = file.editor_state.large.tool_cursor();

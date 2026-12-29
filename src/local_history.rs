@@ -64,7 +64,7 @@ impl Capture {
         }
         let same = !file.path.as_os_str().is_empty() && linkage::resolved(&file.path) == target;
         let previous = expected
-            .or_else(|| same.then_some(file.saved_bytes.as_slice()))
+            .or_else(|| same.then_some(file.saved_bytes.as_ref()))
             .filter(|bytes| bytes.len() <= MAX && !crate::detect_binary(bytes))
             .and_then(|bytes| {
                 let encoding = if same && bytes == file.saved_bytes {
@@ -248,7 +248,7 @@ fn store(root: &Path, settings: &Settings, file: &LoadedFile, capture: Capture) 
         .map(|(enc, data)| (*enc, data.as_slice()));
     for (encoding, bytes) in previous
         .into_iter()
-        .chain([(file.saved_encoding, file.saved_bytes.as_slice())])
+        .chain([(file.saved_encoding, file.saved_bytes.as_ref())])
     {
         if bytes.len() > MAX {
             continue;

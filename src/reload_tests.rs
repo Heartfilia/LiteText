@@ -32,6 +32,68 @@ fn app(dir: &std::path::Path) -> LiteTextApp {
 }
 
 #[test]
+fn unavailable_pin_manual_retry_detects_empty_binary_and_bom_and_respects_close() {
+    let ctx = egui::Context::default();
+    for bytes in [&b""[..], b"a\0b", b"\xef\xbb\xbfbody", b"caf\xe9"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("removable.txt");
+        std::fs::write(&path, "clean").unwrap();
+        let mut initial = app(dir.path());
+        initial.open_paths(vec![path.clone()]);
+        initial.active_mut().unwrap().pinned = true;
+        if !bytes.starts_with(b"\xef") {
+            let file = initial.active_mut().unwrap();
+            file.encoding = recovery::Encoding::Windows1252;
+            file.saved_encoding = file.encoding;
+        }
+        initial.write_recovery().unwrap();
+        drop(initial);
+        std::fs::remove_file(&path).unwrap();
+        let mut restored = app(dir.path());
+        restored.restore_session();
+        let id = restored.active_id.unwrap();
+        restored.request_external_reload(id, false);
+        poll(&mut restored, &ctx);
+        assert!(restored.active().unwrap().disk.reload_error.is_some());
+        assert!(!restored.active().unwrap().has_unsaved_changes());
+        std::fs::write(&path, bytes).unwrap();
+        restored.request_reload(id, true);
+        restored.request_reload(id, true);
+        poll(&mut restored, &ctx);
+        assert!(restored.reload_task.is_none());
+        let file = restored.active().unwrap();
+        assert!(file.disk.unavailable.is_none() && file.pinned);
+        assert_eq!(file.bytes.as_ref(), bytes);
+        if bytes.contains(&0) {
+            assert!(file.is_binary && file.draft_text.is_none());
+            assert!(file.view == crate::ViewMode::Hex);
+        } else if bytes.is_empty() {
+            assert_eq!(file.draft_text.as_deref(), Some(""));
+        } else if bytes.ends_with(b"\xe9") {
+            assert_eq!(file.encoding, recovery::Encoding::Windows1252);
+            assert_eq!(file.draft_text.as_deref(), Some("café"));
+        } else {
+            assert_eq!(file.encoding, recovery::Encoding::Utf8Bom);
+            assert_eq!(file.draft_text.as_deref(), Some("body"));
+        }
+        drop(restored);
+        std::fs::remove_file(&path).unwrap();
+        let mut closing = app(dir.path());
+        closing.restore_session();
+        closing.toggle_pin(id);
+        std::fs::write(&path, bytes).unwrap();
+        closing.request_external_reload(id, false);
+        closing.close_tab(id);
+        poll(&mut closing, &ctx);
+        assert!(closing.files.is_empty());
+        closing.write_recovery().unwrap();
+        let mut next = app(dir.path());
+        next.restore_session();
+        assert!(next.files.is_empty());
+    }
+}
+
+#[test]
 fn reload_confirmation_ui_cancel_and_confirm_are_transactional() {
     for confirm in [false, true] {
         let dir = tempfile::tempdir().unwrap();

@@ -4,6 +4,53 @@ use crate::{Lang, LiteTextApp, linkage};
 use eframe::egui;
 
 impl LiteTextApp {
+    /// A path-only tab has no editable contents. Keep the notice in the tab
+    /// itself so a disconnected volume cannot produce a stack of dialogs.
+    pub(crate) fn unavailable_file_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &crate::Palette,
+    ) -> bool {
+        let Some(file) = self.active() else {
+            return false;
+        };
+        let Some(reason) = &file.disk.unavailable else {
+            return false;
+        };
+        let zh = self.lang == Lang::ZhCn;
+        let id = file.id;
+        let loading = self.reload_in_progress(id);
+        let retry = egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space((ui.available_height() * 0.2).min(100.0));
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(ui.available_width().min(520.0));
+                ui.heading(if zh { "文件暂不可用" } else { "File unavailable" });
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(file.path.to_string_lossy()).wrap().selectable(true));
+                ui.add_space(8.0);
+                ui.label(if zh {
+                    "原路径已保留。请连接存储设备或恢复文件访问权限，LiteText 会自动重试。"
+                } else {
+                    "The original path is saved. Reconnect the drive or restore access and LiteText will retry."
+                });
+                let detail = file.disk.reload_error.as_ref().unwrap_or(reason);
+                ui.add(egui::Label::new(egui::RichText::new(detail).color(pal.text_faint)).wrap());
+                ui.add_space(12.0);
+                if loading {
+                    ui.spinner();
+                    false
+                } else {
+                    let button = egui::Button::new(if zh { "重新读取" } else { "Retry" });
+                    ui.add_enabled(self.reload_task.is_none(), button).clicked()
+                }
+            }).inner
+        }).inner;
+        if retry {
+            self.request_reload(id, true);
+        }
+        true
+    }
+
     /// Call once per frame after background disk results have been polled.
     /// Clean tabs reload serially in the background. Dirty/failed/missing tabs
     /// remain usable and keep their association and original save baseline.
@@ -15,6 +62,9 @@ impl LiteTextApp {
             .files
             .iter()
             .find(|file| {
+                if file.disk.unavailable.is_some() {
+                    return file.disk.stamp.is_some() && file.disk.reload_error.is_none();
+                }
                 file.disk.pending == Some(linkage::External::Changed)
                     && !self.editing_table_cell(file.id)
                     && !self.data_tools.following(file.id)

@@ -6,9 +6,9 @@ type Work = Box<dyn FnOnce() + Send>;
 
 // One bounded queue, not one thread per scroll, tab or fence. Queued jobs
 // hold weak references so closing a tab releases its text without waiting.
-fn submit(ctx: &egui::Context, work: impl FnOnce() + Send + 'static) -> bool {
+fn queue() -> &'static SyncSender<Work> {
     static QUEUE: OnceLock<SyncSender<Work>> = OnceLock::new();
-    let queue = QUEUE.get_or_init(|| {
+    QUEUE.get_or_init(|| {
         let (tx, rx) = sync_channel::<Work>(32);
         let _ = std::thread::Builder::new()
             .name("markdown-highlight".into())
@@ -18,8 +18,11 @@ fn submit(ctx: &egui::Context, work: impl FnOnce() + Send + 'static) -> bool {
                 }
             });
         tx
-    });
-    match queue.try_send(Box::new(work)) {
+    })
+}
+
+fn submit(ctx: &egui::Context, work: impl FnOnce() + Send + 'static) -> bool {
+    match queue().try_send(Box::new(work)) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) => {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -94,11 +97,15 @@ impl SyntaxCache {
 }
 
 #[cfg(test)]
-pub(crate) fn finish_markdown_jobs(ctx: &egui::Context) {
+pub(crate) fn finish_markdown_jobs(_ctx: &egui::Context) {
     let (tx, rx) = std::sync::mpsc::channel();
-    assert!(submit(ctx, move || {
-        let _ = tx.send(());
-    }));
+    // Only the test barrier waits for a slot. A full queue is expected for
+    // documents with many fences; the UI continues to use try_send.
+    queue()
+        .send(Box::new(move || {
+            let _ = tx.send(());
+        }))
+        .unwrap();
     rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
 }
 

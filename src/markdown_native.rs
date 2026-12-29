@@ -98,9 +98,10 @@ fn rows(
     raw: &str,
     width: f32,
     pal: &Palette,
-    body: f32,
+    body_font: FontId,
     highlight: Option<&Range<usize>>,
 ) -> Vec<Row> {
+    let body = body_font.size;
     let mut out = Vec::new();
     let Some(root) = &block.node else {
         return out;
@@ -175,13 +176,13 @@ fn rows(
             }
             _ => {}
         }
-        let mut font = FontId::proportional(body);
+        let mut font = body_font.clone();
         let mut color = pal.text_main;
         let mut gap = 4.0;
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = (width - indent).max(24.0);
         if let Some(Tag::Heading { level, .. }) = node.tag() {
-            font = heading_font(*level as u8, body);
+            font = heading_font(*level as u8, &body_font);
             gap = body * 0.4;
         }
         if matches!(node.tag(), Some(Tag::CodeBlock(_) | Tag::HtmlBlock)) {
@@ -253,7 +254,7 @@ pub(super) fn measure(
     pal: &Palette,
     body: f32,
 ) -> f32 {
-    rows(block, raw, width, pal, body, None)
+    rows(block, raw, width, pal, prose(ui, body), None)
         .into_iter()
         .map(|row| galley_height(ui, row.job) + row.gap)
         .sum::<f32>()
@@ -270,7 +271,10 @@ pub(super) fn paint(
     highlight: Option<&Range<usize>>,
 ) {
     ui.add_space(6.0);
-    for (index, row) in rows(block, raw, width, pal, body, highlight).into_iter().enumerate() {
+    for (index, row) in rows(block, raw, width, pal, prose(ui, body), highlight)
+        .into_iter()
+        .enumerate()
+    {
         let galley = ui.fonts(|fonts| fonts.layout_job(row.job));
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(width, galley.size().y + row.gap),
@@ -546,7 +550,7 @@ mod tests {
             &source[block.range.clone()],
             640.0,
             &crate::DARK,
-            16.0,
+            FontId::proportional(16.0),
             None,
         )
     }

@@ -4,6 +4,7 @@ mod native;
 mod packet;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use crate::{Lang, LiteTextApp, LoadedFile, new_window};
 use eframe::egui::{self, Context, Event, PointerButton, Pos2};
@@ -33,7 +34,7 @@ pub(crate) struct State {
 }
 
 // A sleeping window should not have to redraw the editor to check for tabs.
-// Dropping the stop sender wakes the worker on shutdown.
+// A disconnected stop channel prevents further claims after shutdown.
 struct Inbox {
     _stop: mpsc::Sender<()>,
     wake: Arc<OnceLock<Context>>,
@@ -56,28 +57,53 @@ impl Inbox {
         let (stop, lifetime) = mpsc::channel();
         let (send, ready) = mpsc::sync_channel(1);
         let wake = Arc::new(OnceLock::<Context>::new());
-        let ui = wake.clone();
+        let ui = Arc::downgrade(&wake);
         std::thread::Builder::new()
             .name("tab-inbox".into())
             .spawn(move || {
                 let start = Instant::now();
+                // Arm before the first scan so an offer racing registration
+                // cannot slip between the scan and the wait.
+                let mut watch = watch::Watch::new(&dir).ok();
                 let mut waiting = expecting_drop;
+                let mut writing_since = None;
                 loop {
-                    for offer in claim_offers(&dir) {
+                    if lifetime.try_recv() != Err(mpsc::TryRecvError::Empty) {
+                        return;
+                    }
+                    let mut writing = false;
+                    for offer in scan_offers(&dir, &mut writing) {
                         waiting = false;
                         if send.send(offer).is_err() {
                             return;
                         }
-                        if let Some(ctx) = ui.get() {
+                        if let Some(ui) = ui.upgrade()
+                            && let Some(ctx) = ui.get()
+                        {
                             ctx.request_repaint_of(egui::ViewportId::ROOT);
                         }
                     }
-                    let delay = if waiting && start.elapsed() < Duration::from_secs(2) {
-                        8
-                    } else {
-                        120
-                    };
-                    if lifetime.recv_timeout(Duration::from_millis(delay))
+                    // The notification reports the new *directory*. Its nested
+                    // ready marker may arrive later, including from v0.5.2.
+                    // Bound retries so an abandoned directory can't keep us busy.
+                    if !writing {
+                        writing_since = None;
+                    }
+                    let preparing = writing
+                        && writing_since.get_or_insert_with(Instant::now).elapsed() < TIMEOUT;
+                    let fast = waiting && start.elapsed() < Duration::from_secs(2);
+                    if !fast
+                        && !preparing
+                        && let Some(listener) = &mut watch
+                    {
+                        if listener.wait(Duration::from_secs(2)).is_ok() {
+                            continue;
+                        }
+                        watch = None;
+                    }
+                    // Unsupported filesystem or failed watcher: retain the
+                    // previous polling protocol, independent of UI redraws.
+                    if lifetime.recv_timeout(Duration::from_millis(if fast { 8 } else { 120 }))
                         != Err(mpsc::RecvTimeoutError::Timeout)
                     {
                         return;
@@ -108,13 +134,13 @@ impl State {
     }
 }
 
-fn claim_offers(dir: &Path) -> impl Iterator<Item = Incoming> + '_ {
+fn scan_offers<'a>(dir: &'a Path, writing: &'a mut bool) -> impl Iterator<Item = Incoming> + 'a {
     use fs2::FileExt;
     fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| {
+        .filter_map(move |entry| {
             let name = entry.file_name();
             let name = name.to_str()?;
             let tab = name.starts_with(OFFER);
@@ -128,6 +154,7 @@ fn claim_offers(dir: &Path) -> impl Iterator<Item = Incoming> + '_ {
             let path = entry.path();
             let ready = path.join("ready");
             if !ready.is_file() {
+                *writing |= !path.join("claimed").exists();
                 return None;
             }
             // Never replay a leftover offer after a sender crash or restart.
@@ -148,6 +175,11 @@ fn claim_offers(dir: &Path) -> impl Iterator<Item = Incoming> + '_ {
             let payload = Payload::Tab(packet::read(&path).map(Box::new));
             Some(Incoming { path, payload })
         })
+}
+
+#[cfg(test)]
+fn claim_offers(dir: &Path) -> Vec<Incoming> {
+    scan_offers(dir, &mut false).collect()
 }
 
 struct Pending {
@@ -423,7 +455,7 @@ impl LiteTextApp {
                 self.receive_offers(ctx, [offer]);
             }
         } else if let Some(dir) = self.tab_transfer.directory.clone() {
-            self.receive_offers(ctx, claim_offers(&dir));
+            self.receive_offers(ctx, scan_offers(&dir, &mut false));
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.finish_offer(ctx);
@@ -566,14 +598,29 @@ impl LiteTextApp {
             }));
         }
         let id = self.next_file_id;
+        // Without session restore a linked edit or detached copy only lives
+        // in RAM. Refuse the offer before acknowledging/removing the source.
+        if !self.restore_session_on_startup
+            && ((!tab.file.is_untitled() && tab.file.has_unsaved_changes())
+                || crate::recovery::preserve_binary_copy(&tab.file))
+        {
+            return Err(io::Error::other(if zh {
+                "目标窗口未开启会话恢复，请先保存修改或开启恢复后再移动。"
+            } else {
+                "Destination has session restore off. Save changes or enable restore before moving."
+            }));
+        }
         if !tab.file.path.as_os_str().is_empty() {
             let incoming = crate::linkage::resolved(&tab.file.path);
-            if self.files.iter().any(|f| {
-                (!f.path.as_os_str().is_empty() && crate::linkage::resolved(&f.path) == incoming)
-                    || f.scratch_path
-                        .as_ref()
-                        .is_some_and(|p| crate::linkage::resolved(p) == incoming)
-            }) {
+            if self.scratch.deferred.reserve(&incoming)
+                || self.files.iter().any(|f| {
+                    (!f.path.as_os_str().is_empty()
+                        && crate::linkage::resolved(&f.path) == incoming)
+                        || f.scratch_path
+                            .as_ref()
+                            .is_some_and(|p| crate::linkage::resolved(p) == incoming)
+                })
+            {
                 return Err(io::Error::other(if zh {
                     "目标窗口已打开该文件"
                 } else {

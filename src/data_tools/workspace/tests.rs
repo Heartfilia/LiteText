@@ -241,6 +241,42 @@ fn mixed_script_ink_in_headers_cells_and_active_cell_editor() {
 }
 
 #[test]
+fn smooth_typing_follows_the_cell_without_committing_it() {
+    use crate::caret_motion::{Feel, tests::positions};
+    use egui::ImeEvent;
+    let ctx = egui::Context::default();
+    Feel::Smooth.publish(&ctx);
+    let mut app = LiteTextApp::default();
+    let source = "name,qty\napple,1\n";
+    let id = document(&mut app, "test.csv", source);
+    app.set_table_view(&ctx, true);
+    let out = settle(&mut app, &ctx);
+    click_at(&mut app, &ctx, locate(&out, "apple"), 2);
+    assert!(app.editing_table_cell(id));
+    let (x, at) = positions(&draw(&mut app, &ctx, vec![Event::Text("a".into())]));
+    assert_eq!(x, at, "replacing a selection lands immediately");
+    let (start, end) = positions(&draw(&mut app, &ctx, vec![Event::Text("b".into())]));
+    assert!(start == at && end > at);
+    let events = vec![
+        Event::Ime(ImeEvent::Enabled),
+        Event::Ime(ImeEvent::Preedit("hao".into())),
+    ];
+    let (next, pinyin) = positions(&draw(&mut app, &ctx, events));
+    assert!(at < next && next < end && end < pinyin);
+    for _ in 0..5 {
+        draw(&mut app, &ctx, vec![]);
+    }
+    let events = vec![
+        Event::Ime(ImeEvent::Commit("好".into())),
+        Event::Ime(ImeEvent::Disabled),
+    ];
+    let (from, han) = positions(&draw(&mut app, &ctx, events));
+    assert!(from == pinyin && end < han && han < pinyin);
+    assert!(app.editing_table_cell(id));
+    assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(source));
+}
+
+#[test]
 fn edit_filtered_csv_preserves_source_and_shared_history() {
     use egui::{Key, Modifiers};
     let temp = tempfile::tempdir().unwrap();

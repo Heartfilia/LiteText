@@ -254,7 +254,7 @@ impl LiteTextApp {
                                 // Reopening discards the working copy and its
                                 // edit mirror.
                                 if let Some(mirror) = file.scratch_path.take() {
-                                    let _ = crate::scratch::remove(&mirror);
+                                    self.scratch.retire_reloaded(file.id, &mirror);
                                 }
                                 loaded.content_revision = file.content_revision + 1;
                                 loaded.saved_generation = file.saved_generation + 1;
@@ -278,7 +278,7 @@ impl LiteTextApp {
                             }
                             Ok(ResultData::Converted(bytes, metrics)) => {
                                 file.encoding = task.encoding;
-                                file.bytes = bytes;
+                                file.bytes = bytes.into();
                                 file.bytes_dirty = false;
                                 file.hex_preview_error = None;
                                 file.editor_state

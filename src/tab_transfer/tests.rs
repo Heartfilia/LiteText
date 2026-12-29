@@ -38,6 +38,84 @@ impl LiteTextApp {
 }
 
 #[test]
+fn receiver_without_recovery_refuses_unprotected_file_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("receiver");
+    let mut source = app(&temp.path().join("source"));
+    let mut target = app(&dir);
+    target.restore_session_on_startup = false;
+    target.scratch_dir.clone_from(&source.scratch_dir);
+    let path = temp.path().join("local.txt");
+    fs::write(&path, "base").unwrap();
+    source.open_paths(vec![path.clone()]);
+    let id = source.active_id.unwrap();
+    let ctx = Context::default();
+    text_tools::replace_range(source.active_mut().unwrap(), &ctx, 0..4, "pending".into());
+    source.write_recovery().unwrap();
+    let mirror = source.active().unwrap().scratch_path.clone().unwrap();
+    source.offer_tab(&ctx, id, &dir).unwrap();
+    target.receive_offers(&Context::default(), claim_offers(&dir));
+    source.finish_offer(&ctx);
+    assert!(target.files.is_empty() && source.io_error.is_some());
+    assert_eq!(source.active_id, Some(id));
+    assert_eq!(fs::read(mirror).unwrap(), b"pending");
+    assert_eq!(fs::read(&path).unwrap(), b"base");
+    assert!(source.save_file(id));
+    source.offer_tab(&ctx, id, &dir).unwrap();
+    target.receive_offers(&Context::default(), claim_offers(&dir));
+    source.finish_offer(&ctx);
+    assert!(source.files.is_empty());
+    assert_eq!(
+        target.active().unwrap().draft_text.as_deref(),
+        Some("pending")
+    );
+}
+
+#[test]
+fn unavailable_pin_cannot_send_an_empty_document_to_another_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.txt");
+    fs::write(&path, "clean").unwrap();
+    let mut app = LiteTextApp::default();
+    app.open_paths(vec![path.clone()]);
+    app.active_mut().unwrap().pinned = true;
+    let session = crate::recovery::Session::capture(&app.files, app.active_id);
+    fs::remove_file(&path).unwrap();
+    let restored = session.restore();
+    assert!(packet::Snapshot::capture(&Context::default(), &restored[0]).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn idle_inbox_notices_an_offer_directory_before_its_ready_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let mut watcher = watch::Watch::new(dir).unwrap();
+    let offer = tempfile::Builder::new()
+        .prefix(OFFER)
+        .tempdir_in(dir)
+        .unwrap();
+    let started = Instant::now();
+    watcher.wait(Duration::from_secs(3)).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let mut writing = false;
+    assert_eq!(scan_offers(dir, &mut writing).count(), 0);
+    assert!(writing);
+    let mut source = app(&dir.join("source"));
+    source.new_document();
+    let ctx = Context::default();
+    let inbox = Inbox::start(dir.to_owned(), false).unwrap();
+    let snapshot = packet::Snapshot::capture(&ctx, source.active().unwrap()).unwrap();
+    snapshot.write(offer.path()).unwrap();
+    let lease = fs::File::create_new(offer.path().join("lease")).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lease).unwrap();
+    fs::File::create_new(offer.path().join("ready")).unwrap();
+    let received = inbox.ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(received.payload, Payload::Tab(Ok(_))));
+    assert!(claim_offers(dir).is_empty());
+}
+
+#[test]
 fn detached_window_prepares_before_first_frame_and_installs_only_on_ui() {
     for indexed in [false, true] {
         let a = Context::default();
@@ -144,6 +222,65 @@ fn finish_requests_close(source: &mut LiteTextApp, ctx: &Context) -> bool {
     output.viewport_output[&egui::ViewportId::ROOT]
         .commands
         .contains(&egui::ViewportCommand::Close)
+}
+
+#[test]
+fn linked_edit_survives_receiver_exit_in_shared_drafts_directory() {
+    const CHILD: &str = "LITETEXT_TEST_LINKED_RECEIVER";
+    const RESTORE: &str = "LITETEXT_TEST_LINKED_RESTORE";
+    let ctx = Context::default();
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = PathBuf::from(dir);
+        let mut target = app(&dir);
+        target.scratch_dir = Some(dir.parent().unwrap().join("drafts"));
+        let enabled = std::env::var_os(RESTORE).is_some();
+        target.restore_session_on_startup = enabled;
+        let inbox = Inbox::start(dir, true).unwrap();
+        target.receive_offers(
+            &ctx,
+            [inbox.ready.recv_timeout(Duration::from_secs(5)).unwrap()],
+        );
+        assert_eq!(target.files.len(), usize::from(enabled));
+        // Exit without any final UI backup.
+        return;
+    }
+    for enabled in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dest = root.join("target");
+        fs::create_dir(&dest).unwrap();
+        let mut source = app(&root.join("source"));
+        source.scratch_dir = Some(root.join("drafts"));
+        let path = root.join("file.txt");
+        fs::write(&path, "base").unwrap();
+        source.open_paths(vec![path.clone()]);
+        let id = source.active_id.unwrap();
+        text_tools::replace_range(source.active_mut().unwrap(), &ctx, 0..4, "pending".into());
+        source.write_recovery().unwrap();
+        source.offer_tab(&ctx, id, &dest).unwrap();
+        let mut process = std::process::Command::new(std::env::current_exe().unwrap());
+        process.args(["--exact", "tab_transfer::tests::linked_edit_survives_receiver_exit_in_shared_drafts_directory"])
+            .env(CHILD, &dest).env_remove(RESTORE);
+        if enabled {
+            process.env(RESTORE, "1");
+        }
+        let output = process.output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        );
+        source.finish_offer(&ctx);
+        assert_eq!(source.files.is_empty(), enabled);
+        drop(source);
+        let owner = if enabled { dest } else { root.join("source") };
+        let mut recovered = app(&owner);
+        recovered.scratch_dir = Some(root.join("drafts"));
+        recovered.restore_session();
+        assert_eq!(
+            recovered.active().unwrap().draft_text.as_deref(),
+            Some("pending")
+        );
+        assert_eq!(fs::read(path).unwrap(), b"base");
+    }
 }
 
 #[test]
@@ -407,6 +544,6 @@ fn only_live_native_window_can_receive_and_binary_bytes_survive() {
     source.finish_offer(&ctx);
     let file = target.active().unwrap();
     assert!(file.is_binary && file.view == crate::ViewMode::Hex);
-    assert_eq!(file.bytes, bytes);
+    assert_eq!(&file.bytes[..], bytes);
     assert!(file.draft_text.is_none());
 }

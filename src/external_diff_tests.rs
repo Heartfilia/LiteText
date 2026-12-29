@@ -138,7 +138,7 @@ fn snapshots_are_explicit_and_refresh_does_not_accept_the_disk_baseline() {
     };
     assert_eq!(diff.left, ["local v2"]);
     assert_eq!(diff.right, ["disk v2"]);
-    assert_eq!(app.active().unwrap().saved_bytes, b"base");
+    assert_eq!(&app.active().unwrap().saved_bytes[..], b"base");
     assert!(app.active().unwrap().disk.retained);
     assert_eq!(
         app.active().unwrap().disk.pending,
@@ -235,7 +235,7 @@ fn missing_disk_failure_preserves_previous_snapshot_and_closed_or_reassociated_t
     assert!(app.external_diff.error.is_some());
     assert!(app.external_diff.snapshot.is_some());
     assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("base"));
-    assert_eq!(app.active().unwrap().saved_bytes, b"base");
+    assert_eq!(&app.active().unwrap().saved_bytes[..], b"base");
     app.active_mut().unwrap().path = dir.path().join("new.txt");
     app.refresh_external_diff(&ctx);
     assert!(app.external_diff.pending.is_none());
@@ -335,7 +335,7 @@ fn notification_button_opens_preview_and_change_navigation_wraps() {
         click(&mut app, &ctx, rect, false);
         assert_eq!(app.external_diff.current, expected);
     }
-    assert_eq!(app.active().unwrap().saved_bytes, b"old one\nsame\nold two");
+    assert_eq!(&app.active().unwrap().saved_bytes[..], b"old one\nsame\nold two");
 }
 
 #[test]

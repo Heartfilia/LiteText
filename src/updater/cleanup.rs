@@ -316,6 +316,11 @@ fn finish(
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     remove_file(&helper)?;
+    let restoring = dir.join(super::startup::RESTORING);
+    if plain(&restoring, false) && fs::metadata(&restoring)?.len() == expected.len() as u64
+        && fs::read_to_string(&restoring)? == expected {
+        remove_file(&restoring)?;
+    }
     for name in ["package-version", "startup-ack", "plan.json"] {
         remove_file(&dir.join(name))?;
     }

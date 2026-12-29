@@ -37,13 +37,15 @@ impl State {
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.pending = None;
-        if self.clipboard || self.saved.take().is_some() || self.history {
-            // Never retain clipboard contents for the next two-tab comparison.
-            self.snapshot = None;
-            self.error = None;
-            self.clipboard = false;
-            self.history = false;
-        }
+        // A visible comparison is independent of the tabs. Once dismissed,
+        // retain only the user's choices, never either side's line buffers.
+        self.snapshot = None;
+        self.scroll_to = None;
+        self.current = 0;
+        self.error = None;
+        self.saved = None;
+        self.clipboard = false;
+        self.history = false;
     }
 
     pub(crate) fn compare_history(
@@ -853,6 +855,10 @@ mod tests {
                 assert_eq!(app.files[0].content_revision, revision);
                 assert_eq!(app.text_diff.snapshot.as_ref().unwrap().diff.left[1], "old");
             }
+            app.close_tab(app.active_id.unwrap());
+            assert!(app.text_diff.snapshot.is_some());
+            app.text_diff.close();
+            assert!(app.text_diff.snapshot.is_none());
         }
     }
     #[test]

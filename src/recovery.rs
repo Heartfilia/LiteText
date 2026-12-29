@@ -1,5 +1,6 @@
 use crate::{LoadedFile, ViewMode, detect_binary, editor};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -90,11 +91,14 @@ impl Encoding {
             return (0, 0);
         };
         let (bytes, _, errors) = encoding.encode(text);
-        let invalid = if errors {
+        let invalid = if errors || !legacy_round_trip(encoding, text, &bytes) {
             text.chars()
                 .filter(|c| {
+                    if c.is_ascii() { return false; }
                     let mut buffer = [0; 4];
-                    encoding.encode(c.encode_utf8(&mut buffer)).2
+                    let scalar = c.encode_utf8(&mut buffer);
+                    let (encoded, _, errors) = encoding.encode(scalar);
+                    errors || !legacy_round_trip(encoding, scalar, &encoded)
                 })
                 .count()
         } else {
@@ -107,11 +111,27 @@ impl Encoding {
         self.legacy().is_some()
     }
 
+    /// For a clean path (including a retry), preserve a valid legacy choice
+    /// but allow the file to have acquired a different BOM or binary contents.
+    pub(crate) fn decode_restored(self, bytes: &[u8]) -> (bool, Self, String) {
+        if detect_binary(bytes) {
+            return (true, Self::default(), String::new());
+        }
+        if self.is_legacy()
+            && let Some(text) = self.decode_as(bytes)
+        {
+            return (false, self, text);
+        }
+        let (encoding, text) = Self::decode(bytes);
+        (false, encoding, text)
+    }
+
     /// A stored encoding is authoritative for clean session restoration. Do not guess again.
     pub(crate) fn decode_as(self, bytes: &[u8]) -> Option<String> {
         if let Some(encoding) = self.legacy() {
             let (text, errors) = encoding.decode_without_bom_handling(bytes);
-            if !errors && self.encode(&text).is_ok_and(|encoded| encoded == bytes) {
+            let (encoded, _, encode_errors) = encoding.encode(&text);
+            if !errors && !encode_errors && encoded.as_ref() == bytes {
                 return Some(text.into_owned());
             }
         } else {
@@ -121,6 +141,18 @@ impl Encoding {
             }
         }
         None
+    }
+
+    /// Read-only baseline consumers can borrow UTF-8. Use the same BOM rules
+    /// as decode_as, including rejection of an unexpected or missing BOM.
+    pub(crate) fn saved_text(self, bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+        let data = match self {
+            Self::Utf8 if bytes.starts_with(b"\xef\xbb\xbf") => return None,
+            Self::Utf8 => bytes,
+            Self::Utf8Bom => bytes.strip_prefix(b"\xef\xbb\xbf")?,
+            _ => return self.decode_as(bytes).map(Into::into),
+        };
+        std::str::from_utf8(data).ok().map(Into::into)
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> (Self, String) {
@@ -153,7 +185,7 @@ impl Encoding {
     pub(crate) fn encode(self, text: &str) -> io::Result<Vec<u8>> {
         if let Some(encoding) = self.legacy() {
             let (bytes, _, errors) = encoding.encode(text);
-            if errors {
+            if errors || !legacy_round_trip(encoding, text, &bytes) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -196,7 +228,14 @@ impl Encoding {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// Some encoders deliberately accept aliases (e.g. Shift_JIS yen → 0x5c).
+/// A successful conversion must preserve the actual Unicode text as well.
+fn legacy_round_trip(encoding: &'static encoding_rs::Encoding, text: &str, bytes: &[u8]) -> bool {
+    encoding.decode_without_bom_handling_and_without_replacement(bytes)
+        .is_some_and(|decoded| decoded == text)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     #[serde(default)]
     pinned: bool,
@@ -219,13 +258,17 @@ struct Record {
         with = "base64_option",
         skip_serializing_if = "Option::is_none"
     )]
-    baseline: Option<Vec<u8>>,
+    baseline: Option<bytes::Bytes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_hash: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unverified: bool,
     #[serde(
         default,
         with = "base64_option",
         skip_serializing_if = "Option::is_none"
     )]
-    raw: Option<Vec<u8>>,
+    raw: Option<bytes::Bytes>,
     #[serde(default)]
     line_ending: crate::line_endings::LineEnding,
     /// Per-tab Markdown view (source / live / split). Older snapshots omit it
@@ -236,6 +279,43 @@ struct Record {
     /// authoritative and the session stores no inline body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mirror: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mirror_proof: Option<crate::scratch::Proof>,
+    /// Only present in the intermediate cold-start claim. Preserve window
+    /// boundaries through a crash before the first normal snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_origin: Option<u64>,
+}
+
+/// Mirror-only records for which the restore worker could not acquire a lease.
+/// Carry them in ordinary v2 snapshots until the next launch can retry. They
+/// are not editable tabs and never give this window write or deletion rights.
+#[derive(Default)]
+pub(crate) struct Deferred(Vec<Record>);
+
+impl Deferred {
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        self.0.iter().any(|r| r.mirror.as_deref() == Some(path))
+    }
+
+    pub(crate) fn max_id(&self) -> u64 {
+        self.0.iter().map(|r| r.id).max().unwrap_or(0)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn reserve(&self, path: &Path) -> bool {
+        self.paths().any(|p| {
+            crate::linkage::resolved(p) == path || same_file::is_same_file(p, path).unwrap_or(false)
+        })
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> + Clone {
+        self.0.iter().flat_map(|r| r.mirror.iter().chain([&r.path]).chain(&r.source_path))
+            .filter(|p| !p.as_os_str().is_empty()).map(PathBuf::as_path)
+    }
 }
 
 /// Binary buffers are stored as base64 strings instead of JSON number arrays.
@@ -251,7 +331,10 @@ mod base64_option {
     };
     use std::fmt;
 
-    pub(super) fn serialize<S>(value: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(
+        value: &Option<bytes::Bytes>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -261,7 +344,7 @@ mod base64_option {
         }
     }
 
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<bytes::Bytes>, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -316,7 +399,9 @@ mod base64_option {
             }
         }
 
-        deserializer.deserialize_option(OptVisitor)
+        deserializer
+            .deserialize_option(OptVisitor)
+            .map(|opt| opt.map(Into::into))
     }
 }
 
@@ -369,33 +454,35 @@ pub(crate) struct Session {
     files: Vec<Record>,
 }
 
-/// Copy at most a bounded slice of live buffers each frame. The caller checks
-/// the complete document/version key before every step and before publication.
+/// Share immutable disk and binary bytes; copy only mutable text in bounded
+/// slices. Check the full version key before each step and before publication.
 pub(crate) struct Capture {
     session: Session,
-    /// One index per record. Every tab has a record; mirrored tabs keep their
-    /// body in the scratch directory and only stream the small metadata here.
-    included: Vec<usize>,
     record: usize,
-    field: usize,
 }
 
-fn preserve_binary_copy(file: &LoadedFile) -> bool {
+pub(crate) fn preserve_binary_copy(file: &LoadedFile) -> bool {
     file.is_binary
         && (file.path.as_os_str().is_empty() || file.disk.retained || file.disk.pending.is_some())
 }
 
-fn included_indices(files: &[LoadedFile]) -> Vec<usize> {
-    (0..files.len()).collect()
+// A mirror contains only the working text. Keep proof of the original disk
+// contents so a later restore cannot silently adopt an external edit.
+fn mirror_baseline(file: &LoadedFile) -> Option<[u8; 32]> {
+    (file.scratch_path.is_some() && !file.path.as_os_str().is_empty() && !file.disk.unverified)
+        .then(|| {
+            *file
+                .disk
+                .baseline_hash
+                .get_or_init(|| Sha256::digest(&file.saved_bytes).into())
+        })
 }
 
 impl Capture {
     pub(crate) fn new(files: &[LoadedFile], active_id: Option<u64>) -> Self {
-        let included = included_indices(files);
-        let records: Vec<Record> = included
+        let records: Vec<Record> = files
             .iter()
-            .map(|&index| {
-                let file = &files[index];
+            .map(|file| {
                 let modified = file.is_modified();
                 // A scratch mirror owns the text. Storing it in the session too
                 // would double the snapshot size for every unsaved edit.
@@ -415,18 +502,20 @@ impl Capture {
                         && (modified || (file.pinned && file.is_untitled()))
                         && file.draft_text.is_some())
                     .then(String::new),
-                    baseline: (inline && modified).then(Vec::new),
-                    raw: preserve_binary_copy(file).then(Vec::new),
+                    baseline: (inline && modified).then(|| file.saved_bytes.clone()),
+                    baseline_hash: mirror_baseline(file),
+                    unverified: file.disk.unverified,
+                    raw: preserve_binary_copy(file).then(|| file.bytes.clone()),
                     line_ending: file.line_ending,
                     markdown_mode: Some(file.markdown_mode),
+                    mirror_proof: mirror.as_ref().and(file.mirror_proof.clone()),
+                    draft_origin: None,
                     mirror,
                 }
             })
             .collect();
         Self {
             record: 0,
-            field: 0,
-            included,
             session: Session {
                 version: 2,
                 active_id,
@@ -442,61 +531,20 @@ impl Capture {
         let _timing = crate::timing::phase("recovery.snapshot_slice");
         while self.record < self.session.files.len() && budget > 0 {
             let record = &mut self.session.files[self.record];
-            let file = &files[self.included[self.record]];
-            let copied = match self.field {
-                0 => {
-                    if let Some(target) = &mut record.text {
-                        let source = file.draft_text.as_deref().unwrap();
-                        if target.is_empty() {
-                            target.reserve_exact(source.len());
-                        }
-                        let start = target.len();
-                        let mut end = (start + budget).min(source.len());
-                        while !source.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        if end == start && start < source.len() {
-                            return false;
-                        }
-                        target.push_str(&source[start..end]);
-                        if end == source.len() {
-                            self.field += 1;
-                        }
-                        end - start
-                    } else {
-                        self.field += 1;
-                        0
-                    }
+            if let Some(target) = &mut record.text {
+                let source = files[self.record].draft_text.as_deref().unwrap();
+                if target.is_empty() {
+                    target.reserve_exact(source.len());
                 }
-                1 | 2 => {
-                    let (target, source) = if self.field == 1 {
-                        (&mut record.baseline, &file.saved_bytes)
-                    } else {
-                        (&mut record.raw, &file.bytes)
-                    };
-                    if let Some(target) = target {
-                        if target.is_empty() {
-                            target.reserve_exact(source.len());
-                        }
-                        let start = target.len();
-                        let end = (start + budget).min(source.len());
-                        target.extend_from_slice(&source[start..end]);
-                        if end == source.len() {
-                            self.field += 1;
-                        }
-                        end - start
-                    } else {
-                        self.field += 1;
-                        0
-                    }
+                let start = target.len();
+                let end = source.floor_char_boundary(start.saturating_add(budget));
+                target.push_str(&source[start..end]);
+                if end < source.len() {
+                    return false;
                 }
-                _ => {
-                    self.record += 1;
-                    self.field = 0;
-                    0
-                }
-            };
-            budget -= copied;
+                budget -= end - start;
+            }
+            self.record += 1;
         }
         self.record == self.session.files.len()
     }
@@ -504,9 +552,33 @@ impl Capture {
     pub(crate) fn finish(self) -> Session {
         self.session
     }
+
+    pub(crate) fn with_deferred(mut self, deferred: &Deferred) -> Self {
+        // Appended records have no inline text, so step() never needs a
+        // corresponding live editor for them.
+        self.session.files.extend_from_slice(&deferred.0);
+        self
+    }
 }
 
 impl Session {
+    pub(crate) fn references_output(&self, target: &Path) -> bool {
+        self.scratch_active.is_some()
+            || !self.scratch_meta.is_empty()
+            || !self.scratch_pinned.is_empty()
+            || self.files.iter().any(|record| {
+                std::iter::once(&record.path)
+                    .chain(&record.source_path)
+                    .chain(&record.mirror)
+                    .any(|path| {
+                        !path.as_os_str().is_empty()
+                            && (!path.is_absolute()
+                                || crate::linkage::resolved(path) == target
+                                || same_file::is_same_file(path, target).unwrap_or(false))
+                    })
+            })
+    }
+
     pub(crate) fn has_files(&self) -> bool {
         !self.files.is_empty()
             || self.scratch_active.is_some()
@@ -543,17 +615,15 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn capture(files: &[LoadedFile], active_id: Option<u64>) -> Self {
         let _timing = crate::timing::phase("recovery.snapshot");
-        let included = included_indices(files);
         Self {
             version: 2,
             active_id,
             scratch_active: None,
             scratch_meta: Vec::new(),
             scratch_pinned: Vec::new(),
-            files: included
+            files: files
                 .iter()
-                .map(|&index| {
-                    let f = &files[index];
+                .map(|f| {
                     let mirror = f.scratch_path.clone();
                     let inline = mirror.is_none();
                     Record {
@@ -570,9 +640,13 @@ impl Session {
                             .then(|| f.draft_text.clone())
                             .flatten(),
                         baseline: (inline && f.is_modified()).then(|| f.saved_bytes.clone()),
+                        baseline_hash: mirror_baseline(f),
+                        unverified: f.disk.unverified,
                         raw: preserve_binary_copy(f).then(|| f.bytes.clone()),
                         line_ending: f.line_ending,
                         markdown_mode: Some(f.markdown_mode),
+                        mirror_proof: mirror.as_ref().and(f.mirror_proof.clone()),
+                        draft_origin: None,
                         mirror,
                     }
                 })
@@ -580,17 +654,23 @@ impl Session {
         }
     }
 
-    /// Claim before reading; occupied mirror-only records belong to their live
-    /// owner. Inline records may recover independently without that mirror.
+    /// The gate may be held during cleanup, or the previous window may still
+    /// be exiting. Retry on the restore worker with one budget for all records.
     pub(crate) fn restore_claimed(
         mut self,
+        warnings: &mut Vec<String>,
+        index: &mut crate::scratch::DraftIndex<'_>,
+        lang: crate::Lang,
     ) -> io::Result<(
         Vec<LoadedFile>,
         std::collections::HashMap<PathBuf, std::fs::File>,
     )> {
         let mut leases = std::collections::HashMap::new();
-        let mut failure = None;
+        let mut retry_until = None;
         self.files.retain_mut(|record| {
+            if let Some(origin) = record.draft_origin {
+                index.origins.insert(record.id, origin);
+            }
             let Some(path) = record.mirror.as_ref() else {
                 return true;
             };
@@ -598,18 +678,59 @@ impl Session {
             if leases.contains_key(&key) {
                 return true;
             }
-            match crate::scratch::claim(path) {
+            let result = loop {
+                let result = crate::scratch::claim(path);
+                if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == fs2::lock_contended_error().raw_os_error())
+                    && record.text.is_none()
+                    && std::time::Instant::now() < *retry_until.get_or_insert_with(||
+                        std::time::Instant::now() + std::time::Duration::from_millis(200))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                break result;
+            };
+            match result {
                 Ok(lease) => {
                     leases.insert(key, lease);
+                    if record.text.is_none()
+                        && record.raw.is_none()
+                        && let Some(proof) = &mut record.mirror_proof
+                    {
+                        index.resume_rewrite(path, proof, &mut record.encoding);
+                    }
+                    // v0.5.2 drops fingerprints on save. Only previously
+                    // migrated working copies can regain a verified proof.
+                    if record.path.as_os_str().is_empty()
+                        && record.source_path.is_none()
+                        && record.mirror_proof.is_none()
+                        && record.text.is_none()
+                        && record.raw.is_none()
+                        && !record.unverified
+                        && let Some(import) = index.import(record.id, &record.name, path)
+                    {
+                        match import {
+                            crate::scratch::Import::Working(proof) => {
+                                record.mirror_proof = Some(proof)
+                            }
+                            crate::scratch::Import::Independent(body) => {
+                                record.text = Some(body);
+                                record.mirror = None;
+                            }
+                        }
+                    }
                     true
                 }
                 Err(error)
-                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                    if error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
                 {
-                    if record.text.is_some() {
+                    if record.text.is_some() || record.raw.is_some() {
                         record.mirror = None;
+                        record.mirror_proof = None;
                         true
                     } else {
+                        index.directory_busy |= error.raw_os_error().is_none();
+                        index.deferred.0.push(record.clone());
                         false
                     }
                 }
@@ -618,21 +739,11 @@ impl Session {
                     // Recover readable content independently and never retain
                     // a write association to the unclaimed mirror.
                     if record.text.is_none() {
+                        record.unverified = true;
+                        warnings.push(format!("{}: {} ({error})", record.name, path.display()));
                         match std::fs::read(path) {
-                            Ok(bytes) => {
-                                record.text = Some(if record.path.as_os_str().is_empty() {
-                                    Encoding::decode(&bytes).1
-                                } else {
-                                    record
-                                        .encoding
-                                        .decode_as(&bytes)
-                                        .unwrap_or_else(|| Encoding::decode(&bytes).1)
-                                })
-                            }
-                            Err(_) => {
-                                failure = Some(error);
-                                return true;
-                            }
+                            Ok(bytes) => record.text = Some(record.mirror_text(bytes)),
+                            Err(_) => return false,
                         }
                     }
                     record.mirror = None;
@@ -640,13 +751,24 @@ impl Session {
                 }
             }
         });
-        if let Some(error) = failure {
-            return Err(error);
+        let mut files = self.restore_with_warnings(warnings, lang);
+        for file in &mut files {
+            index.separate_excluded(file);
         }
-        Ok((self.restore(), leases))
+        Ok((files, leases))
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(&self) -> Vec<LoadedFile> {
+        self.restore_with_warnings(&mut Vec::new(), crate::Lang::default())
+    }
+
+    fn restore_with_warnings(
+        &self,
+        warnings: &mut Vec<String>,
+        lang: crate::Lang,
+    ) -> Vec<LoadedFile> {
+        let zh = lang == crate::Lang::ZhCn;
         self.files
             .iter()
             .filter_map(|record| {
@@ -660,7 +782,6 @@ impl Session {
                         bytes: bytes.clone(),
                         saved_bytes: bytes.clone(),
                         is_binary: true,
-                        lines: Vec::new(),
                         view: ViewMode::Hex,
                         language_override: record.language_override.clone(),
                         draft_text: None,
@@ -676,7 +797,8 @@ impl Session {
                         line_ending: record.line_ending,
                         markdown_mode: record.markdown_mode.unwrap_or_default(),
                         markdown: crate::markdown::State::default(),
-                        scratch_path: record.mirror.clone(),
+                        scratch_path: None,
+                        mirror_proof: None,
                         saved_generation: 0,
                     };
                     // Raw data is the deliberately preserved working copy,
@@ -687,38 +809,71 @@ impl Session {
                     }
                     return Some(file);
                 }
-                // The scratch mirror is authoritative for unsaved text. Read
-                // it with the document encoding so Save writes identical bytes.
-                let mirrored = record.mirror.as_deref().and_then(|path| {
-                    let bytes = std::fs::read(path).ok()?;
-                    Some(if record.path.as_os_str().is_empty() {
-                        Encoding::decode(&bytes).1
-                    } else {
-                        record
-                            .encoding
-                            .decode_as(&bytes)
-                            .unwrap_or_else(|| Encoding::decode(&bytes).1)
-                    })
-                });
-                let text = record.text.clone().or(mirrored);
-                if let Some(text) = text {
-                    let saved_bytes = record.baseline.clone().unwrap_or_else(|| {
-                        if record.path.as_os_str().is_empty() {
-                            Vec::new()
-                        } else {
-                            // The original file still holds the saved bytes; a
-                            // missing file leaves them empty so Save can recreate it.
-                            std::fs::read(&record.path).unwrap_or_default()
+                // Never present a blank tab or the unedited original as a
+                // successfully recovered working copy. Handoffs carry text too.
+                let mut mirror = record.mirror.clone();
+                let mut text = record.text.clone();
+                let mut suspect = false;
+                if let Some(path) = &record.mirror {
+                    match std::fs::read(path) {
+                        Ok(bytes) => {
+                            let verified = record
+                                .mirror_proof
+                                .as_ref()
+                                .is_some_and(|proof| proof.verifies(path, &bytes));
+                            if !verified {
+                                mirror = None;
+                                suspect = text.is_none();
+                                if suspect {
+                                    let reason = match (zh, record.mirror_proof.is_some()) {
+                                        (true, true) => "镜像与恢复记录不符，已独立打开可读内容",
+                                        (true, false) => "缺少镜像校验信息，请核对内容后另存",
+                                        (false, true) => "Mirror differs from the session. Readable content opened separately",
+                                        (false, false) => "Missing mirror fingerprint. Review the text and save a copy",
+                                    };
+                                    warnings.push(format!(
+                                        "{}: {reason} — {}",
+                                        record.name, path.display()
+                                    ));
+                                }
+                            }
+                            let body = record.mirror_text(bytes);
+                            if text.as_ref().is_some_and(|inline| inline != &body) {
+                                mirror = None;
+                            } else {
+                                text = Some(body);
+                            }
                         }
-                    });
+                        Err(_) if text.is_some() => mirror = None,
+                        Err(err) => {
+                            warnings.push(format!("{}: {} ({err})", record.name, path.display()));
+                            return None;
+                        }
+                    }
+                }
+                if let Some(text) = text {
+                    let mut unverified = record.unverified;
+                    let saved_bytes = match &record.baseline {
+                        Some(bytes) => bytes.clone(),
+                        None if record.path.as_os_str().is_empty() => Default::default(),
+                        None => {
+                            let disk = std::fs::read(&record.path);
+                            // Older snapshots without a fingerprint need approval too.
+                            unverified |= !disk.as_ref().is_ok_and(|bytes| {
+                                record
+                                    .baseline_hash
+                                    .is_some_and(|hash| Sha256::digest(bytes).as_slice() == hash)
+                            });
+                            disk.unwrap_or_default().into()
+                        }
+                    };
                     let mut file = LoadedFile {
                         pinned: record.pinned,
                         id: record.id,
                         path: record.path.clone(),
                         name: record.name.clone(),
-                        bytes: Vec::new(),
+                        bytes: Default::default(),
                         is_binary: false,
-                        lines: Vec::new(),
                         view: record.view,
                         language_override: record.language_override.clone(),
                         draft_text: Some(text),
@@ -736,7 +891,8 @@ impl Session {
                         line_ending: record.line_ending,
                         markdown_mode: record.markdown_mode.unwrap_or_default(),
                         markdown: crate::markdown::State::default(),
-                        scratch_path: record.mirror.clone(),
+                        mirror_proof: mirror.as_ref().and(record.mirror_proof.clone()),
+                        scratch_path: mirror,
                         saved_generation: 0,
                     };
                     file.sync_draft();
@@ -744,27 +900,39 @@ impl Session {
                     // clean when its source disappeared or changed. Restore
                     // its conflict before automatic reload can replace it.
                     crate::linkage::check(&mut file, true);
+                    if suspect && record.mirror_proof.is_some() {
+                        if !file.path.as_os_str().is_empty() {
+                            file.source_path = Some(std::mem::take(&mut file.path));
+                        }
+                        let label = if zh { "待核实" } else { "Unverified" };
+                        file.name = format!("[{label}] {}", file.name);
+                        file.disk = crate::linkage::DiskState::default();
+                    } else if (suspect || unverified) && !file.path.as_os_str().is_empty() {
+                        file.disk.unverified = true;
+                        file.disk
+                            .pending
+                            .get_or_insert(crate::linkage::External::Changed);
+                    }
                     if file.disk.pending.is_some() {
                         file.disk.retained = true;
                     }
                     return Some(file);
                 }
                 if record.path.as_os_str().is_empty() {
-                    // A missing mirror must not silently drop an untitled tab.
+                    // A deliberately empty tab has no mirror or inline text.
                     let mut file = LoadedFile {
                         pinned: record.pinned,
                         id: record.id,
                         path: PathBuf::new(),
                         name: record.name.clone(),
-                        bytes: Vec::new(),
+                        bytes: Default::default(),
                         is_binary: false,
-                        lines: Vec::new(),
                         view: record.view,
                         language_override: record.language_override.clone(),
                         draft_text: Some(String::new()),
                         editor_state: editor::EditorState::default(),
                         encoding: record.encoding,
-                        saved_bytes: Vec::new(),
+                        saved_bytes: Default::default(),
                         character_count: 0,
                         saved_large_revision: None,
                         bytes_dirty: false,
@@ -777,20 +945,31 @@ impl Session {
                         markdown_mode: record.markdown_mode.unwrap_or_default(),
                         markdown: crate::markdown::State::default(),
                         scratch_path: None,
+                        mirror_proof: None,
                         saved_generation: 0,
                     };
                     file.sync_draft();
                     return Some(file);
                 }
-                let bytes = std::fs::read(&record.path).ok()?;
-                let is_binary = detect_binary(&bytes);
-                let (encoding, text) = if is_binary {
-                    (Encoding::default(), String::new())
+                // Only a clean file has reached this branch. Preserve a pinned
+                // path across missing drives and temporary permission failures.
+                // Never substitute a path-only tab for a missing working copy.
+                let read = std::fs::metadata(&record.path).and_then(|meta| {
+                    if !meta.is_file() {
+                        return Err(io::Error::other("Not a regular file"));
+                    }
+                    std::fs::read(&record.path)
+                });
+                let (bytes, unavailable) = match read {
+                    Ok(bytes) => (bytes::Bytes::from(bytes), None),
+                    Err(error) if record.pinned => (bytes::Bytes::new(), Some(error.to_string())),
+                    Err(_) => return None,
+                };
+                let waiting = unavailable.is_some();
+                let (is_binary, encoding, text) = if waiting {
+                    (false, record.encoding, String::new())
                 } else {
-                    record
-                        .encoding
-                        .decode_as(&bytes)
-                        .map_or_else(|| Encoding::decode(&bytes), |text| (record.encoding, text))
+                    record.encoding.decode_restored(&bytes)
                 };
                 let character_count = text.chars().count();
                 Some(LoadedFile {
@@ -801,19 +980,14 @@ impl Session {
                     saved_bytes: bytes.clone(),
                     bytes,
                     is_binary,
-                    lines: if is_binary || text.len() >= crate::large_editor::THRESHOLD {
-                        Vec::new()
-                    } else {
-                        text.split('\n').map(str::to_owned).collect()
-                    },
                     view: if is_binary {
                         ViewMode::Hex
                     } else {
                         record.view
                     },
-                    draft_text: (!is_binary).then_some(text),
+                    draft_text: (!waiting && !is_binary).then_some(text),
                     language_override: record.language_override.clone(),
-                    editor_state: editor::EditorState::default(),
+                    editor_state: editor::EditorState { read_only: waiting, ..Default::default() },
                     encoding,
                     character_count,
                     saved_large_revision: None,
@@ -822,11 +996,12 @@ impl Session {
                     content_revision: 0,
                     saved_encoding: encoding,
                     source_path: record.source_path.clone(),
-                    disk: crate::linkage::DiskState::default(),
+                    disk: crate::linkage::DiskState { unavailable, ..Default::default() },
                     line_ending: record.line_ending,
                     markdown_mode: record.markdown_mode.unwrap_or_default(),
                     markdown: crate::markdown::State::default(),
                     scratch_path: None,
+                    mirror_proof: None,
                     saved_generation: 0,
                 })
             })
@@ -858,6 +1033,52 @@ fn tab_key(record: &Record) -> (PathBuf, PathBuf) {
     )
 }
 
+impl Record {
+    /// Untitled mirrors are the UTF-8 buffer verbatim, regardless of the
+    /// encoding chosen for a future Save As. Only encoded edit mirrors have
+    /// an encoder-supplied signature to consume.
+    fn mirror_text(&self, bytes: Vec<u8>) -> String {
+        if (self.path.as_os_str().is_empty() && self.source_path.is_none())
+            || self.encoding == Encoding::Utf8
+        {
+            return String::from_utf8(bytes)
+                .unwrap_or_else(|err| Encoding::decode(err.as_bytes()).1);
+        }
+        self.encoding
+            .decode_as(&bytes)
+            .unwrap_or_else(|| Encoding::decode(&bytes).1)
+    }
+
+    fn has_copy(&self) -> bool {
+        self.text.is_some() || self.raw.is_some() || self.mirror.is_some()
+    }
+
+    fn same_copy(&self, other: &Self) -> bool {
+        if self.path.as_os_str().is_empty()
+            && self.mirror.is_none()
+            && (self.name != other.name
+                || self.source_path != other.source_path
+                || self.pinned != other.pinned
+                || self.view != other.view
+                || self.saved_encoding != other.saved_encoding
+                || self.language_override != other.language_override
+                || self.markdown_mode != other.markdown_mode
+                || self.line_ending != other.line_ending)
+        {
+            return false;
+        }
+        self.encoding == other.encoding
+            && self.text == other.text
+            && self.raw == other.raw
+            && (self.mirror == other.mirror
+                || match (&self.mirror, &other.mirror) {
+                    (Some(a), Some(b)) => std::fs::read(a)
+                        .is_ok_and(|bytes| std::fs::read(b).is_ok_and(|other| bytes == other)),
+                    _ => false,
+                })
+    }
+}
+
 /// Combine the snapshots of every window from the previous run into a single
 /// tab list. A normal close keeps each window's own snapshot, so the last
 /// window is no longer the only one that can be restored. Earlier sources win
@@ -872,10 +1093,10 @@ pub(crate) fn merge(sources: impl IntoIterator<Item = Session>) -> Option<Sessio
         scratch_pinned: Vec::new(),
         files: Vec::new(),
     };
-    let mut keys: std::collections::HashSet<(PathBuf, PathBuf)> = std::collections::HashSet::new();
-    let mut active_key = None;
+    let mut keys = std::collections::HashMap::<_, Vec<usize>>::new();
+    let mut origins = std::collections::HashMap::new();
     let mut next_id = 1;
-    for session in sources {
+    for (source, session) in sources.into_iter().enumerate() {
         let meta = session.scratch_meta();
         let Session {
             active_id,
@@ -883,17 +1104,49 @@ pub(crate) fn merge(sources: impl IntoIterator<Item = Session>) -> Option<Sessio
             files,
             ..
         } = session;
-        let source_active = active_id
-            .and_then(|id| files.iter().find(|file| file.id == id))
-            .map(tab_key);
         for mut record in files {
-            let key = tab_key(&record);
-            if !keys.insert(key.clone()) {
-                continue;
+            let matches = keys.entry(tab_key(&record)).or_default();
+            if let Some(&first) = matches.first() {
+                // A clean duplicate adds no content. Independently edited copies
+                // must survive snapshot retirement, with only one writable path.
+                let duplicate = if !record.has_copy() && !record.path.as_os_str().is_empty() {
+                    Some(first)
+                } else {
+                    matches
+                        .iter()
+                        .copied()
+                        .find(|&i| record.same_copy(&merged.files[i]))
+                };
+                if let Some(index) = duplicate {
+                    // An unpinned copy in the last window must not discard a
+                    // pin from another window when the drive is disconnected.
+                    if !record.path.as_os_str().is_empty() {
+                        merged.files[index].pinned |= record.pinned;
+                    }
+                    if active_id == Some(record.id) {
+                        merged.active_id.get_or_insert(merged.files[index].id);
+                    }
+                    continue;
+                }
+                if !record.path.as_os_str().is_empty() {
+                    record.source_path = Some(std::mem::take(&mut record.path));
+                    record.name = format!("[恢复副本 / Recovered] {}", record.name);
+                    record.unverified = false;
+                }
             }
-            if active_key.is_none() && source_active.as_ref() == Some(&key) {
-                active_key = Some(key);
+            if active_id == Some(record.id) {
+                merged.active_id.get_or_insert(next_id);
             }
+            if record.path.as_os_str().is_empty()
+                && record.source_path.is_none()
+                && record.mirror.is_some()
+            {
+                let group = origins
+                    .entry((source, record.draft_origin))
+                    .or_insert(next_id);
+                record.draft_origin = Some(*group);
+            }
+            matches.push(merged.files.len());
             record.id = next_id;
             next_id += 1;
             merged.files.push(record);
@@ -914,14 +1167,8 @@ pub(crate) fn merge(sources: impl IntoIterator<Item = Session>) -> Option<Sessio
     if merged.files.is_empty() && merged.scratch_meta.is_empty() {
         return None;
     }
-    merged.active_id = active_key
-        .and_then(|key| {
-            merged
-                .files
-                .iter()
-                .find(|file| tab_key(file) == key)
-                .map(|file| file.id)
-        })
+    merged.active_id = merged
+        .active_id
         .or_else(|| merged.files.first().map(|file| file.id));
     Some(merged)
 }
@@ -985,6 +1232,16 @@ fn atomic_write_with(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
+    stage_output(path, write)?
+        .persist(path)
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn stage_output(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1006,8 +1263,7 @@ fn atomic_write_with(
         writer.flush()?;
     }
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    Ok(temp)
 }
 
 fn preserve_invalid(path: &Path) -> io::Result<()> {
@@ -1040,7 +1296,26 @@ pub(crate) fn store_buffers(
     active_id: Option<u64>,
     validate: bool,
 ) -> io::Result<()> {
-    store_buffers_inner(path, files, active_id, validate, false)
+    store_workspace(path, files, active_id, validate, &Deferred::default())
+}
+
+pub(crate) fn store_workspace(
+    path: &Path,
+    files: &[LoadedFile],
+    active_id: Option<u64>,
+    validate: bool,
+    deferred: &Deferred,
+) -> io::Result<()> {
+    store_buffers_inner(path, files, active_id, validate, false, false, deferred)
+}
+
+/// Self-contained, private one-shot backup, independent of ordinary restore.
+pub(crate) fn store_handoff(
+    path: &Path,
+    files: &[LoadedFile],
+    active_id: Option<u64>,
+) -> io::Result<()> {
+    store_buffers_inner(path, files, active_id, true, false, true, &Deferred::default())
 }
 
 #[cfg(test)]
@@ -1049,7 +1324,7 @@ pub(crate) fn archive_buffers(
     files: &[LoadedFile],
     active_id: Option<u64>,
 ) -> io::Result<()> {
-    store_buffers_inner(path, files, active_id, false, true)
+    store_buffers_inner(path, files, active_id, false, true, false, &Deferred::default())
 }
 
 fn store_buffers_inner(
@@ -1058,6 +1333,8 @@ fn store_buffers_inner(
     active_id: Option<u64>,
     validate: bool,
     archive: bool,
+    handoff: bool,
+    deferred: &Deferred,
 ) -> io::Result<()> {
     #[derive(Serialize)]
     struct BorrowedRecord<'a> {
@@ -1079,6 +1356,10 @@ fn store_buffers_inner(
             skip_serializing_if = "Option::is_none"
         )]
         baseline: Option<&'a [u8]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline_hash: Option<[u8; 32]>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        unverified: bool,
         #[serde(
             with = "base64_borrowed_option",
             skip_serializing_if = "Option::is_none"
@@ -1089,12 +1370,20 @@ fn store_buffers_inner(
         markdown_mode: Option<crate::markdown::Mode>,
         #[serde(skip_serializing_if = "Option::is_none")]
         mirror: Option<&'a Path>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mirror_proof: Option<&'a crate::scratch::Proof>,
     }
     #[derive(Serialize)]
     struct BorrowedSession<'a> {
         version: u32,
         active_id: Option<u64>,
-        files: Vec<BorrowedRecord<'a>>,
+        files: Vec<Entry<'a>>,
+    }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Entry<'a> {
+        Live(BorrowedRecord<'a>),
+        Busy(&'a Record),
     }
     if validate {
         preserve_invalid(path)?;
@@ -1109,8 +1398,8 @@ fn store_buffers_inner(
                 // Archives deliberately keep a full copy: a mirror may be
                 // deleted or rewritten after the archive is written.
                 let mirror = (!archive).then_some(f.scratch_path.as_deref()).flatten();
-                let inline = mirror.is_none();
-                BorrowedRecord {
+                let inline = handoff || mirror.is_none();
+                Entry::Live(BorrowedRecord {
                     pinned: f.pinned,
                     id: f.id,
                     path: &f.path,
@@ -1125,14 +1414,18 @@ fn store_buffers_inner(
                     } else {
                         None
                     },
-                    baseline: (inline && dirty).then_some(f.saved_bytes.as_slice()),
+                    baseline: (inline && dirty).then_some(f.saved_bytes.as_ref()),
+                    baseline_hash: mirror_baseline(f),
+                    unverified: f.disk.unverified,
                     raw: (preserve_binary_copy(f) || (f.is_binary && archive))
-                        .then_some(f.bytes.as_slice()),
+                        .then_some(f.bytes.as_ref()),
                     line_ending: f.line_ending,
                     markdown_mode: Some(f.markdown_mode),
+                    mirror_proof: mirror.and(f.mirror_proof.as_ref()),
                     mirror,
-                }
+                })
             })
+            .chain(deferred.0.iter().map(Entry::Busy))
             .collect(),
     };
     atomic_write_with(path, |writer| {
@@ -1198,6 +1491,33 @@ pub(crate) fn load(path: &Path) -> io::Result<Option<Session>> {
     Ok(Some(session))
 }
 
+/// Keep the record of unavailable mirrors before the next normal snapshot
+/// replaces session.json. The archived file can be inspected after reconnecting
+/// an unavailable draft directory; it is never auto-merged on every launch.
+pub(crate) fn preserve_unresolved(path: &Path, warnings: &mut Vec<String>, lang: crate::Lang) {
+    if warnings.is_empty() {
+        return;
+    }
+    let result = (|| -> io::Result<PathBuf> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("No recovery directory"))?;
+        let mut temp = tempfile::Builder::new()
+            .prefix("unresolved-")
+            .suffix(".json")
+            .tempfile_in(parent)?;
+        io::copy(&mut std::fs::File::open(path)?, &mut temp)?;
+        temp.as_file().sync_all()?;
+        Ok(temp.keep()?.1)
+    })();
+    warnings.push(match (lang, result) {
+        (crate::Lang::ZhCn, Ok(copy)) => format!("保留的恢复记录：{}", copy.display()),
+        (crate::Lang::En, Ok(copy)) => format!("Retained session: {}", copy.display()),
+        (crate::Lang::ZhCn, Err(err)) => format!("无法保留恢复记录：{err}"),
+        (crate::Lang::En, Err(err)) => format!("Cannot archive session: {err}"),
+    });
+}
+
 #[cfg(test)]
 pub(crate) fn save_document(file: &mut LoadedFile, target: &Path) -> io::Result<()> {
     save_document_checked(file, target, None)
@@ -1209,19 +1529,25 @@ pub(crate) fn save_document_checked(
     target: &Path,
     expected_target: Option<&[u8]>,
 ) -> io::Result<()> {
+    if file.disk.unavailable.is_some() {
+        return Err(io::Error::other(
+            "File is unavailable; reload before saving",
+        ));
+    }
     // A recovered buffer must not overwrite disk changes made by another application.
     let same_target = !file.path.as_os_str().is_empty()
         && crate::linkage::resolved(&file.path) == crate::linkage::resolved(target);
+    if same_target && file.disk.unverified && expected_target.is_none() {
+        return Err(io::Error::other(
+            "Recovered changes require overwrite confirmation",
+        ));
+    }
     if same_target {
         let approved = expected_target.unwrap_or(&file.saved_bytes);
-        match std::fs::read(target) {
-            Ok(bytes) if bytes != approved => {
-                return Err(io::Error::other(
-                    "File changed on disk; original file was not overwritten",
-                ));
-            }
-            Err(error) => return Err(error),
-            _ => {}
+        if !crate::linkage::matches_bytes(target, approved)? {
+            return Err(io::Error::other(
+                "File changed on disk; original file was not overwritten",
+            ));
         }
     } else {
         match std::fs::read(target) {
@@ -1241,29 +1567,31 @@ pub(crate) fn save_document_checked(
         }
     }
     let bytes = match file.draft_text.as_deref() {
-        Some(text) => file.encoding.encode(text)?,
+        Some(text) => file.encoding.encode(text)?.into(),
         None if file.is_binary => file.bytes.clone(),
         None => return Err(io::Error::other("Document content is unavailable")),
     };
     // Preserve symbolic links by replacing their target rather than the link itself.
     let destination = crate::linkage::resolved(target);
-    // Recheck immediately before replacement; atomic write prevents partial output, not
-    // simultaneous writes by uncooperative applications during this final small window.
-    if same_target {
-        if std::fs::read(&destination)? != expected_target.unwrap_or(&file.saved_bytes) {
-            return Err(io::Error::other("File changed while saving"));
-        }
-    } else if let Some(expected) = expected_target {
-        if std::fs::read(&destination)? != expected {
+    let temp = stage_output(&destination, |w| w.write_all(&bytes))?;
+    let approved = expected_target.or_else(|| same_target.then_some(file.saved_bytes.as_ref()));
+    if let Some(expected) = approved {
+        if !crate::linkage::matches_bytes(&destination, expected)?
+            || crate::linkage::resolved(target) != destination
+        {
             return Err(io::Error::other("Target changed while saving"));
         }
-    } else if destination.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "Target appeared while saving",
-        ));
+        temp.persist(&destination).map_err(|e| e.error)?;
+    } else {
+        temp.persist_noclobber(&destination).map_err(|e| e.error)?;
     }
-    atomic_write(&destination, &bytes)?;
+    mark_saved(file, destination, bytes);
+    file.editor_state.changes = crate::changes::Changes::default();
+    file.prepare_changes();
+    Ok(())
+}
+
+pub(crate) fn mark_saved(file: &mut LoadedFile, destination: PathBuf, bytes: bytes::Bytes) {
     file.path = destination;
     file.name = file
         .path
@@ -1281,9 +1609,6 @@ pub(crate) fn save_document_checked(
     file.content_revision += 1;
     file.source_path = None;
     file.disk = crate::linkage::DiskState::default();
-    file.editor_state.changes = crate::changes::Changes::default();
-    file.prepare_changes();
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1303,7 +1628,9 @@ mod tests {
                 { "id": 2, "path": "", "name": "second", "view": "Text", "encoding": "Utf8", "text": "inline body" }
             ]
         })).unwrap();
-        let (files, _) = session.restore_claimed().unwrap();
+        let (files, _) = session
+            .restore_claimed(&mut Vec::new(), &mut Default::default(), crate::Lang::En)
+            .unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].draft_text.as_deref(), Some("mirror body"));
         assert!(files[0].scratch_path.is_none());
@@ -1482,6 +1809,33 @@ mod tests {
     }
 
     #[test]
+    fn captured_baselines_are_shared_immutable_and_preserve_the_disk_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("version.txt");
+        let original = "original🙂\r\n".repeat(30_000);
+        std::fs::write(&source, &original).unwrap();
+        let mut app = LiteTextApp::default();
+        app.open_paths(vec![source.clone()]);
+        edit(&mut app, "edit");
+        let mut capture = Capture::new(&app.files, app.active_id);
+        assert!(capture.step(&app.files, 4));
+        let session = capture.finish();
+        let baseline = session.files[0].baseline.as_ref().unwrap();
+        assert_eq!(baseline.as_ptr(), app.files[0].saved_bytes.as_ptr());
+        save_document(&mut app.files[0], &source).unwrap();
+        assert_eq!(baseline, original.as_bytes());
+        let restored: Session =
+            serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+        let files = restored.restore();
+        assert_eq!(files[0].saved_bytes, original.as_bytes());
+        assert_eq!(files[0].draft_text.as_deref(), Some("edit"));
+        assert_eq!(
+            files[0].disk.pending,
+            Some(crate::linkage::External::Changed)
+        );
+    }
+
+    #[test]
     fn large_edits_lazy_hex_revision_save_undo_and_streamed_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("large.txt");
@@ -1541,7 +1895,7 @@ mod tests {
         let file = app.active_mut().unwrap();
         assert!(file.is_modified());
         assert!(file.bytes.is_empty());
-        assert!(file.lines.is_empty());
+        assert_eq!(file.line_count(), file.draft_text.as_ref().unwrap().split('\n').count());
         assert!(file.bytes_dirty);
         let expected = file.draft_text.clone().unwrap();
         assert_eq!(file.character_count, expected.chars().count());
@@ -1642,7 +1996,7 @@ mod tests {
         assert_eq!(files[1].draft_text.as_deref(), Some("untitled\n🙂\n"));
         assert_eq!(files[2].draft_text.as_deref(), Some(""));
         assert!(files.iter().all(LoadedFile::is_modified));
-        assert_eq!(files[0].saved_bytes, b"on disk\r\n");
+        assert_eq!(&files[0].saved_bytes[..], b"on disk\r\n");
     }
 
     #[test]
@@ -1716,6 +2070,42 @@ mod tests {
         crate::linkage::detach(&mut files[0]);
         save_document(&mut files[0], &target).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "my edits");
+    }
+
+    #[test]
+    fn unavailable_pin_survives_window_merge_and_never_masks_a_missing_edit_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pinned.txt");
+        std::fs::write(&path, "clean").unwrap();
+        let mut app = LiteTextApp::default();
+        app.open_paths(vec![path.clone()]);
+        let normal = Session::capture(&app.files, app.active_id);
+        app.active_mut().unwrap().pinned = true;
+        let pin = Session::capture(&app.files, app.active_id);
+        std::fs::remove_file(&path).unwrap();
+        let mut merged = merge([normal, pin]).unwrap();
+        let mut restored = merged.restore();
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].pinned && restored[0].disk.unavailable.is_some());
+        assert!(save_document(&mut restored[0], &path).is_err());
+        assert!(!path.exists());
+        let mut capture = Capture::new(&restored, merged.active_id);
+        assert!(capture.step(&restored, 1024));
+        let captured = capture.finish();
+        assert!(!captured.files[0].has_copy());
+        std::fs::write(&path, "returned").unwrap();
+        assert_eq!(
+            captured.restore()[0].draft_text.as_deref(),
+            Some("returned")
+        );
+        merged.files[0].mirror = Some(dir.path().join("missing-edit.txt"));
+        let mut warnings = Vec::new();
+        assert!(
+            merged
+                .restore_with_warnings(&mut warnings, crate::Lang::En)
+                .is_empty()
+        );
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]
@@ -2125,6 +2515,26 @@ mod tests {
     }
 
     #[test]
+    fn empty_drafts_with_distinct_properties_survive_window_merge() {
+        let session = |pinned, language: &str| {
+            serde_json::from_value(serde_json::json!({
+            "version":2,"active_id":1,"files":[{"id":1,"name":"Untitled 1","path":"",
+            "text":"", "view":"Text","encoding":"Utf8","pinned":pinned,"language_override":language}]
+        })).unwrap()
+        };
+        let merged = merge([
+            session(true, "text"),
+            session(true, "text"),
+            session(false, "JSON"),
+        ])
+        .unwrap();
+        let files = merged.restore();
+        assert_eq!(files.len(), 2);
+        assert!(files[0].pinned);
+        assert_eq!(files[1].language_override.as_deref(), Some("JSON"));
+    }
+
+    #[test]
     fn merge_keeps_differently_edited_inline_drafts_of_the_same_name() {
         let first: Session = serde_json::from_value(serde_json::json!({
             "version": 2,
@@ -2209,7 +2619,7 @@ mod tests {
         assert_eq!(session.version, 1);
         let mut files = session.restore();
         assert_eq!(files[0].draft_text.as_deref(), Some("edited\n"));
-        assert_eq!(files[0].saved_bytes, b"original\n");
+        assert_eq!(&files[0].saved_bytes[..], b"original\n");
         assert!(files[0].is_modified());
         assert_eq!(files[0].markdown_mode, crate::markdown::Mode::Live);
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "original\n");
@@ -2239,11 +2649,15 @@ mod tests {
                 encoding: Encoding::Utf8,
                 saved_encoding: Some(Encoding::Utf8),
                 text: None,
-                baseline: Some(baseline.clone()),
+                baseline: Some(baseline.clone().into()),
+                baseline_hash: None,
+                unverified: false,
                 raw: None,
                 line_ending: crate::line_endings::LineEnding::Lf,
                 markdown_mode: None,
                 mirror: None,
+                mirror_proof: None,
+                draft_origin: None,
             }],
         };
         let bytes = serde_json::to_vec(&session).unwrap();

@@ -1,15 +1,20 @@
-//! Workspace font selection: discover the fonts installed on the system and
-//! layer a user-chosen one over the built-in editor font.
+//! Discover installed fonts and apply per-role choices over the default faces.
 //!
-//! Discovery only reads the small `name` tables of font files (via seeks), so
-//! even multi-megabyte CJK collections are scanned cheaply. The full file is
-//! read once, when the font is actually applied.
+//! Discovery reads name, coverage and fixed-pitch metadata via seeks, so
+//! even multi-megabyte CJK collections are scanned cheaply. Only the selected
+//! face is needed for rendering a collection in the editor or preview list.
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+pub(crate) mod face;
+mod page;
+mod reading;
+pub(crate) use page::Picker;
+pub(crate) use reading::{Profile, prose};
 
 /// A user's persisted font choice. The family is what the list shows; the
 /// path and face index are what egui loads. Persisting the path (instead of
@@ -30,8 +35,9 @@ pub(crate) struct SystemFont {
     pub path: PathBuf,
     pub index: u32,
     /// The face maps the common simplified-Chinese sample characters. Used to
-    /// hide fonts that cannot render Chinese when the UI language is Chinese.
+    /// filter the installed fonts when Chinese support is requested.
     pub chinese: bool,
+    pub fixed: bool,
 }
 
 /// Background scan state: the list arrives once, off the UI thread. The Arc
@@ -189,6 +195,7 @@ pub(crate) fn scan(dirs: &[PathBuf]) -> Vec<SystemFont> {
                                 path: path.to_owned(),
                                 index,
                                 chinese: false,
+                                fixed: false,
                             },
                             offset,
                         ),
@@ -201,6 +208,12 @@ pub(crate) fn scan(dirs: &[PathBuf]) -> Vec<SystemFont> {
         .into_values()
         .map(|(mut font, offset)| {
             font.chinese = chinese_at(&font.path, offset);
+            // The post table advertises fixed pitch. Check actual advances too
+            // when the user selects a face for code and HEX.
+            font.fixed = table_range(&font.path, offset, b"post")
+                .filter(|(_, len)| *len >= 16)
+                .and_then(|(pos, _)| read_at(&font.path, pos + 12, 4))
+                .is_some_and(|bytes| bytes != [0; 4]);
             font
         })
         .collect()
@@ -572,7 +585,7 @@ fn decode_utf16be(bytes: &[u8]) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct Previews {
     cache: std::collections::HashMap<String, Option<egui::TextureHandle>>,
-    files: Vec<(PathBuf, std::sync::Arc<Vec<u8>>)>,
+    files: Vec<(PathBuf, u32, std::sync::Arc<egui::FontData>)>,
 }
 
 impl Previews {
@@ -583,17 +596,21 @@ impl Previews {
         self.files.clear();
     }
 
-    /// A few open font files at a time; big CJK collections are tens of MB.
-    fn file_bytes(&mut self, path: &Path) -> Option<std::sync::Arc<Vec<u8>>> {
-        if let Some((_, bytes)) = self.files.iter().find(|(cached, _)| cached == path) {
-            return Some(bytes.clone());
+    /// The name and sample groups on one row reuse the same face. Two rows
+    /// can refer to different indices of the very same collection.
+    fn preview_face(&mut self, path: &Path, index: u32) -> Option<std::sync::Arc<egui::FontData>> {
+        const BUDGET: usize = 32 * 1024 * 1024;
+        if let Some((_, _, data)) = self.files.iter().find(|(p, i, _)| p == path && *i == index) {
+            return Some(data.clone());
         }
-        let bytes = std::sync::Arc::new(std::fs::read(path).ok()?);
-        if self.files.len() >= 4 {
-            self.files.clear();
+        let data = std::sync::Arc::new(face::read(path, index)?);
+        if data.font.len() <= BUDGET {
+            while self.files.len() >= 4 || self.files.iter().map(|(_, _, d)| d.font.len()).sum::<usize>() + data.font.len() > BUDGET {
+                self.files.remove(0);
+            }
+            self.files.push((path.to_owned(), index, data.clone()));
         }
-        self.files.push((path.to_owned(), bytes.clone()));
-        Some(bytes)
+        Some(data)
     }
 
     /// Rasterize a sample only when the selected face contains every glyph.
@@ -611,8 +628,8 @@ impl Previews {
             return cached.clone();
         }
         let rendered = self
-            .file_bytes(path)
-            .and_then(|bytes| rasterize(text, &bytes, index));
+            .preview_face(path, index)
+            .and_then(|data| rasterize(text, &data.font, data.index));
         let handle = rendered.map(|image| {
             ctx.load_texture(
                 format!("font-preview-{key}"),
@@ -762,40 +779,22 @@ pub(crate) fn installed_bold(paths: &[impl AsRef<Path>], chinese: bool) -> Optio
             if weight < if chinese { 600 } else { 700 } || chinese && !chinese_at(path, offset) {
                 continue;
             }
-            let Ok(mut bytes) = std::fs::read(path) else {
+            let Some(mut data) = face::read(path, index) else {
                 continue;
             };
-            let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index) else {
+            let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(&data.font, data.index) else {
                 continue;
             };
             if ab_glyph::Font::glyph_id(&font, 'A').0 == 0 {
                 continue;
             }
-            // patch_cjk_line_gap handles a collection's first face. Point its
-            // header at the selected face while applying the same metric fix.
             if chinese {
-                if bytes.starts_with(b"ttcf") && bytes.len() >= 16 {
-                    let first = bytes[12..16].to_vec();
-                    bytes[12..16].copy_from_slice(&(offset as u32).to_be_bytes());
-                    crate::patch_cjk_line_gap(&mut bytes);
-                    bytes[12..16].copy_from_slice(&first);
-                } else {
-                    crate::patch_cjk_line_gap(&mut bytes);
-                }
+                crate::patch_cjk_line_gap(data.font.to_mut(), data.index);
             }
-            let mut data = egui::FontData::from_owned(bytes);
-            data.index = index;
             return Some(data);
         }
     }
     None
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Applied {
-    BuiltIn,
-    Selected,
-    Fallback,
 }
 
 /// The named Monospace family can change faces without changing FontId.
@@ -806,44 +805,149 @@ pub(crate) fn workspace_revision(ctx: &egui::Context) -> u64 {
     })
 }
 
-/// Layer the chosen font over the built-in stack and install it. Invalid or
-/// missing files still fall back; report that outcome so settings never claim
-/// a font was applied when it could not be loaded.
-pub(crate) fn apply(ctx: &egui::Context, choice: Option<&Choice>) -> Applied {
-    let mut outcome = if choice.is_some() {
-        Applied::Fallback
-    } else {
-        Applied::BuiltIn
-    };
-    let mut definitions = crate::build_font_definitions();
-    if let Some(choice) = choice
-        && let Ok(bytes) = std::fs::read(&choice.path)
-        && let Ok(font) = ab_glyph::FontVec::try_from_vec_and_index(bytes.clone(), choice.index)
-        // A face with no glyph for a plain letter would render tofu; reject
-        // it rather than silently shipping a broken stack.
-        && ab_glyph::Font::glyph_id(&font, 'A').0 != 0
+#[cfg(target_os = "macos")]
+mod pingfang;
+
+pub(crate) fn workspace_cjk() -> Option<egui::FontData> {
+    #[cfg(target_os = "macos")]
     {
-        outcome = Applied::Selected;
-        let mut data = egui::FontData::from_owned(bytes);
-        data.index = choice.index;
-        definitions
-            .font_data
-            .insert("workspace".to_owned(), std::sync::Arc::new(data));
-        if let Some(family) = definitions.families.get_mut(&egui::FontFamily::Monospace) {
-            // The document font leads; missing glyphs (CJK, symbols) still
-            // resolve through the built-in fallback chain behind it.
-            family.insert(0, "workspace".to_owned());
+        static REGULAR: face::Slot = face::Slot::new();
+        face::shared(&REGULAR, pingfang::regular)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+// Resolve the platform defaults without scanning installed font collections.
+// The workspace needs a fixed pitch face for line numbers and HEX columns.
+fn default_face(mono: bool) -> Option<egui::FontData> {
+    #[cfg(target_os = "macos")]
+    let candidates = if mono {
+        vec![
+            (PathBuf::from("/System/Library/Fonts/SFNSMono.ttf"), 0),
+            (PathBuf::from("/System/Library/Fonts/Menlo.ttc"), 0),
+        ]
+    } else {
+        vec![
+            (PathBuf::from("/System/Library/Fonts/SFNS.ttf"), 0),
+            (PathBuf::from("/System/Library/Fonts/Helvetica.ttc"), 0),
+        ]
+    };
+    #[cfg(windows)]
+    let candidates = {
+        let root = windows_fonts();
+        let names = if mono {
+            ["consola.ttf", "cour.ttf"]
+        } else {
+            ["segoeui.ttf", "arial.ttf"]
+        };
+        names.map(|name| (root.join(name), 0))
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let candidates = {
+        let mut paths = Vec::new();
+        if let Ok(output) = std::process::Command::new("/usr/bin/fc-match")
+            .args([
+                "-f",
+                "%{file}\\n%{index}",
+                if mono { "monospace" } else { "sans-serif" },
+            ])
+            .output()
+            && output.status.success()
+            && let Ok(result) = std::str::from_utf8(&output.stdout)
+            && let Some((path, index)) = result.split_once('\n')
+            && Path::new(path).is_absolute()
+        {
+            paths.push((PathBuf::from(path), index.parse().unwrap_or(0)));
+        }
+        paths.push((
+            PathBuf::from(if mono {
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+            } else {
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+            }),
+            0,
+        ));
+        paths
+    };
+    candidates.into_iter().find_map(|(path, index)| {
+        let data = face::read(&path, index)?;
+        let font = ab_glyph::FontRef::try_from_slice_and_index(&data.font, data.index).ok()?;
+        use ab_glyph::Font;
+        if font.glyph_id('A').0 == 0
+            || mono
+                && font.h_advance_unscaled(font.glyph_id('i'))
+                    != font.h_advance_unscaled(font.glyph_id('W'))
+        {
+            return None;
+        }
+        Some(data)
+    })
+}
+
+fn system_stack(definitions: &mut egui::FontDefinitions) {
+    use egui::FontFamily::{Monospace, Proportional};
+    // System CJK glyphs should precede the bundled UI fallback as well.
+    if definitions.font_data.contains_key("cjk") {
+        for family in [
+            Proportional,
+            Monospace,
+            egui::FontFamily::Name("cjktext".into()),
+        ] {
+            let stack = definitions.families.entry(family).or_default();
+            stack.retain(|name| name != "cjk");
+            stack.insert(0, "cjk".into());
         }
     }
+    static UI: face::Slot = face::Slot::new();
+    static MONO: face::Slot = face::Slot::new();
+    for (mono, key, family, slot) in [
+        (false, "system-ui", Proportional, &UI),
+        (true, "system-mono", Monospace, &MONO),
+    ] {
+        if let Some(data) = face::shared(slot, || default_face(mono)) {
+            definitions
+                .font_data
+                .insert(key.into(), std::sync::Arc::new(data));
+            definitions
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, key.into());
+        }
+    }
+}
+
+fn installed_face(choice: &Choice, fixed: bool) -> Option<egui::FontData> {
+    use ab_glyph::Font;
+    let data = face::read(&choice.path, choice.index)?;
+    let font = ab_glyph::FontRef::try_from_slice_and_index(&data.font, data.index).ok()?;
+    if font.glyph_id('A').0 == 0 {
+        return None;
+    }
+    if fixed {
+        let advance = font.h_advance_unscaled(font.glyph_id('A'));
+        if advance <= 0.0
+            || (' '..='~').any(|c| {
+                let glyph = font.glyph_id(c);
+                glyph.0 == 0 || font.h_advance_unscaled(glyph) != advance
+            })
+        {
+            return None;
+        }
+    }
+    Some(data)
+}
+
+fn install(ctx: &egui::Context, definitions: egui::FontDefinitions, missing: [bool; 3]) {
     ctx.set_fonts(definitions);
     ctx.data_mut(|data| {
         let revision =
             data.get_temp_mut_or_default::<u64>(egui::Id::new("workspace_font_revision"));
         *revision = revision.wrapping_add(1);
         data.insert_temp(egui::Id::new("cjktext_fonts"), true);
-        data.insert_temp(egui::Id::new("workspace_font_applied"), outcome);
+        data.insert_temp(egui::Id::new("reading_missing"), missing);
     });
-    outcome
 }
 
 #[cfg(test)]
@@ -1043,61 +1147,41 @@ mod tests {
     }
 
     #[test]
-    fn applying_a_choice_leads_the_monospace_stack_and_falls_back_cleanly() {
+    fn installed_prose_changes_glyph_width_and_falls_back_independently() {
         let ctx = egui::Context::default();
-        crate::setup_fonts(&ctx);
+        Profile::default().apply(&ctx);
         let measure = |ctx: &egui::Context| {
-            let mut width = 0.0;
+            let mut widths = [0.; 2];
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                width = ctx.fonts(|fonts| {
-                    fonts
-                        .layout_no_wrap(
-                            "iiii".to_owned(),
-                            egui::FontId::monospace(14.0),
-                            egui::Color32::WHITE,
-                        )
-                        .size()
-                        .x
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    widths = [prose(ui, 20.), egui::FontId::monospace(20.)].map(|font| {
+                        ui.painter()
+                            .layout_no_wrap("iiiiWW".into(), font, egui::Color32::WHITE)
+                            .size()
+                            .x
+                    });
                 });
             });
-            width
+            widths
         };
         let default = measure(&ctx);
         let path = temp_font();
-        apply(
-            &ctx,
-            Some(&Choice {
-                family: "HarmonyOS Sans".into(),
-                path: path.clone(),
-                index: 0,
-            }),
-        );
+        let mut choice = Choice {
+            family: "HarmonyOS Sans".into(),
+            path,
+            index: 0,
+        };
+        Profile::with_prose(choice.clone()).apply(&ctx);
         let custom = measure(&ctx);
-        assert!(
-            (custom - default).abs() > 0.5,
-            "the custom font must actually lead the monospace stack"
-        );
-        // A missing file falls back to the default stack without panicking.
-        apply(
-            &ctx,
-            Some(&Choice {
-                family: "Gone".into(),
-                path: path.with_extension("missing"),
-                index: 0,
-            }),
-        );
-        let fallback = measure(&ctx);
-        assert!((fallback - default).abs() < 0.01);
-        assert_eq!(
-            ctx.data(|d| d.get_temp::<Applied>(egui::Id::new("workspace_font_applied"))),
-            Some(Applied::Fallback)
-        );
-        assert_eq!(apply(&ctx, None), Applied::BuiltIn);
+        assert_ne!(custom[0], default[0]);
+        assert_eq!(custom[1], default[1]);
+        choice.path.set_extension("missing");
+        Profile::with_prose(choice).apply(&ctx);
+        assert_eq!(measure(&ctx), default);
     }
 
     #[test]
     fn apply_reports_selected_invalid_and_missing_fonts_without_losing_fallback() {
-        let ctx = egui::Context::default();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("test.ttf");
         let choice = Choice {
@@ -1105,20 +1189,39 @@ mod tests {
             path: path.clone(),
             index: 0,
         };
-        assert_eq!(apply(&ctx, Some(&choice)), Applied::Fallback);
+        assert!(installed_face(&choice, false).is_none());
         std::fs::write(&path, b"not a font").unwrap();
-        assert_eq!(apply(&ctx, Some(&choice)), Applied::Fallback);
+        assert!(installed_face(&choice, false).is_none());
         std::fs::write(&path, EMBEDDED).unwrap();
-        assert_eq!(apply(&ctx, Some(&choice)), Applied::Selected);
+        assert!(installed_face(&choice, false).is_some());
         let invalid_index = Choice {
             index: u32::MAX,
             ..choice
         };
-        assert_eq!(apply(&ctx, Some(&invalid_index)), Applied::Fallback);
-        assert_eq!(apply(&ctx, None), Applied::BuiltIn);
+        assert!(installed_face(&invalid_index, false).is_none());
+    }
+
+    #[test]
+    fn platform_default_is_distinct_from_the_bundled_stack() {
+        let mut defs = crate::build_font_definitions();
+        system_stack(&mut defs);
+        #[cfg(any(target_os = "macos", windows))]
+        assert!(defs.font_data.contains_key("system-mono"));
+        if defs.font_data.contains_key("system-mono") {
+            let stack = &defs.families[&egui::FontFamily::Monospace];
+            assert_eq!(stack[0], "system-mono");
+            assert!(stack.iter().any(|n| n == "Hack"));
+            let face = &defs.font_data["system-mono"];
+            let font = ab_glyph::FontRef::try_from_slice_and_index(&face.font, face.index).unwrap();
+            use ab_glyph::Font;
+            assert_eq!(
+                font.h_advance_unscaled(font.glyph_id('i')),
+                font.h_advance_unscaled(font.glyph_id('W'))
+            );
+        }
         assert_eq!(
-            ctx.data(|d| d.get_temp::<Applied>(egui::Id::new("workspace_font_applied"))),
-            Some(Applied::BuiltIn)
+            defs.families[&egui::FontFamily::Name("brand".into())][0],
+            "harmonyos-medium"
         );
     }
 }

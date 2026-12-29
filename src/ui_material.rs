@@ -80,9 +80,10 @@ pub(crate) fn navigation(
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let color = accent(pal);
-    if response.hovered() || response.has_focus() {
+    let hover = crate::ui_motion::hover(ui, &response);
+    if hover > 0. {
         ui.painter()
-            .rect_filled(rect, 7, opaque_tint(pal.bg_window, color, 0.07));
+            .rect_filled(rect, 7, opaque_tint(pal.bg_window, color, 0.07 * hover));
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -215,8 +216,9 @@ pub(crate) fn scroll_boundary(
 /// Shared accessible header action. Icons keep the same hit area on every page.
 fn header_action(ui: &mut egui::Ui, pal: &Palette, label: &str, back: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 7, pal.bg_elevated);
+    let hover = crate::ui_motion::hover(ui, &response);
+    if hover > 0. {
+        ui.painter().rect_filled(rect, 7, pal.bg_elevated.gamma_multiply(hover));
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -348,8 +350,9 @@ pub(crate) fn settings_header(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-            if response.hovered() || response.has_focus() {
-                ui.painter().rect_filled(rect, 7, pal.bg_elevated);
+            let hover = crate::ui_motion::hover(ui, &response);
+            if hover > 0. {
+                ui.painter().rect_filled(rect, 7, pal.bg_elevated.gamma_multiply(hover));
             }
             if response.has_focus() {
                 ui.painter().rect_stroke(

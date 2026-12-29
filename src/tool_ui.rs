@@ -356,7 +356,7 @@ pub(crate) fn style(ui: &mut Ui, pal: &Palette) {
 
 pub(crate) fn hover(ui: &Ui, response: &Response) -> f32 {
     let active = response.hovered() || response.has_focus();
-    let duration = ui.style().animation_time.min(0.12);
+    let duration = crate::ui_motion::duration(ui, 0.12);
     if duration <= 0. {
         return u8::from(active) as f32;
     }
@@ -642,7 +642,7 @@ impl<'a> Panel<'a> {
             .title_bar(false)
             .collapsible(false)
             .frame(frame)
-            .fade_in(ctx.style().animation_time > 0.)
+            .fade_in(crate::ui_motion::enabled(ctx) && ctx.style().animation_time > 0.)
             .show(ctx, |ui| {
                 style(ui, pal);
                 let available = ui.available_size();

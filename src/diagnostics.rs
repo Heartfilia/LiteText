@@ -460,10 +460,7 @@ impl LiteTextApp {
         if crate::perf::enabled() {
             let document = self.active().map(|file| crate::perf::DocumentInfo {
                 bytes: file.byte_len(),
-                lines: file
-                    .draft_text
-                    .as_ref()
-                    .map_or(file.lines.len(), |text| text.lines().count()),
+                lines: file.line_count(),
                 view: match file.view {
                     crate::ViewMode::Text => "Text".to_owned(),
                     crate::ViewMode::Hex => "Hex".to_owned(),

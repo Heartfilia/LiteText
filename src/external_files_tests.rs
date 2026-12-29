@@ -73,7 +73,7 @@ fn clean_kept_and_missing_text_is_recoverable_without_accepting_external_baselin
             .unwrap()
             .restore();
         assert_eq!(restored[0].draft_text.as_deref(), Some("original"));
-        assert_eq!(restored[0].saved_bytes, b"original");
+        assert_eq!(&restored[0].saved_bytes[..], b"original");
         assert_eq!(restored[0].path, app.active().unwrap().path);
         assert!(restored[0].disk.retained);
         let second = crate::recovery::Session::capture(&restored, Some(restored[0].id)).restore();
@@ -107,14 +107,14 @@ fn binary_conflict_bytes_survive_repeated_session_capture_and_restore() {
             .unwrap()
             .restore();
         assert!(first[0].is_binary && first[0].disk.retained);
-        assert_eq!(first[0].bytes, bytes);
+        assert_eq!(&first[0].bytes[..], bytes);
         assert_eq!(first[0].path, app.active().unwrap().path);
         // Exercise both production incremental capture and the synchronous
         // snapshot used on exit. Neither may turn raw data into a path-only tab.
         let mut capture = crate::recovery::Capture::new(&first, Some(first[0].id));
         while !capture.step(&first, 1024) {}
         let second = capture.finish().restore();
-        assert_eq!(second[0].bytes, bytes);
+        assert_eq!(&second[0].bytes[..], bytes);
         let mut restored_app = LiteTextApp {
             recovery_path_override: Some(dir.path().join("session.json")),
             ..Default::default()
@@ -126,7 +126,7 @@ fn binary_conflict_bytes_survive_repeated_session_capture_and_restore() {
             .unwrap()
             .unwrap()
             .restore();
-        assert_eq!(third[0].bytes, bytes);
+        assert_eq!(&third[0].bytes[..], bytes);
         assert!(third[0].disk.retained);
     }
 }

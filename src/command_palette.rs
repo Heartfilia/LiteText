@@ -87,12 +87,17 @@ impl LiteTextApp {
             "open file 打开",
             Command::Open,
         );
-        push(&l("保存", "Save"), "save 保存", Command::Save);
+        if self
+            .active()
+            .is_none_or(|file| file.disk.unavailable.is_none())
+        {
+            push(&l("保存", "Save"), "save 保存", Command::Save);
+        }
         if self.can_save_all() {
             push(&l("全部保存", "Save all"), "save all 全部保存 保存全部", Command::SaveAll);
         }
         push(&l("文件夹搜索", "Find in folder"), "folder directory find in files search 文件夹搜索 目录查找", Command::FolderSearch);
-        if let Some(file) = self.active() {
+        if let Some(file) = self.active().filter(|file| file.disk.unavailable.is_none()) {
             push(&l("另存为…", "Save As…"), "save as 另存为", Command::SaveAs);
             if file.view == crate::ViewMode::Text && file.draft_text.is_some() {
                 push(
@@ -160,8 +165,8 @@ impl LiteTextApp {
             Command::Settings,
         );
         push(
-            &l("快捷键设置", "Keyboard shortcuts"),
-            "shortcuts 快捷键",
+            crate::tr(if zh { Lang::ZhCn } else { Lang::En }).controls,
+            "操控设置 快捷键设置 关闭标签方式 滚动手感 滚动速度 界面动效 controls keyboard shortcuts close tabs scrolling scroll speed interface motion",
             Command::Shortcuts,
         );
         push(
@@ -651,7 +656,7 @@ impl LiteTextApp {
             Command::ReopenClosed => l("恢复最近关闭的标签", "Reopen closed tab"),
             Command::ExportHtml => l("Markdown导出HTML", "Export Markdown as HTML"),
             Command::Settings => l("系统设置", "Settings"),
-            Command::Shortcuts => l("快捷键设置", "Keyboard shortcuts"),
+            Command::Shortcuts => crate::tr(if zh { Lang::ZhCn } else { Lang::En }).controls.into(),
             Command::Themes => l("主题设置", "Theme settings"),
             Command::Fonts => l("字体设置", "Font settings"),
             Command::Diagnostics => l("诊断", "Diagnostics"),
@@ -847,6 +852,25 @@ mod tests {
         let mut app = LiteTextApp::default();
         app.new_document();
         app
+    }
+
+    #[test]
+    fn controls_are_searchable_by_previous_name_and_moved_settings() {
+        let mut app = app();
+        for lang in Lang::ALL {
+            let zh = lang == Lang::ZhCn;
+            for query in [
+                "操控设置", "快捷键设置", "滚动手感", "滚动速度", "界面动效",
+                "Controls", "Keyboard shortcuts", "Scroll speed", "Interface motion",
+            ] {
+                app.command_palette.query = query.into();
+                let command = app.filtered_commands(zh).into_iter()
+                    .find(|cmd| matches!(cmd, Command::Shortcuts)).unwrap();
+                assert_eq!(app.command_entry_label(&command, zh), tr(lang).controls);
+            }
+        }
+        app.run_palette_command(&egui::Context::default(), Command::Shortcuts);
+        assert!(app.show_settings && app.shortcuts_page);
     }
 
     #[test]

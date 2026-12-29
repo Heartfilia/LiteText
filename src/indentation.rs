@@ -15,7 +15,11 @@ pub(crate) fn handle_tab(file: &mut LoadedFile, ctx: &egui::Context, mode: TabMo
     if !ctx.memory(|memory| memory.has_focus(id)) || file.editor_state.composing {
         return;
     }
-    if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))) {
+    // Resolving a selection can visit the entire buffer. Only do it for an
+    // actual indentation command, never for a repaint, scroll or IME event.
+    if !ctx.input(|i| {
+        i.key_pressed(egui::Key::Tab) && !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
+    }) {
         return;
     }
     let Some(text) = file.draft_text.as_deref() else {
@@ -80,10 +84,13 @@ pub(crate) fn handle_tab(file: &mut LoadedFile, ctx: &egui::Context, mode: TabMo
     }
 }
 
-/// Inherit only whitespace before the replacement start, not text after the caret.
-pub(crate) fn inherited(text: &str, character: usize) -> &str {
-    let byte = crate::text_tools::byte_at(text, character);
-    let start = text[..byte].rfind('\n').map_or(0, |at| at + 1);
-    let prefix = &text[start..byte];
-    &prefix[..prefix.len() - prefix.trim_start_matches([' ', '\t']).len()]
+/// Only ASCII spaces and tabs can be inherited, so their byte and character
+/// counts are identical, even if the rest of this line contains Unicode.
+pub(crate) fn inherited(line: &str, column: usize) -> &str {
+    let len = line
+        .bytes()
+        .take(column)
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    &line[..len]
 }

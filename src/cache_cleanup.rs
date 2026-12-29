@@ -24,7 +24,7 @@ fn edit_name(name:&str)->bool{
     hash.len()==16 && hash.bytes().all(|c|c.is_ascii_hexdigit())
 }
 fn namespace(name:&str)->bool{name.starts_with("window-")||name.starts_with("process-")}
-fn references(app:&Path)->Result<HashSet<PathBuf>,String>{
+fn references(app:&Path, committed:Option<&Path>)->Result<HashSet<PathBuf>,String>{
     no_links(app)?;
     let mut sessions=vec![app.join("recovery/session.json")];
     let windows=app.join("windows");no_links(&windows)?;
@@ -34,8 +34,35 @@ fn references(app:&Path)->Result<HashSet<PathBuf>,String>{
         if entry.file_type().map_err(|e|e.to_string())?.is_dir(){sessions.push(entry.path().join("recovery/session.json"));}
     }}
     let mut refs=HashSet::new();
+    for path in sessions.clone() {
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        no_links(parent)?;
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.to_string()),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "update-session.json"
+                || (name.starts_with("unresolved-") && name.ends_with(".json"))
+            {
+                sessions.push(entry.path());
+            }
+        }
+    }
     for path in sessions{
+        // Migration already checks all live document paths in the snapshot it
+        // just published. Avoid decoding that potentially large snapshot twice.
+        if Some(path.as_path()) == committed { continue; }
         no_links(&path)?;
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || m.len()>64*1024*1024) {
+            return Err("Unexpected or oversized session; retained".into());
+        }
         let data=match fs::read(&path){Ok(d)=>d,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>continue,Err(e)=>return Err(e.to_string())};
         if data.len()>64*1024*1024{return Err("Session too large to verify; retained".into());}
         let v:serde_json::Value=serde_json::from_slice(&data).map_err(|_|format!("损坏的会话，已保留全部项目 / Malformed session: {}",path.display()))?;
@@ -54,7 +81,7 @@ fn references(app:&Path)->Result<HashSet<PathBuf>,String>{
         fn collect(v:&serde_json::Value,out:&mut HashSet<PathBuf>)->Result<(),String>{
             match v{
                 serde_json::Value::Object(m)=>for(k,v)in m{
-                    if matches!(k.as_str(),"mirror"|"path") && !v.is_null(){
+                    if matches!(k.as_str(),"mirror"|"path"|"source_path") && !v.is_null(){
                         let s=v.as_str().ok_or("Invalid session path")?;
                         if !s.is_empty(){let p=PathBuf::from(s);if !p.is_absolute(){return Err("Relative session path; retained".into());}out.insert(crate::linkage::resolved(&p));}
                     }
@@ -65,10 +92,8 @@ fn references(app:&Path)->Result<HashSet<PathBuf>,String>{
         collect(&v,&mut refs)?;
     }Ok(refs)
 }
-struct Guard { _registry:fs::File,_root:fs::File,_claims:Vec<fs::File> }
-fn guard(root:&Path,app:&Path)->Result<Guard,String>{
-    no_links(root)?;no_links(app)?;
-    let me=crate::new_window::window_key();
+fn single_window(app:&Path, me:Option<&str>)->Result<fs::File,String>{
+    no_links(app)?;
     no_links(&app.join("windows.lock"))?;
     // Cleanup is optional: unlike startup it must never wait indefinitely for
     // window membership. Report contention so the page can re-enable actions.
@@ -80,9 +105,41 @@ fn guard(root:&Path,app:&Path)->Result<Guard,String>{
     if windows.is_dir(){for entry in fs::read_dir(&windows).map_err(|e|e.to_string())?{
         let entry=entry.map_err(|e|e.to_string())?;no_links(&entry.path())?;no_links(&entry.path().join("window.lock"))?;
     }}
-    if crate::new_window::live_windows(app).map_err(|e|e.to_string())?.iter().any(|id|Some(id)!=me.as_ref()){
+    if crate::new_window::live_windows(app).map_err(|e|e.to_string())?.iter().any(|id| Some(id.as_str()) != me){
         return Err("请先关闭其他 LiteText 窗口 / Close other LiteText windows first".into());
     }
+    Ok(registry)
+}
+
+/// Keep membership stable until migration finishes. Other windows' snapshots,
+/// update handoffs and retained recovery records may still need the old paths.
+pub(crate) fn migration_guard(committed: &Path) -> Option<(fs::File, HashSet<PathBuf>)> {
+    if !committed.ends_with("recovery/session.json")
+        || !fs::symlink_metadata(committed).ok()?.is_file()
+    {
+        return None;
+    }
+    let directory = committed.parent()?.parent()?;
+    let (app, window) = match directory.parent().filter(|p| p.ends_with("windows")) {
+        Some(windows) => (windows.parent()?, Some(directory.file_name()?.to_str()?)),
+        None => (directory, None),
+    };
+    // Tests have their own temporary application root and no global runtime.
+    #[cfg(not(test))]
+    if app != app_root().ok()? || window != crate::new_window::window_key().as_deref() {
+        return None;
+    }
+    let base = fs::canonicalize(app).ok()?;
+    let session = base.join(committed.strip_prefix(app).ok()?);
+    let registry = single_window(&base, window).ok()?;
+    let refs = references(&base, Some(&session)).ok()?;
+    Some((registry, refs))
+}
+
+struct Guard { _registry:fs::File,_root:fs::File,_claims:Vec<fs::File> }
+fn guard(root:&Path,app:&Path)->Result<Guard,String>{
+    no_links(root)?;
+    let registry=single_window(app,crate::new_window::window_key().as_deref())?;
     no_links(&root.join(".litetext-scratch.lock"))?;
     no_links(&root.join(".litetext-claims.lock"))?;
     no_links(&root.join("edits/.namespace-cleanup.lock"))?;
@@ -94,7 +151,7 @@ fn guard(root:&Path,app:&Path)->Result<Guard,String>{
     Ok(Guard{_registry:registry,_root:root_lock,_claims:claims})
 }
 fn scan(root:&Path,app:&Path,protected:&[PathBuf])->Result<Vec<Candidate>,String>{
-    let mut refs=references(app)?;refs.extend(protected.iter().map(|p|crate::linkage::resolved(p)));
+    let mut refs=references(app,None)?;refs.extend(protected.iter().map(|p|crate::linkage::resolved(p)));
     let mut dirs=vec![root.to_path_buf()];let edits=root.join("edits");
     if edits.is_dir(){dirs.push(edits.clone());for e in fs::read_dir(&edits).map_err(|e|e.to_string())?{
         let e=e.map_err(|e|e.to_string())?;

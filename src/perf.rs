@@ -6,6 +6,9 @@ use std::time::Duration;
 
 const MAX_SAMPLES: usize = 240;
 
+#[cfg(test)]
+mod resources;
+
 // Sampling lives on the UI thread only. Thread-local storage keeps parallel
 // tests independent and avoids locking on every frame.
 thread_local! {
@@ -237,6 +240,186 @@ mod tests {
         let lines = file.editor_state.large.line_count();
         assert_eq!(lines as u64, bytes / 256 + 1);
         eprintln!("loaded {bytes} bytes, {lines} lines in {elapsed:?}");
+    }
+
+    // Time only the session worker and installation of the result. Each tab
+    // is a distinct, clean 1 MiB UTF-8 log. No application window is opened.
+    #[test]
+    #[ignore = "synthetic startup restore; run in an isolated HOME"]
+    fn benchmark_session_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let mut row = "中文🙂 INFO ".to_owned();
+        row.push_str(&"x".repeat(254 - row.len()));
+        row.push_str("\r\n");
+        let body = row.repeat(4096);
+        let mut records = Vec::new();
+        for count in [0, 10, 50] {
+            for id in records.len() + 1..=count {
+                let name = format!("test-{id}.log");
+                let source = dir.path().join(&name);
+                std::fs::write(&source, &body).unwrap();
+                records.push(serde_json::json!({"id": id, "path": source, "name": name,
+                    "view": "Text", "encoding": "Utf8"}));
+            }
+            let active = (count > 0).then_some(count as u64);
+            let session = serde_json::json!({"version": 2, "active_id": active, "files": records});
+            std::fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
+            let mut app = crate::LiteTextApp {
+                recovery_path_override: Some(path.clone()),
+                scratch_dir: Some(dir.path().join("drafts")),
+                ..Default::default()
+            };
+            let start = std::time::Instant::now();
+            app.start_restore(path.clone(), None);
+            app.finish_restore();
+            eprintln!("restore {count} tabs: {:?}", start.elapsed());
+            assert!(app.io_error.is_none(), "{:?}", app.io_error);
+            assert_eq!(app.files.iter().filter(|f| !f.is_untitled()).count(), count);
+            if count > 0 {
+                assert_eq!(app.active_id, active);
+                for file in &app.files {
+                    assert_eq!(file.draft_text.as_ref(), Some(&body));
+                    assert!(!file.is_modified());
+                    assert_eq!(file.editor_state.large.active, Some(file.id) == active);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual offscreen editing latency in an indexed 32 MiB log"]
+    fn benchmark_middle_input() {
+        use crate::{DARK, Lang, background_io, workspace_theme};
+        use eframe::egui;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("middle.log");
+        let mut row = "    中文🙂 INFO ".to_owned();
+        row.push_str(&"x".repeat(254 - row.len()));
+        row.push_str("\r\n");
+        let rows = 131_072;
+        std::fs::write(&path, row.repeat(rows)).unwrap();
+        let mut file =
+            background_io::load_with_encoding(&path, &false.into(), &0.into(), &0.into(), None)
+                .unwrap();
+        file.draft_text.as_mut().unwrap().reserve(1024);
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let at = row.chars().count() * (rows / 2) + 4;
+        file.editor_state.pending_selection = Some(at..at);
+        file.editor_state.tools.wrap = false;
+        let draw = |file: &mut crate::LoadedFile, events| {
+            let start = Instant::now();
+            workspace_theme::configure(file, &Default::default(), true);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1080.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::draft_editor(ui, file, &DARK, true, Lang::En);
+                    });
+                },
+            );
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            start.elapsed()
+        };
+        for _ in 0..3 {
+            draw(&mut file, vec![]);
+        }
+        let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for _ in 0..5 {
+            times[0].push(draw(&mut file, vec![egui::Event::Text("中".into())]));
+            times[1].push(draw(&mut file, vec![]));
+        }
+        for _ in 0..5 {
+            times[2].push(draw(
+                &mut file,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+            ));
+            times[3].push(draw(&mut file, vec![]));
+        }
+        let expected = format!(
+            "{}    {}{}{}{}",
+            row.repeat(rows / 2),
+            "中".repeat(5),
+            "\r\n    ".repeat(5),
+            &row[4..],
+            row.repeat(rows / 2 - 1)
+        );
+        assert!(file.draft_text.as_deref() == Some(&expected));
+        assert_eq!(file.editor_state.large.line_count(), rows + 6);
+        for (label, mut samples) in ["type", "after-type", "enter", "after-enter"]
+            .into_iter()
+            .zip(times)
+        {
+            samples.sort();
+            eprintln!(
+                "32 MiB {label}: median {:?}, max {:?}",
+                samples[2], samples[4]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual bulk paste into the middle of an indexed log"]
+    fn benchmark_middle_paste() {
+        use eframe::egui;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paste.log");
+        let row = "中🙂 abc\r\n";
+        let half = row.repeat(700_000);
+        std::fs::write(&path, half.repeat(2)).unwrap();
+        let mut file = crate::background_io::load_with_encoding(
+            &path,
+            &false.into(),
+            &0.into(),
+            &0.into(),
+            None,
+        )
+        .unwrap();
+        let at = half.chars().count();
+        file.editor_state.pending_selection = Some(at..at);
+        let paste = "行🙂\n".repeat(524_288);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Paste(paste.clone())],
+                ..Default::default()
+            },
+            |ctx| {
+                let start = std::time::Instant::now();
+                assert!(crate::text_tools::ordered_paste(&mut file, ctx, true).is_none());
+                eprintln!(
+                    "paste {} bytes into {} bytes: {:?}",
+                    paste.len(),
+                    half.len() * 2,
+                    start.elapsed()
+                );
+            },
+        );
+        let body = file.draft_text.as_deref().unwrap();
+        assert!(body.starts_with(&half) && body.ends_with(&half));
+        assert!(body[half.len()..body.len() - half.len()] == paste);
+        assert_eq!(file.editor_state.large.line_count(), 1_400_001 + 524_288);
+        assert_eq!(
+            file.editor_state.large.line_byte_start(700_000 + 524_288),
+            half.len() + paste.len()
+        );
+        assert!(file.is_modified());
     }
 
     #[test]

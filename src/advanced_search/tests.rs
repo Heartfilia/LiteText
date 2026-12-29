@@ -78,7 +78,7 @@ fn undo(ctx: &egui::Context, app: &mut LiteTextApp) {
 #[test]
 fn replacement_preview_expands_groups_without_edit_and_revalidates_at_confirmation() {
     let ctx = egui::Context::default();
-    for mode in ["apply", "stale", "lock", "cancel"] {
+    for mode in ["apply", "stale", "lock", "cancel", "close"] {
         let mut app = LiteTextApp::default();
         draft(&mut app, "a\n猫12\n猫34");
         let mut state = State::default();
@@ -104,6 +104,13 @@ fn replacement_preview_expands_groups_without_edit_and_revalidates_at_confirmati
             Some("a\n猫12\n猫34")
         );
         match mode {
+            "close" => {
+                app.advanced_search = state;
+                app.close_tab(app.active_id.unwrap());
+                assert!(app.advanced_search.preview.is_none());
+                assert!(app.advanced_search.docs.is_empty());
+                continue;
+            }
             "cancel" => {
                 state.reset();
                 assert!(state.preview.is_none());

@@ -167,16 +167,10 @@ impl LiteTextApp {
         }
         let response = response.on_hover_ui(|ui| self.tab_hover_ui(ui, id));
         let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
-        let fill = if active {
-            pal.bg_window
-        } else if response.hovered() {
-            pal.bg_inset
-        } else {
-            pal.bg_elevated
-        };
-        painter.rect_filled(rect, 6.0, fill);
+        let (face, fill) = crate::ui_motion::tab(ui, &response, active, pal, false, rect.left() - ui.max_rect().left());
+        painter.rect_filled(face, 6.0, fill);
         painter.rect_stroke(
-            rect,
+            face,
             6.0,
             egui::Stroke::new(1.0_f32, pal.text_faint.gamma_multiply(0.2)),
             egui::StrokeKind::Inside,

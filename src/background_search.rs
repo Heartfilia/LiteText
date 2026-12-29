@@ -50,6 +50,7 @@ pub(crate) fn start(file: &mut crate::LoadedFile, ctx: &egui::Context, action: u
     file.editor_state
         .tools
         .invalidate_search_if_changed((file.content_revision, file.editor_state.large.revision));
+    file.editor_state.tools.search_error = None;
     let _timing = crate::timing::phase("search.snapshot");
     let source = file.draft_text.clone().unwrap();
     let tools = &file.editor_state.tools;
@@ -97,52 +98,25 @@ pub(crate) fn start(file: &mut crate::LoadedFile, ctx: &egui::Context, action: u
                 return Ok(Output::Count(count));
             }
             if action == 4 || action == 3 {
-                let mut edits = Vec::new();
-                if action == 3 {
-                    if let Some(range) = current
-                        && matcher
-                            .find_at(&source, range.start)
-                            .is_some_and(|found| found.range() == range)
-                    {
-                        let value = worker.replacement_for(&source, &range);
-                        edits.push((range, value));
-                    }
-                } else {
-                    for captures in matcher.captures_iter(&source) {
-                        if cancelled.load(Ordering::Relaxed) {
-                            return Ok(Output::Empty);
-                        }
-                        let range = captures.get(0).unwrap().range();
-                        let value = if worker.regex {
-                            let mut value = String::new();
-                            captures.expand(&worker.replacement, &mut value);
-                            value
-                        } else {
-                            worker.replacement.clone()
-                        };
-                        edits.push((range, value));
-                    }
+                if action == 3 && current.is_none() {
+                    return Ok(Output::Empty);
                 }
-                let Some(first) = edits.first() else {
+                let single = current.as_ref().filter(|_| action == 3);
+                let Some(replacements::Plan {
+                    range,
+                    inserted,
+                    edits,
+                }) = replacements::plan(&worker, &source, single, || {
+                    cancelled.load(Ordering::Relaxed)
+                })?
+                else {
                     return Ok(Output::Empty);
                 };
                 let advance = if action == 3 {
-                    worker.find_one_after_edit(&source, &first.0, &first.1)
+                    worker.find_one_after_edit(&source, &range, &inserted)
                 } else {
                     None
                 };
-                let range = first.0.start..edits.last().unwrap().0.end;
-                let mut inserted = String::new();
-                let mut at = range.start;
-                for (edit, value) in &edits {
-                    if cancelled.load(Ordering::Relaxed) {
-                        return Ok(Output::Empty);
-                    }
-                    inserted.push_str(&source[at..edit.start]);
-                    inserted.push_str(value);
-                    at = edit.end;
-                }
-                inserted.push_str(&source[at..range.end]);
                 let cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(
                     source[..range.start].chars().count()
                         + if action == 3 {
@@ -151,17 +125,17 @@ pub(crate) fn start(file: &mut crate::LoadedFile, ctx: &egui::Context, action: u
                             0
                         },
                 ));
-                let prepared = crate::large_editor::prepare_replacement(
-                    &source, range, inserted, cursor, encoding,
-                );
-                return Ok(Output::Replace(
-                    edits
-                        .into_iter()
-                        .map(|(range, value)| (range, value.len()))
-                        .collect(),
-                    Box::new(prepared),
-                    advance,
-                ));
+                let Some(prepared) = crate::large_editor::prepare_replacement_checked(
+                    &source,
+                    range,
+                    inserted,
+                    cursor,
+                    encoding,
+                    || cancelled.load(Ordering::Relaxed),
+                ) else {
+                    return Ok(Output::Empty);
+                };
+                return Ok(Output::Replace(edits, Box::new(prepared), advance));
             }
             let found = worker.find_one(
                 &source,
@@ -233,7 +207,9 @@ impl crate::LiteTextApp {
                             file.editor_state.tools.search_error = None;
                         }
                         Ok(Output::Replace(edits, prepared, advance)) => {
-                            if file.editor_state.read_only { return; }
+                            if file.editor_state.read_only {
+                                return;
+                            }
                             if !file.editor_state.large.active {
                                 file.activate_large(ctx);
                             }
@@ -244,8 +220,7 @@ impl crate::LiteTextApp {
                                 .large
                                 .commit_prepared(file.draft_text.as_mut().unwrap(), *prepared);
                             file.character_count = file.editor_state.large.characters;
-                            file.bytes.clear();
-                            file.lines.clear();
+                            file.bytes = Default::default();
                             file.bytes_dirty = true;
                             file.editor_state.selection = None;
                             file.editor_state.cursor = file.editor_state.large.tool_cursor();
@@ -269,8 +244,9 @@ impl crate::LiteTextApp {
                                 self.focus_editor = Some(file.id);
                                 file.editor_state.focus_requested = true;
                                 ctx.memory_mut(|memory| {
-                                    memory
-                                        .request_focus(egui::Id::new("large_editor").with(file.editor_key()))
+                                    memory.request_focus(
+                                        egui::Id::new("large_editor").with(file.editor_key()),
+                                    )
                                 });
                             }
                         }
@@ -345,6 +321,33 @@ mod tests {
         tools.regex = true;
         tools.replacement = "value$1".into();
         app
+    }
+
+    #[test]
+    fn oversized_capture_expansion_is_refused_before_mutation_in_both_editors() {
+        for size in [128 * 1024, 512 * 1024] {
+            let ctx = egui::Context::default();
+            let mut app = app();
+            let file = app.active_mut().unwrap();
+            let text = "x".repeat(size);
+            file.draft_text = Some(text.clone());
+            file.sync_draft();
+            let revision = file.content_revision;
+            file.editor_state.tools.query = "(x+)".into();
+            file.editor_state.tools.replacement = "$1".repeat(1025);
+            search_action(file, &ctx, 4);
+            drain(&mut app, &ctx);
+            let file = app.active_mut().unwrap();
+            assert!(file.editor_state.tools.search_error.is_some());
+            assert!(file.draft_text.as_ref() == Some(&text));
+            assert_eq!(file.content_revision, revision);
+            file.editor_state.tools.replacement = "ok".into();
+            search_action(file, &ctx, 4);
+            drain(&mut app, &ctx);
+            let file = app.active().unwrap();
+            assert!(file.editor_state.tools.search_error.is_none());
+            assert!(file.draft_text.as_deref() == Some("ok"));
+        }
     }
 
     #[test]

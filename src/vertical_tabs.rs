@@ -216,17 +216,8 @@ impl LiteTextApp {
         }
         let response = response.on_hover_ui(|ui| self.tab_hover_ui(ui, id));
         let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
-        painter.rect_filled(
-            rect,
-            5.0,
-            if active {
-                pal.bg_window
-            } else if response.hovered() {
-                pal.bg_elevated
-            } else {
-                pal.bg_panel
-            },
-        );
+        let (face, fill) = crate::ui_motion::tab(ui, &response, active, pal, true, rect.top() - ui.max_rect().top());
+        painter.rect_filled(face, 5.0, fill);
         if dirty {
             painter.rect_filled(
                 rect,

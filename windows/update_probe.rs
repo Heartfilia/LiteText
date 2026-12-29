@@ -44,6 +44,7 @@ fn main() -> io::Result<()> {
             let ack = args.next().unwrap();
             assert_eq!(args.next().unwrap(), "--litetext-window");
             assert_eq!(args.next().unwrap(), "smoke");
+            assert_eq!(args.next().unwrap(), "--litetext-local-receipt");
             fs::write("candidate", env!("PROBE_VERSION"))?;
             if env::var_os("PROBE_FAIL").is_some() {
                 return Err(io::Error::other("simulated failure before first frame"));
@@ -51,7 +52,7 @@ fn main() -> io::Result<()> {
             fs::write(ack, env!("PROBE_VERSION"))?;
             // Like the actual editor, stay alive until the helper commits.
             for _ in 0..500 {
-                if fs::read_to_string("status").is_ok_and(|s| s.contains("Updated to")) {
+                if fs::read_to_string("startup-result").is_ok_and(|s| s.contains("Updated to")) {
                     return fs::write("confirmed", env!("PROBE_VERSION"));
                 }
                 thread::sleep(Duration::from_millis(20));

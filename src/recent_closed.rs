@@ -38,8 +38,10 @@ impl DiskView {
     pub(crate) fn capture(file: &LoadedFile) -> Self {
         let editor = &file.editor_state;
         Self {
-            encoding: (!file.is_binary && file.encoding != recovery::Encoding::Lossy)
-                .then_some(file.encoding),
+            encoding: (!file.is_binary
+                && file.encoding != recovery::Encoding::Lossy
+                && (file.disk.unavailable.is_none() || file.encoding.is_legacy()))
+            .then_some(file.encoding),
             view: file.view,
             language: file.language_override.clone(),
             markdown_mode: file.markdown_mode,
@@ -92,7 +94,8 @@ fn memory_cost(file: &LoadedFile) -> usize {
 impl LiteTextApp {
     pub(crate) fn remember_closed(&mut self, file: &LoadedFile) {
         // Inactive tabs restored at startup may not have an editor index yet.
-        if file.editor_state.large.active
+        if file.disk.unavailable.is_some()
+            || file.editor_state.large.active
             || (file.is_binary && file.bytes.len() >= large_editor::THRESHOLD)
             || file
                 .draft_text
@@ -128,7 +131,6 @@ impl LiteTextApp {
             name: file.name.clone(),
             bytes: file.bytes.clone(),
             is_binary: file.is_binary,
-            lines: Vec::new(),
             view: file.view,
             language_override: file.language_override.clone(),
             draft_text: file.draft_text.clone(),
@@ -147,6 +149,7 @@ impl LiteTextApp {
             markdown_mode: file.markdown_mode,
             markdown: Default::default(),
             scratch_path: None,
+            mirror_proof: None,
             saved_generation: file.saved_generation,
         };
         self.push_closed(Entry::Snapshot(Box::new(snapshot)), cost);

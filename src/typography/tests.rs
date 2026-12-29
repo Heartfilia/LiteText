@@ -2,6 +2,55 @@ use super::*;
 use egui::{CentralPanel, Pos2, Rect, vec2};
 
 #[test]
+fn line_spacing_respects_native_height_and_keeps_wrapping_and_cursor_columns() {
+    use LineSpacing::*;
+    for scale in [1., 1.25, 2.] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        crate::setup_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let font = FontId::monospace(14.);
+                let native = ui.fonts(|f| f.row_height(&font));
+                for tracking in Spacing::ALL {
+                    let mut before = None;
+                    for (mode, ratio) in [
+                        (Normal, 1.4),
+                        (Compact, 1.2),
+                        (Comfortable, 1.6),
+                        (Wide, 1.8),
+                    ] {
+                        mode.publish(ctx);
+                        let metrics = tracking.metrics(ui, &font);
+                        let ppp = ui.pixels_per_point();
+                        assert_eq!(
+                            metrics.height,
+                            (native.max(14. * ratio) * ppp).round() / ppp
+                        );
+                        let text = "A12 订单状态：已发货\n\n  abc 123\n";
+                        let mut job =
+                            LayoutJob::simple(text.into(), font.clone(), Color32::WHITE, 67.);
+                        metrics.apply(&mut job);
+                        let galley = ui.painter().layout_job(job);
+                        let columns: Vec<_> = (0..=text.chars().count())
+                            .map(|index| {
+                                let rect = galley.pos_from_ccursor(egui::text::CCursor::new(index));
+                                assert!((rect.height() - metrics.height).abs() < 0.1);
+                                (rect.left(), (rect.top() / metrics.height).round())
+                            })
+                            .collect();
+                        if let Some(reference) = &before {
+                            assert_eq!(reference, &columns);
+                        }
+                        before = Some(columns);
+                    }
+                }
+            });
+        });
+    }
+}
+
+#[test]
 fn mixed_text_keeps_positions_across_highlight_boundaries() {
     let ctx = egui::Context::default();
     crate::setup_fonts(&ctx);
@@ -179,6 +228,7 @@ fn preview_typography() {
         ..Default::default()
     };
     app.font_scan.seed(vec![]);
+    app.apply_font_choice(&ctx);
     let pal = app.workspace_theme.palette(Some(egui::Theme::Dark));
     crate::apply_style(&ctx, &pal);
     let mut textures = Default::default();
@@ -201,6 +251,48 @@ fn preview_typography() {
             rasterize(&ctx.tessellate(output.shapes, 1.), &textures)
                 .save(root.join("typography-settings.png"))
                 .unwrap();
+        }
+    }
+
+    for (name, lang, pal, size) in [
+        ("zh", crate::Lang::ZhCn, &crate::DARK, vec2(1200., 800.)),
+        ("en", crate::Lang::En, &crate::LIGHT, vec2(1200., 800.)),
+        ("compact", crate::Lang::ZhCn, &crate::DARK, vec2(640., 420.)),
+    ] {
+        let ctx = egui::Context::default();
+        crate::typography::install_font_rendering(&ctx);
+        app.lang = lang;
+        app.font_previews.clear(); // texture handles belong to the previous context
+        app.typing_feel = crate::caret_motion::Feel::Smooth;
+        app.apply_font_choice(&ctx);
+        crate::apply_style(&ctx, pal);
+        app.font_scan
+            .seed(crate::fonts::scan(&[std::path::PathBuf::from(
+                "assets/fonts",
+            )]));
+        let mut textures = Default::default();
+        for n in 0..8 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(0.1 * n as f64),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(egui::Frame::new().fill(pal.bg_window))
+                        .show(ctx, |_| {});
+                    app.settings_window(ctx, pal);
+                },
+            );
+            update_textures(&mut textures, &out.textures_delta);
+            if n == 7 {
+                let image = rasterize(&ctx.tessellate(out.shapes, 1.), &textures);
+                image::imageops::crop_imm(&image, 0, 0, size.x as u32, size.y as u32)
+                    .to_image()
+                    .save(root.join(format!("reading-{name}.png")))
+                    .unwrap();
+            }
         }
     }
 }

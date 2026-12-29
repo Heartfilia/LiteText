@@ -9,6 +9,24 @@ pub(crate) struct Pending {
     error: Option<String>,
 }
 
+pub(crate) fn windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].into_iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(suffix, "¹" | "²" | "³")
+                || (suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9'))
+        })
+    })
+}
+
 fn validate(name: &str) -> Result<&str, &'static str> {
     let name = name.trim();
     if name.is_empty()
@@ -24,14 +42,7 @@ fn validate(name: &str) -> Result<&str, &'static str> {
             "请输入有效名称（1–120 字，不含路径分隔符） / Enter a valid name (1–120 characters, no path separators)",
         );
     }
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ["COM", "LPT"].into_iter().any(|prefix| {
-            stem.strip_prefix(prefix).is_some_and(|suffix| {
-                suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')
-            })
-        })
-    {
+    if windows_device_name(name) {
         return Err("名称是系统保留名 / This name is reserved by the operating system");
     }
     Ok(name)

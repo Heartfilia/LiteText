@@ -110,6 +110,13 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn release_source(&mut self, id: u64) {
+        if self.versions.iter().any(|v| v.id == id) {
+            self.clear();
+            self.error = "来源标签已关闭，请重新选择 / Source closed; select another tab".into();
+        }
+    }
+
     fn clear(&mut self) {
         self.pending = None;
         self.result = None;

@@ -413,13 +413,13 @@ fn capture_settings_material() {
             app.font_page = true;
             app.font_scan.seed(vec![]);
             if output_path.contains("fallback") {
-                app.workspace_font = Some(crate::fonts::Choice {
+                app.font_roles = crate::fonts::Profile::with_prose(crate::fonts::Choice {
                     family: "Unavailable font".into(),
                     path: std::env::temp_dir().join("litetext-preview-font-does-not-exist.ttf"),
                     index: 0,
                 });
             }
-            crate::fonts::apply(&ctx, app.workspace_font.as_ref());
+            app.apply_font_choice(&ctx);
         }
         let mut textures = HashMap::new();
         const FRAMES: usize = 10;

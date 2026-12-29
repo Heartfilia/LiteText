@@ -1,5 +1,7 @@
 //! Input-level regressions shared by the ordinary and viewport editors.
 use super::*;
+mod input_safety;
+mod document_safety;
 
 fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
     egui::Event::Key {
@@ -321,6 +323,56 @@ fn multiline_indent_preserves_direction_newlines_boundary_and_single_undo() {
             }
         }
     }
+}
+
+#[test]
+fn bulk_paste_respects_reversed_pending_selection_and_one_undo() {
+    let ctx = egui::Context::default();
+    let prefix = "中🙂abc\r\n".repeat(30_000);
+    let source = format!("{prefix}选择🙂end");
+    let mut app = document(&source);
+    let at = prefix.chars().count();
+    select(&ctx, &mut app, at, at);
+    let payload = "test🙂\n".repeat(8192);
+    let file = app.active_mut().unwrap();
+    file.editor_state.pending_selection = Some(at + 3..at);
+    draw(&ctx, &mut app, vec![egui::Event::Paste(payload.clone())]);
+    let file = app.active().unwrap();
+    assert!(file.draft_text.as_ref() == Some(&format!("{prefix}{payload}end")));
+    assert_eq!(
+        file.editor_state.large.tool_cursor().unwrap().primary.index,
+        at + payload.chars().count()
+    );
+    draw(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+    );
+    assert!(app.active().unwrap().draft_text.as_ref() == Some(&source));
+}
+
+#[test]
+fn enter_at_depth_uses_the_start_of_a_reversed_unicode_selection() {
+    let prefix = "日志🙂\tcolumn\r\n".repeat(22_000);
+    let text = format!("{prefix}\t  中文🙂end\r\ntail");
+    let ctx = egui::Context::default();
+    let mut app = document(&text);
+    let at = prefix.chars().count();
+    select(&ctx, &mut app, at + 6, at + 2);
+    assert!(app.active().unwrap().editor_state.large.active);
+    draw(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    let expected = format!("{prefix}\t \r\n\t end\r\ntail");
+    assert!(app.active().unwrap().draft_text.as_ref() == Some(&expected));
+    draw(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+    );
+    assert!(app.active().unwrap().draft_text.as_ref() == Some(&text));
 }
 
 #[test]
@@ -1100,8 +1152,14 @@ fn typing_effects_preserve_text_selection_undo_scroll_and_ime_in_both_editors() 
     for (lines, whitespace) in [(30, false), (20_000, false), (30, true), (20_000, true)] {
         let source = "alpha beta gamma\n".repeat(lines);
         let mut results = Vec::new();
-        for enabled in [false, true] {
+        for (enabled, feel) in [
+            (false, caret_motion::Feel::Classic),
+            (true, caret_motion::Feel::Classic),
+            (false, caret_motion::Feel::Smooth),
+            (true, caret_motion::Feel::Smooth),
+        ] {
             let ctx = egui::Context::default();
+            feel.publish(&ctx);
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("typing_effects_enabled"), enabled));
             crate::ime::install(&ctx);
             let mut app = document(&source);
@@ -1136,7 +1194,10 @@ fn typing_effects_preserve_text_selection_undo_scroll_and_ime_in_both_editors() 
                     assert!(file.editor_state.typing_effects.is_active(), "source path must play deletion wipe, lines={lines}");
                 }
                 if (3..=5).contains(&step) {
-                    assert!(!file.editor_state.typing_effects.is_active(), "IME preedit must stay static");
+                    assert!(
+                        !file.editor_state.typing_effects.is_active(),
+                        "IME preedit must not trigger a deletion wipe"
+                    );
                 }
                 let (_, offset, _) = ctx.data(|d| d.get_temp::<(egui::Id, egui::Vec2, egui::Rect)>(
                     egui::Id::new(("editor_scroll_geometry", file.id)))).unwrap();
@@ -1158,6 +1219,209 @@ fn typing_effects_preserve_text_selection_undo_scroll_and_ime_in_both_editors() 
             }
             results.push(snapshots);
         }
-        assert_eq!(results[0], results[1], "effects must be paint-only, lines={lines}");
+        for result in &results[1..] {
+            assert_eq!(
+                &results[0], result,
+                "effects must be paint-only, lines={lines}"
+            );
+        }
+    }
+}
+
+#[test]
+fn font_roles_follow_the_document_language_and_preserve_smooth_typing() {
+    for lines in [4, 20_000] {
+        let ctx = egui::Context::default();
+        crate::ime::install(&ctx);
+        caret_motion::Feel::Smooth.publish(&ctx);
+        let mut app = document(&"Wi 123 中文 sample\n".repeat(lines));
+        app.apply_font_choice(&ctx);
+        let text_family = |frame: egui::FullOutput| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("Wi 123") => {
+                        Some(t.galley.job.sections[0].format.font_id.family.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for (language, family) in [
+            ("JSON", egui::FontFamily::Monospace),
+            ("text", egui::FontFamily::Name("reading-prose".into())),
+        ] {
+            let file = app.active_mut().unwrap();
+            file.language_override = Some(language.to_owned());
+            workspace_theme::configure(file, &Default::default(), true);
+            assert_eq!(text_family(draw(&ctx, &mut app, vec![])), family);
+        }
+        select(&ctx, &mut app, 2, 2);
+        let (at, _) = caret_motion::tests::positions(&draw(&ctx, &mut app, vec![]));
+        let edited = draw(&ctx, &mut app, vec![egui::Event::Text("W".into())]);
+        let (start, goal) = caret_motion::tests::positions(&edited);
+        assert!(goal > at && (start - at).abs() < 0.01);
+        assert!(
+            app.active()
+                .unwrap()
+                .draft_text
+                .as_ref()
+                .unwrap()
+                .starts_with("WiW 123")
+        );
+    }
+}
+
+#[test]
+fn idle_save_waits_for_ime_commit_and_a_new_idle_interval() {
+    use egui::{Event::Ime, ImeEvent::*};
+    for padding in [0, 40_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.txt");
+        let original = format!("abc{}", " sample\n".repeat(padding));
+        std::fs::write(&path, &original).unwrap();
+        let mut app = LiteTextApp {
+            recovery_path_override: Some(dir.path().join("recovery/session.json")),
+            scratch_dir: Some(dir.path().join("drafts")),
+            auto_save_seconds: 1,
+            ..Default::default()
+        };
+        app.open_paths(vec![path.clone()]);
+        let ctx = egui::Context::default();
+        crate::ime::install(&ctx);
+        select(&ctx, &mut app, 3, 3);
+        let expire = |app: &mut LiteTextApp| {
+            for (_, since) in app.auto_save_state.values_mut() {
+                *since -= std::time::Duration::from_secs(2);
+            }
+        };
+        draw(&ctx, &mut app, vec![Ime(Enabled), Ime(Preedit("nihao".into()))]);
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+            expire(&mut app);
+            app.auto_save_tick(&ctx);
+            assert!(app.auto_save_state.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        }
+        draw(&ctx, &mut app, vec![Ime(Commit("你好".into())), Ime(Disabled)]);
+        app.auto_save_tick(&ctx);
+        draw(&ctx, &mut app, vec![]);
+        app.auto_save_tick(&ctx);
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        expire(&mut app);
+        app.auto_save_tick(&ctx);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original.replacen("abc", "abc你好", 1));
+    }
+}
+
+#[test]
+fn pinyin_conversion_glides_in_prose_and_code_in_both_source_editors() {
+    use caret_motion::tests::positions;
+    use egui::{Event::Ime, ImeEvent::*};
+    for (lines, language, scale) in [
+        (3, "text", 2.),
+        (3, "JSON", 1.25),
+        (20_000, "text", 1.5),
+        (20_000, "JSON", 1.),
+    ] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        crate::ime::install(&ctx);
+        let mut app = document(&"abc 123 中文 sample\n".repeat(lines));
+        app.apply_font_choice(&ctx);
+        let file = app.active_mut().unwrap();
+        file.language_override = Some(language.to_owned());
+        workspace_theme::configure(file, &Default::default(), true);
+        select(&ctx, &mut app, 3, 3);
+        assert_eq!(app.active().unwrap().editor_state.large.active, lines > 100);
+        let mut step = |events| {
+            let frame = draw(&ctx, &mut app, events);
+            let ime = frame.platform_output.ime.unwrap();
+            assert_eq!(ime.rect, ime.cursor_rect);
+            positions(&frame)
+        };
+        let (_, initial) = step(vec![]);
+        let (x, first) = step(vec![Ime(Enabled), Ime(Preedit("n".into()))]);
+        assert!(
+            x == initial && x < first,
+            "{lines} {language} {x} → {first}"
+        );
+        let (x, pinyin) = step(vec![Ime(Preedit("ni hao".into()))]);
+        assert!(initial < x && x < first && first < pinyin);
+        for _ in 0..5 {
+            step(vec![]);
+        }
+        let (from, han) = step(vec![
+            Ime(Disabled),
+            Ime(Commit("你好".into())),
+            Ime(Disabled),
+        ]);
+        assert!(
+            initial < han && han < pinyin && from == pinyin,
+            "{lines} {language}: {pinyin} {from} → {han}"
+        );
+        let (mid, anchor) = step(vec![]);
+        assert!(anchor == han && han < mid && mid < pinyin);
+        let (next, target) = step(vec![Ime(Enabled), Ime(Preedit("a".into()))]);
+        assert!(han < next && next < mid && target > han);
+        step(vec![Ime(Commit("啊".into())), Ime(Disabled)]);
+        assert!(
+            app.active()
+                .unwrap()
+                .draft_text
+                .as_ref()
+                .unwrap()
+                .starts_with("abc你好啊 123")
+        );
+    }
+}
+
+#[test]
+fn smooth_typing_in_an_empty_draft_keeps_up_with_auto_pairs() {
+    use caret_motion::tests::positions;
+    let ctx = egui::Context::default();
+    caret_motion::Feel::Smooth.publish(&ctx);
+    let mut app = document("");
+    select(&ctx, &mut app, 0, 0);
+    let (initial, _) = positions(&draw(&ctx, &mut app, vec![]));
+    let (x, open) = positions(&draw(&ctx, &mut app, vec![egui::Event::Text("(".into())]));
+    assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("()"));
+    assert!(open > x && x == initial);
+    let (x, typed) = positions(&draw(&ctx, &mut app, vec![egui::Event::Text("a".into())]));
+    assert!(x > initial && x < open && typed > open);
+    let (x, close) = positions(&draw(&ctx, &mut app, vec![egui::Event::Text(")".into())]));
+    assert!(x > initial && x < typed && close > typed);
+    assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("(a)"));
+}
+
+#[test]
+fn smooth_typing_moves_the_painted_caret_in_both_source_editors() {
+    use caret_motion::tests::positions;
+    for lines in [3, 20_000] {
+        let ctx = egui::Context::default();
+        crate::ime::install(&ctx);
+        caret_motion::Feel::Smooth.publish(&ctx);
+        let mut app = document(&"alpha beta gamma\n".repeat(lines));
+        select(&ctx, &mut app, 3, 3);
+        let (initial, _) = positions(&draw(&ctx, &mut app, vec![]));
+        let (first, goal) = positions(&draw(&ctx, &mut app, vec![egui::Event::Text("x".into())]));
+        assert!(
+            goal > initial && (initial - first).abs() < 0.01,
+            "lines={lines}"
+        );
+        let (next, _) = positions(&draw(&ctx, &mut app, vec![]));
+        assert!(initial < next && next < goal);
+        for _ in 0..5 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(positions(&draw(&ctx, &mut app, vec![])), (goal, goal));
+        let left = key(egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(
+            positions(&draw(&ctx, &mut app, vec![left])),
+            (goal, initial)
+        );
+        let text = app.active().unwrap().draft_text.as_deref().unwrap();
+        assert!(text.starts_with("alpxha"));
     }
 }

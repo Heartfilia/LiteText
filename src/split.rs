@@ -745,6 +745,37 @@ mod tests {
     }
 
     #[test]
+    fn smooth_typing_stays_in_the_focused_pane() {
+        use crate::caret_motion::{Feel, tests::positions};
+        let (ctx, mut app) = setup();
+        // egui counts rapid clicks even across panes. Keep these three
+        // gestures as single clicks, all within the previous glide.
+        ctx.options_mut(|o| o.input_options.max_double_click_delay = 0.0);
+        Feel::Smooth.publish(&ctx);
+        let file = app.active_mut().unwrap();
+        let id = file.id;
+        file.draft_text = Some("sample text".into());
+        file.sync_draft();
+        file.set_split(&ctx, Some(Direction::Columns));
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        for side in [id, !id, id] {
+            let rect = ctx.read_response(native(side)).unwrap().rect;
+            let pos = rect.min + vec2(12.0, 9.0);
+            click(&ctx, &mut app, pos, PointerButton::Primary);
+            let (x, at) = positions(&draw(&ctx, &mut app, vec![]));
+            assert_eq!(x, at);
+            assert!(rect.x_range().contains(at));
+            let (start, end) = positions(&draw(&ctx, &mut app, vec![Event::Text("a".into())]));
+            assert!(
+                start == at && end > at,
+                "side={side}, {at} → {start} / {end}"
+            );
+        }
+    }
+
+    #[test]
     fn both_panes_edit_one_buffer_and_undo_across_focus_changes() {
         for large in [false, true] {
             for direction in [Direction::Rows, Direction::Columns] {

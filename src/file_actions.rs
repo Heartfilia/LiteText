@@ -22,6 +22,53 @@ impl SaveFailure {
 }
 
 impl LiteTextApp {
+    /// Save and export must not take over a path that another tab can retire.
+    pub(crate) fn output_in_use(&self, target: &std::path::Path, owner: Option<u64>) -> bool {
+        self.output_blocked(target, owner, false)
+    }
+
+    pub(crate) fn output_blocked(&self, target: &std::path::Path, owner: Option<u64>, idle: bool) -> bool {
+        let target = linkage::resolved(target);
+        let manual_original = !idle && owner.is_some_and(|id| self.files.iter().any(|f| {
+            f.id == id && !f.path.as_os_str().is_empty() && f.path == target && !f.disk.unverified
+        }));
+        let matches = |p: &std::path::Path| {
+            !p.as_os_str().is_empty()
+                && (linkage::resolved(p) == target
+                    || same_file::is_same_file(p, &target).unwrap_or(false))
+        };
+        if self.recovery_path().as_deref().is_some_and(matches)
+            || self.update_snapshot_path().as_deref().is_some_and(matches)
+            || self.scratch.pending_removal(&target)
+            || self.scratch.deferred.reserve(&target)
+            || self.pending_open_paths().any(matches)
+            || self
+                .large_save
+                .as_ref()
+                .is_some_and(|task| matches(&task.target))
+            || self.other_window_uses(&target, manual_original).unwrap_or(true)
+        {
+            return true;
+        }
+        if let Some(config) = &self.preferences.config {
+            let data = linkage::resolved(&config.data);
+            if target.starts_with(data.join("windows")) || target.starts_with(data.join("recovery"))
+                || target == data.join("windows.lock")
+                || target == data.join("file-open.lock")
+                || [crate::config::PREFERENCES, crate::config::LAST_SETTINGS, crate::config::WINDOW,
+                    "preferences.compat.json", "preferences.lock"].iter().any(|name| matches(&config.root.join(name)))
+            {
+                return true;
+            }
+        }
+        self.files.iter().any(|file| {
+            Some(file.id) != owner
+                && (matches(&file.path)
+                    || file.scratch_path.as_deref().is_some_and(matches)
+                    || (owner.is_none() && file.source_path.as_deref().is_some_and(matches)))
+        }) || self.scratch_target_busy(&target, owner)
+    }
+
     pub(crate) fn report_save_failure(&mut self, id: u64, target: PathBuf, error: std::io::Error) {
         self.diagnostic_event(
             "ERROR",
@@ -152,15 +199,14 @@ impl LiteTextApp {
 
     pub(crate) fn request_save_to(&mut self, id: u64, target: PathBuf) -> bool {
         if self.reject_locked_save(id) {return false;}
+        if self.start_large_save(id, &target, crate::large_save::Intent::Manual) {
+            return false;
+        }
         let Some(file) = self.files.iter().find(|file| file.id == id) else {
             return false;
         };
         let resolved = linkage::resolved(&target);
-        if self.files.iter().any(|other| {
-            other.id != id
-                && !other.path.as_os_str().is_empty()
-                && linkage::resolved(&other.path) == resolved
-        }) {
+        if self.output_in_use(&target, Some(id)) {
             self.report_save_failure(
                 id,
                 target,
@@ -173,7 +219,7 @@ impl LiteTextApp {
             // The original path needs the same explicit approval as Save As
             // when its bytes no longer match the saved baseline.
             match std::fs::read(&target) {
-                Ok(expected) if !same || expected != file.saved_bytes => {
+                Ok(expected) if !same || file.disk.unverified || expected != file.saved_bytes => {
                     if same && let Some(file) = self.files.iter_mut().find(|file| file.id == id) {
                         linkage::check(file, true);
                         linkage::retain(file);

@@ -22,6 +22,60 @@ pub(crate) fn install_alignment(ctx: &egui::Context) {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum LineSpacing {
+    Compact,
+    #[default]
+    Normal,
+    Comfortable,
+    Wide,
+}
+
+impl LineSpacing {
+    pub(crate) fn publish(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("line_spacing"), self));
+    }
+
+    pub(crate) fn current(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp(egui::Id::new("line_spacing")))
+            .unwrap_or_default()
+    }
+
+    fn multiple(self) -> f32 {
+        match self {
+            Self::Compact => 1.2,
+            Self::Normal => 1.4,
+            Self::Comfortable => 1.6,
+            Self::Wide => 1.8,
+        }
+    }
+
+    pub(crate) fn picker(&mut self, ui: &mut Ui, zh: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(if zh { "行间距" } else { "Line spacing" }).size(13.));
+            ui.spacing_mut().button_padding.x = 8.;
+            for (mode, cn, en) in [
+                (Self::Compact, "紧凑", "Compact"),
+                (Self::Normal, "默认", "Default"),
+                (Self::Comfortable, "舒适", "Comfortable"),
+                (Self::Wide, "宽松", "Wide"),
+            ] {
+                let label = egui::RichText::new(if zh { cn } else { en }).size(13.);
+                let response = ui.selectable_value(self, mode, label);
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new(("line_spacing", en)), response.rect)
+                });
+                if response.changed() {
+                    self.publish(ui.ctx());
+                    ui.ctx().request_repaint();
+                }
+                response.on_hover_text(format!("{:.1}×", mode.multiple()));
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Spacing {
     #[default]
     Compact,
@@ -52,7 +106,7 @@ impl Spacing {
         }
     }
 
-    pub(crate) fn picker(&mut self, ui: &mut Ui, zh: bool, size: f32, pal: &crate::Palette) {
+    pub(crate) fn picker(&mut self, ui: &mut Ui, zh: bool) {
         ui.horizontal_wrapped(|ui| {
             // Keep the controls stationary while the sample changes below.
             ui.label(egui::RichText::new(if zh { "文字间距" } else { "Letter spacing" }).size(13.));
@@ -65,9 +119,18 @@ impl Spacing {
                 }
             }
         });
+    }
+
+    pub(crate) fn preview(
+        self,
+        ui: &mut Ui,
+        zh: bool,
+        font: FontId,
+        pal: &crate::Palette,
+        feel: crate::caret_motion::Feel,
+    ) {
         // Keep space for the font list on short windows. Always preview the
         // real font and scale, clipping a long sample instead of resizing it.
-        let font = FontId::monospace(size);
         let metrics = self.metrics(ui, &font);
         let height = 2. * metrics.height + 16.;
         if ui.available_height() > height + 100. {
@@ -78,17 +141,40 @@ impl Spacing {
             };
             let mut job = LayoutJob::simple(sample.to_owned(), font, pal.text_main, f32::INFINITY);
             metrics.apply(&mut job);
-            let (rect, _) = ui.allocate_exact_size(
+            let (rect, response) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), height),
-                egui::Sense::hover(),
+                egui::Sense::click(),
             );
             ui.painter().rect_filled(rect, 7, pal.bg_panel);
             let painter = ui.painter_at(rect.shrink(6.));
-            painter.galley(
-                rect.min + egui::vec2(12., 8.),
-                painter.layout_job(job),
-                pal.text_main,
+            let origin = rect.min + egui::vec2(12., 8.);
+            let galley = painter.layout_job(job);
+            if response.clicked() {
+                crate::caret_motion::start_preview(ui.ctx());
+            }
+            // Keep the hint inside the sample. A floating tooltip can cover
+            // the text or intercept clicks while replaying the animation.
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let hint = painter.layout_no_wrap(
+                if zh {
+                    "点击预览输入手感"
+                } else {
+                    "Click to preview typing"
+                }
+                .to_owned(),
+                FontId::proportional(11.),
+                if response.hovered() {
+                    pal.accent
+                } else {
+                    pal.text_faint
+                },
             );
+            let hint_pos =
+                rect.right_center() - egui::vec2(hint.size().x + 12., hint.size().y * 0.5);
+            if origin.x + galley.size().x + 16. <= hint_pos.x {
+                painter.galley(hint_pos, hint, pal.text_faint);
+            }
+            feel.preview(&painter, origin, galley, pal);
         }
     }
 
@@ -114,8 +200,8 @@ impl Spacing {
             Self::Compact => 0.,
             Self::Comfortable => (font.size * ppp * 0.038).round().max(1.),
         };
-        // Use the default editor line box independently of tracking.
-        let height = native.max(font.size * 1.40);
+        // Keep the native line box as a floor, including for installed fonts.
+        let height = native.max(font.size * LineSpacing::current(ui.ctx()).multiple());
         Metrics {
             gap: gap_px / ppp,
             height: (height * ppp).round() / ppp,

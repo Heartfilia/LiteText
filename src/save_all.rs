@@ -66,7 +66,7 @@ impl LiteTextApp {
             return;
         }
         let zh = self.lang == Lang::ZhCn;
-        if self.pending_save.is_some() || self.save_failure.is_some() {
+        if self.saves_busy() || self.pending_save.is_some() || self.save_failure.is_some() {
             return;
         }
         if self.shortcuts_blocked() || self.update_restarting {
@@ -122,7 +122,10 @@ impl LiteTextApp {
                 if !self.save_all.queue.is_empty() {
                     return;
                 }
-            } else if self.pending_save.is_some() || self.save_failure.is_some() {
+            } else if self.large_save.is_some()
+                || self.pending_save.is_some()
+                || self.save_failure.is_some()
+            {
                 self.save_all.waiting = Some((id, generation));
                 return;
             } else {

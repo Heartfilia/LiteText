@@ -5,6 +5,7 @@
 //! document-wide reference context. Rendering/UI policy lives here, grammar in
 //! `markdown_parser`. This is not a browser or a full HTML renderer.
 use crate::{Lang, LoadedFile, Palette};
+use crate::fonts::prose;
 #[path = "markdown_links.rs"]
 mod links;
 
@@ -62,8 +63,9 @@ pub(crate) struct State {
     /// after a find / go-to-line reveal. egui applies a scroll request on the
     /// following frame, so the forced offset must wait for it to land.
     pub(crate) reveal_frames: u8,
-    /// Decoded local images, keyed by the Markdown source string.
-    images: std::collections::HashMap<String, ImageEntry>,
+    images: Images,
+    image_lru: std::collections::VecDeque<String>,
+    image_root: Option<PathBuf>,
     /// Parsed blocks reused while the source text is unchanged.
     parse_cache: Option<(u64, usize, std::sync::Arc<Vec<Block>>)>,
     fence_colors: crate::workspace_theme::FenceColors,
@@ -75,8 +77,11 @@ enum ImageEntry {
         texture: egui::TextureHandle,
         size: [usize; 2],
     },
-    /// Remote image download/decode running on a worker thread.
+    /// Preserve the measured height when a texture leaves the cache.
+    Evicted([usize; 2]),
+    /// Local and remote images share a bounded worker pool.
     Loading {
+        size: Option<[usize; 2]>,
         receiver:
             std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Result<DecodedImage, ()>>>>,
     },
@@ -543,7 +548,7 @@ pub(crate) fn live_editor(
     let content = (body_avail - 48.0).clamp(240.0, 860.0);
     let left = ((body_avail - content) * 0.5).max(18.0);
     let base = image_base(file);
-    ensure_images(ui.ctx(), &mut file.markdown.images, &base, &blocks);
+    let mut visible_images = Vec::new();
     let images = &file.markdown.images;
     let fence_colors = &mut file.markdown.fence_colors;
     fence_colors.begin_frame();
@@ -588,6 +593,7 @@ pub(crate) fn live_editor(
                     egui::vec2(body_avail, panel_height),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
+                        crate::scroll_motion::begin(ui, scroll_id, jump.is_some() || toc_target.is_some());
                         egui::ScrollArea::vertical()
                             .id_salt(scroll_id)
                             .drag_to_scroll(false)
@@ -642,6 +648,7 @@ pub(crate) fn live_editor(
                                 file_id,
                                 edit.range.start,
                             ));
+                            crate::tab_resources::track_editor(ui.ctx(), file_id, edit_id);
                             let code = edit.code;
                             let code_body = code.then(|| CodeBodyEdit::new(&edit.text));
                             let mut body_text = code_body.as_ref().map(|body| body.text.clone());
@@ -720,7 +727,7 @@ pub(crate) fn live_editor(
                             let mut layouter = |ui: &egui::Ui, text: &str, width: f32| {
                                 let job = if matches!(block.kind, Kind::Table) {
                                     let layout = table_layout(ui, text, body, pal, None);
-                                    let mut job = plain_job(text, FontId::proportional(body), pal.text_main, f32::INFINITY);
+                                    let mut job = plain_job(text, prose(ui, body), pal.text_main, f32::INFINITY);
                                     let height = (layout.height() / line_ranges(text).len().max(1) as f32).max(body * BODY_LINE_HEIGHT);
                                     for section in &mut job.sections { section.format.line_height = Some(height); }
                                     job
@@ -728,7 +735,7 @@ pub(crate) fn live_editor(
                                     code_body_edit_job(text, &language, body, width, pal)
                                 } else { editing_job_for(
                                     text,
-                                    &FontId::proportional(body),
+                                    &prose(ui, body),
                                     pal.text_main,
                                     pal,
                                     width,
@@ -763,10 +770,11 @@ pub(crate) fn live_editor(
                             let edit_font = if code {
                                 FontId::monospace((body - 1.0).max(9.0))
                             } else {
-                                FontId::proportional(body)
+                                prose(ui, body)
                             };
                             crate::undo_settings::configure(ui.ctx(), edit_id, body_text.as_deref().unwrap_or(&edit.text));
-                            let (output, frame_rect) = if boxed {
+                            let mut preview = crate::ime::Preview::begin(ui.ctx(), edit_id, body_text.as_deref().unwrap_or(&edit.text));
+                            let (mut output, frame_rect) = if boxed {
                                 let framed = egui::Frame::new()
                                     .fill(pal.bg_inset)
                                     .corner_radius(6.0)
@@ -786,14 +794,15 @@ pub(crate) fn live_editor(
                                                 .auto_shrink([false, true])
                                                 .show(ui, |ui| {
                                                     ui.set_min_height(height);
-                                                    egui::TextEdit::multiline(&mut edit.text)
+                                                    let input = egui::TextEdit::multiline(preview.buffer(&mut edit.text))
                                                         .id(edit_id).font(edit_font).text_color(pal.text_main)
                                                         .frame(false).margin(egui::Margin::ZERO)
                                                         .desired_width((content - 2.0 * side as f32).max(24.0))
-                                                        .desired_rows(1).layouter(&mut layouter).show(ui)
+                                                        .desired_rows(1).layouter(&mut layouter);
+                                                    crate::caret_motion::show(ui, input)
                                                 }).inner;
                                         }
-                                        egui::TextEdit::multiline(body_text.as_mut().unwrap_or(&mut edit.text))
+                                        let input = egui::TextEdit::multiline(preview.buffer(body_text.as_mut().unwrap_or(&mut edit.text)))
                                             .id(edit_id)
                                             .font(edit_font)
                                             .text_color(pal.text_main)
@@ -802,8 +811,8 @@ pub(crate) fn live_editor(
                                             .desired_width((content - 2.0 * side as f32).max(24.0))
                                             .desired_rows(1)
                                             .horizontal_align(egui::Align::LEFT)
-                                            .layouter(&mut layouter)
-                                            .show(ui)
+                                            .layouter(&mut layouter);
+                                        crate::caret_motion::show(ui, input)
                                     });
                                 (framed.inner, Some(framed.response.rect))
                             } else if let Kind::List { ordered, marker } = &block.kind {
@@ -811,25 +820,25 @@ pub(crate) fn live_editor(
                                 let output = ui
                                     .horizontal(|ui| {
                                         ui.add_space(indent);
-                                        egui::TextEdit::multiline(&mut edit.text)
+                                        let input = egui::TextEdit::multiline(preview.buffer(&mut edit.text))
                                             .id(edit_id)
-                                            .font(FontId::proportional(body))
+                                            .font(prose(ui, body))
                                             .text_color(pal.text_main)
                                             .frame(false)
                                             .margin(egui::Margin::ZERO)
                                             .desired_width((content - indent).max(24.0))
                                             .desired_rows(1)
                                             .horizontal_align(egui::Align::LEFT)
-                                            .layouter(&mut layouter)
-                                            .show(ui)
+                                            .layouter(&mut layouter);
+                                        crate::caret_motion::show(ui, input)
                                     })
                                     .inner;
                                 paint_list_marker(ui, &output, *ordered, marker, body, pal);
                                 (output, None)
                             } else {
-                                let output = egui::TextEdit::multiline(&mut edit.text)
+                                let input = egui::TextEdit::multiline(preview.buffer(&mut edit.text))
                                     .id(edit_id)
-                                    .font(FontId::proportional(body))
+                                    .font(prose(ui, body))
                                     .text_color(pal.text_main)
                                     .frame(false)
                                     .margin(egui::Margin::ZERO)
@@ -840,10 +849,10 @@ pub(crate) fn live_editor(
                                     } else {
                                         egui::Align::LEFT
                                     })
-                                    .layouter(&mut layouter)
-                                    .show(ui);
-                                (output, None)
+                                    .layouter(&mut layouter);
+                                (crate::caret_motion::show(ui, input), None)
                             };
+                            preview.finish(ui.ctx(), &mut output);
                             if let (Some(body), Some(edited)) = (&code_body, &body_text) {
                                 body.commit(&mut edit.text, edited);
                             }
@@ -1008,6 +1017,7 @@ pub(crate) fn live_editor(
                                     !locked,
                                     file_id,
                                 );
+                            collect_image(ui, block, response.rect, &mut visible_images);
                             if lang_row.changed.is_some() {
                                 lang_change = lang_row.changed;
                             }
@@ -1095,6 +1105,7 @@ pub(crate) fn live_editor(
     },
 )
 .inner;
+            crate::scroll_motion::finish(ui, &scroll);
             if toc_visible {
                 ui.add_space(toc_gap);
                 toc_click = ui
@@ -1129,6 +1140,7 @@ pub(crate) fn live_editor(
             scroll
         })
         .inner;
+    ensure_images(ui.ctx(), &mut file.markdown, base, visible_images);
     if let Some(at) = toc_click {
         toc_target = Some(at);
         outline.clicked = Some(at);
@@ -1459,7 +1471,7 @@ pub(crate) fn split_editor(
     let right_width = (total_width - left_width - 8.0).max(120.0);
     let right_content = (right_width - LEFT_PADDING - RIGHT_PADDING - SCROLLBAR_GUTTER).max(80.0);
     let base = image_base(file);
-    ensure_images(ui.ctx(), &mut file.markdown.images, &base, &blocks);
+    let mut visible_images = Vec::new();
     let images = &file.markdown.images;
     let fence_colors = &mut file.markdown.fence_colors;
     fence_colors.begin_frame();
@@ -1582,8 +1594,10 @@ pub(crate) fn split_editor(
             egui::vec2(right_width, available.height()),
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
+                let salt = ("markdown_split_scroll", file_id);
+                crate::scroll_motion::begin(ui, salt, revealing);
                 let mut area = egui::ScrollArea::both()
-                    .id_salt(("markdown_split_scroll", file_id))
+                    .id_salt(salt)
                     .auto_shrink([false, false]);
                 if in_left || left_is_source || !in_right {
                     area = area.vertical_scroll_offset(offset);
@@ -1612,6 +1626,7 @@ pub(crate) fn split_editor(
                                     false,
                                     file_id,
                                 );
+                                collect_image(ui, block, response.rect, &mut visible_images);
                                 if matches!(block.kind, Kind::Heading(_)) {
                                     heading_positions.push((block.range.start,response.rect.top()));
                                 }
@@ -1624,6 +1639,7 @@ pub(crate) fn split_editor(
                         });
                     });
                 });
+                crate::scroll_motion::finish(ui, &output);
                 #[cfg(test)]
                 ctx.data_mut(|data| {
                     data.insert_temp(
@@ -1661,6 +1677,7 @@ pub(crate) fn split_editor(
             );
         });
     });
+    ensure_images(ui.ctx(), &mut file.markdown, base, visible_images);
     if let Some(at) = clicked_heading {
         file.markdown.toc_target = Some(at);
         outline.clicked = Some(at);
@@ -1691,8 +1708,13 @@ fn heading_size(level: u8, body: f32) -> f32 {
     }
 }
 
-fn heading_font(level: u8, body: f32) -> FontId {
-    FontId::new(heading_size(level, body), FontFamily::Name("brand".into()))
+fn heading_font(level: u8, body: &FontId) -> FontId {
+    let family = if body.family == FontFamily::Proportional {
+        FontFamily::Name("brand".into())
+    } else {
+        body.family.clone()
+    };
+    FontId::new(heading_size(level, body.size), family)
 }
 
 fn heading_space(level: u8, body: f32) -> (f32, f32) {
@@ -1993,16 +2015,16 @@ fn table_cell_job(
     raw: &str,
     range: Range<usize>,
     header: bool,
-    body: f32,
+    body: FontId,
     pal: &Palette,
     highlight: Option<&Range<usize>>,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let font = if header {
-        FontId::new(body, FontFamily::Name("brand".into()))
+        FontId::new(body.size, FontFamily::Name("brand".into()))
     } else {
-        FontId::proportional(body)
+        body
     };
     let base = egui::TextFormat {
         font_id: font.clone(),
@@ -2051,7 +2073,7 @@ fn table_layout(
             .enumerate()
             .map(|(column, range)| {
                 let source = start + range.start..start + range.end;
-                let job = table_cell_job(raw, source.clone(), index == 0, body, pal, highlight);
+                let job = table_cell_job(raw, source.clone(), index == 0, prose(ui, body), pal, highlight);
                 let galley = ui.fonts(|fonts| fonts.layout_job(job));
                 let base = egui::TextFormat::default();
                 let events = inline_source_events(&raw[source.clone()]);
@@ -2123,7 +2145,7 @@ fn table_layout_for_block(
             let events: Vec<_> = cell.events().into_iter().map(|(event, range)| {
                 (event, range.start.saturating_sub(block.range.start)..range.end.saturating_sub(block.range.start))
             }).collect();
-            let font = if header { FontId::new(body, FontFamily::Name("brand".into())) } else { FontId::proportional(body) };
+            let font = if header { FontId::new(body, FontFamily::Name("brand".into())) } else { prose(ui, body) };
             let base = egui::TextFormat { font_id: font.clone(), color: pal.text_main, ..Default::default() };
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = f32::INFINITY;
@@ -2241,6 +2263,7 @@ fn live_table(
                     if active {
                         let edit = editing.as_mut().unwrap();
                         let id = egui::Id::new(("markdown_cell_edit", file_id, table, row, column));
+                        crate::tab_resources::track_editor(ui.ctx(), file_id, id);
                         let focused = ui.memory(|memory| memory.has_focus(id));
                         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                             finish = true;
@@ -2293,7 +2316,7 @@ fn live_table(
                         let font = if row == 0 {
                             FontId::new(body, FontFamily::Name("brand".into()))
                         } else {
-                            FontId::proportional(body)
+                            prose(ui, body)
                         };
                         crate::undo_settings::configure(ui.ctx(), id, &edit.text);
                         // Use the exact preview origin and body line metrics;
@@ -2332,9 +2355,9 @@ fn live_table(
                             apply_body_line_height(&mut job, &font);
                             ui.fonts(|fonts| fonts.layout_job(job))
                         };
-                        let output = ui.put(
-                            edit_rect,
-                            egui::TextEdit::singleline(&mut edit.text)
+                        let output = ui.put(edit_rect, |ui: &mut egui::Ui| {
+                            let mut preview = crate::ime::Preview::begin(ui.ctx(), id, &edit.text);
+                            let input = egui::TextEdit::singleline(preview.buffer(&mut edit.text))
                                 .id(id)
                                 .font(font.clone())
                                 .text_color(pal.text_main)
@@ -2342,8 +2365,11 @@ fn live_table(
                                 .margin(egui::Margin::ZERO)
                                 .vertical_align(egui::Align::TOP)
                                 .layouter(&mut layouter)
-                                .desired_width(edit_rect.width()),
-                        );
+                                .desired_width(edit_rect.width());
+                            let mut output = crate::caret_motion::show(ui, input);
+                            preview.finish(ui.ctx(), &mut output);
+                            output.response
+                        });
                         let cell_menu_open = output.context_menu_opened();
                         output.context_menu(|menu| {
                             if structure_compatible && let Some(action) = table_structure_menu(
@@ -2680,7 +2706,7 @@ fn wrap_selection(text: &mut String, selection: Range<usize>, left: &str, right:
 /// Trim only hidden syntax at selection edges before toggling the visible run.
 fn visible_format_selection(text:&str, selection:Range<usize>,ui:&egui::Ui)->Range<usize>{
     if selection.is_empty(){return selection;}
-    let job=editing_job_for(text,&FontId::proportional(14.0),ui.visuals().text_color(),&crate::DARK,1000.0,false);
+    let job=editing_job_for(text,&prose(ui, 14.0),ui.visuals().text_color(),&crate::DARK,1000.0,false);
     let mut hidden=vec![false;text.chars().count()];
     for section in &job.sections {
         if section.format.color==Color32::TRANSPARENT {
@@ -3663,7 +3689,7 @@ fn paint_list_marker_at(
         } else {
             "•".to_owned()
         },
-        FontId::proportional(body),
+        prose(ui, body),
         pal.accent,
     );
     // Rendered lists draw the marker in a 4 px offset + 18 px slot and center
@@ -3754,6 +3780,7 @@ fn code_language_row(
             ui.add_space(2.0);
             if editable {
                 let id = egui::Id::new(("markdown_code_lang", file_id, at));
+                crate::tab_resources::track_editor(ui.ctx(), file_id, id);
                 let focused = ui
                     .ctx()
                     .read_response(id)
@@ -4422,7 +4449,7 @@ fn push_editing_line(
             let content_all = &after_hashes[spaces..];
             let content = content_all.trim_end().trim_end_matches('#').trim_end();
             let heading = egui::TextFormat {
-                font_id: heading_font(*level, base.font_id.size),
+                font_id: heading_font(*level, &base.font_id),
                 color: base.color,
                 ..Default::default()
             };
@@ -4615,7 +4642,8 @@ fn rendered_link_hit(ui:&egui::Ui,raw:&str,relative:egui::Vec2,kind:&Kind,conten
         Kind::List{..}=>((content-22.0).max(24.0),22.0),
         _=>(content,0.0),
     };
-    let galley=ui.fonts(|fonts|fonts.layout_job(editing_job(raw,&FontId::proportional(body),pal.text_main,pal,width)));
+    let job = editing_job(raw, &prose(ui, body), pal.text_main, pal, width);
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
     let center=if matches!(kind,Kind::Heading(_)){((width-galley.size().x)*0.5).max(0.0)}else{0.0};
     links::hit_label(&galley,raw,relative-egui::vec2(x+center,top))
 }
@@ -4691,7 +4719,7 @@ fn editing_cursor_from_click(
             pal,
         )
     } else {
-        editing_job(raw, &FontId::proportional(body), pal.text_main, pal, width)
+        editing_job(raw, &prose(ui, body), pal.text_main, pal, width)
     };
     let galley = ui.fonts(|fonts| fonts.layout_job(job));
     let relative = if matches!(kind, Kind::Heading(_)) {
@@ -4825,7 +4853,8 @@ fn image_base(file: &LoadedFile) -> PathBuf {
 }
 
 fn resolve_image_path(base: &Path, src: &str) -> Option<PathBuf> {
-    if src.is_empty() {
+    // A UNC path can trigger network I/O even if no HTTP client is used.
+    if src.is_empty() || src.starts_with(['/', '\\']) && src[1..].starts_with(['/', '\\']) {
         return None;
     }
     let raw = Path::new(src);
@@ -4837,15 +4866,9 @@ fn resolve_image_path(base: &Path, src: &str) -> Option<PathBuf> {
     if src.contains("://") && !src.starts_with("file://") {
         return None;
     }
-    if let Ok(url) = url::Url::parse(src)
-        && url.scheme() == "file"
-        && let Ok(path) = url.to_file_path()
-    {
-        return Some(path);
-    }
     let base = url::Url::from_directory_path(base).ok()?;
     let url = base.join(src).ok()?;
-    (url.scheme() == "file")
+    (url.scheme() == "file" && url.host_str().is_none())
         .then(|| url.to_file_path().ok())
         .flatten()
 }
@@ -4875,55 +4898,8 @@ fn upload_image(ctx: &egui::Context, label: &str, image: DecodedImage) -> ImageE
     }
 }
 
-fn load_image(ctx: &egui::Context, base: &Path, src: &str) -> ImageEntry {
-    if is_remote_image(src) {
-        return start_remote_image(ctx, src);
-    }
-    let Some(path) = resolve_image_path(base, src) else {
-        return ImageEntry::Failed;
-    };
-    // Check the header first so a corrupt or enormous file never allocates a
-    // full RGBA buffer just to fail.
-    let Ok((width, height)) = image::image_dimensions(&path) else {
-        return ImageEntry::Failed;
-    };
-    if !checked_dimensions(width, height) {
-        return ImageEntry::Failed;
-    }
-    let Ok(image) = image::open(&path) else {
-        return ImageEntry::Failed;
-    };
-    let rgba = image.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    upload_image(
-        ctx,
-        &path.display().to_string(),
-        DecodedImage {
-            rgba: rgba.into_raw(),
-            size,
-        },
-    )
-}
-
-/// Remote images are fetched and decoded off the UI thread; the frame that
-/// first sees the block only registers a placeholder and schedules repaints.
-fn start_remote_image(ctx: &egui::Context, src: &str) -> ImageEntry {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let url = src.to_owned();
-    if std::thread::Builder::new()
-        .name("markdown-image".to_owned())
-        .spawn(move || {
-            let _ = sender.send(fetch_remote_image(&url));
-        })
-        .is_err()
-    {
-        return ImageEntry::Failed;
-    }
-    ctx.request_repaint();
-    ImageEntry::Loading {
-        receiver: std::sync::Arc::new(std::sync::Mutex::new(receiver)),
-    }
-}
+mod images;
+use images::{collect_image, ensure_images};
 
 fn fetch_remote_image(src: &str) -> Result<DecodedImage, ()> {
     const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -4943,62 +4919,15 @@ fn fetch_remote_image(src: &str) -> Result<DecodedImage, ()> {
     {
         return Err(());
     }
-    let bytes = response.bytes().map_err(|_| ())?;
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
-        return Err(());
-    }
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes.as_ref()))
+    let bytes = images::read_limited(response, MAX_BYTES)?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|_| ())?;
     let (width, height) = reader.into_dimensions().map_err(|_| ())?;
     if !checked_dimensions(width, height) {
         return Err(());
     }
-    let image = image::load_from_memory(bytes.as_ref()).map_err(|_| ())?;
-    let rgba = image.to_rgba8();
-    Ok(DecodedImage {
-        rgba: rgba.as_raw().clone(),
-        size: [rgba.width() as usize, rgba.height() as usize],
-    })
-}
-
-/// Decode local images and poll pending remote downloads. Entries are cached
-/// per document, including failures, so a missing URL is not retried on every
-/// frame.
-fn ensure_images(ctx: &egui::Context, images: &mut Images, base: &Path, blocks: &[Block]) {
-    let sources: Vec<String> = blocks
-        .iter()
-        .filter_map(|block| match &block.kind {
-            Kind::Image { src, .. } => Some(src.clone()),
-            _ => None,
-        })
-        .collect();
-    let mut waiting = false;
-    for src in sources {
-        let updated = match images.get(&src) {
-            Some(ImageEntry::Loading { receiver }) => {
-                match receiver.lock().ok().map(|receiver| receiver.try_recv()) {
-                    Some(Ok(Ok(image))) => Some(upload_image(ctx, &src, image)),
-                    Some(Ok(Err(()))) | Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                        Some(ImageEntry::Failed)
-                    }
-                    Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
-                        waiting = true;
-                        None
-                    }
-                    None => Some(ImageEntry::Failed),
-                }
-            }
-            Some(_) => None,
-            None => Some(load_image(ctx, base, &src)),
-        };
-        if let Some(entry) = updated {
-            images.insert(src, entry);
-        }
-    }
-    if waiting {
-        ctx.request_repaint_after(std::time::Duration::from_millis(120));
-    }
+    images::decoded(image::load_from_memory(&bytes).map_err(|_| ())?)
 }
 
 fn image_display(size: [usize; 2], width: f32) -> egui::Vec2 {
@@ -5011,7 +4940,13 @@ fn image_display(size: [usize; 2], width: f32) -> egui::Vec2 {
 
 fn image_display_size(images: &Images, src: &str, width: f32, body: f32) -> egui::Vec2 {
     match images.get(src) {
-        Some(ImageEntry::Ready { size, .. }) => image_display(*size, width),
+        Some(
+            ImageEntry::Ready { size, .. }
+            | ImageEntry::Evicted(size)
+            | ImageEntry::Loading {
+                size: Some(size), ..
+            },
+        ) => image_display(*size, width),
         _ => egui::vec2(width, body * 1.2),
     }
 }
@@ -5036,7 +4971,7 @@ fn blank_line_height(ui: &egui::Ui, body: f32, split: bool) -> f32 {
     if !split {
         // A live blank line is clickable and becomes a one-row TextEdit. Keep
         // its resting height equal to that row instead of a collapsed gap.
-        let font = FontId::proportional(body);
+        let font = prose(ui, body);
         let mut job = egui::text::LayoutJob::default();
         job.append(
             "",
@@ -5074,19 +5009,19 @@ fn measure_block(
         Kind::Blank => blank_line_height(ui, body, nowrap),
         Kind::Heading(level) => {
             let (top, bottom) = heading_space(*level, body);
-            let job = native::inline_job_for(block, raw, heading_font(*level, body), pal.text_main, pal, width, None);
+            let job = native::inline_job_for(block, raw, heading_font(*level, &prose(ui, body)), pal.text_main, pal, width, None);
             galley_height(ui, job) + top + bottom
         }
         Kind::Paragraph => {
             let job = native::inline_job_for(
-                block, raw, FontId::proportional(body), pal.text_main, pal, width, None,
+                block, raw, prose(ui, body), pal.text_main, pal, width, None,
             );
             galley_height(ui, job) + body * 0.62
         }
         Kind::List { .. } => {
             let job = native::inline_job_for(
                 block, raw,
-                FontId::proportional(body),
+                prose(ui, body),
                 pal.text_main,
                 pal,
                 width - 22.0,
@@ -5097,7 +5032,7 @@ fn measure_block(
         Kind::Quote => {
             let job = native::inline_job_for(
                 block, raw,
-                FontId::proportional(body),
+                prose(ui, body),
                 pal.text_faint,
                 pal,
                 width - 24.0,
@@ -5108,7 +5043,7 @@ fn measure_block(
         Kind::Callout(_) => {
             let job = inline_job(
                 &callout_body(raw),
-                FontId::proportional(body),
+                prose(ui, body),
                 pal.text_main,
                 pal,
                 width - 28.0,
@@ -5144,12 +5079,19 @@ fn measure_block(
             galley_height(ui, job) + 6.0
         }
         Kind::Image { alt, src } => {
-            if matches!(images.get(src), Some(ImageEntry::Ready { .. })) {
+            if matches!(
+                images.get(src),
+                Some(
+                    ImageEntry::Ready { .. }
+                        | ImageEntry::Evicted(_)
+                        | ImageEntry::Loading { size: Some(_), .. }
+                )
+            ) {
                 image_block_height(images, src, width, body)
             } else {
                 let job = plain_job(
                     &image_failure_label(alt, src),
-                    FontId::proportional(body * 0.85),
+                    prose(ui, body * 0.85),
                     pal.text_faint,
                     width,
                 );
@@ -5345,7 +5287,7 @@ fn render_block(
                         selectable_label(ui,
                             egui::Label::new(native::inline_job_for(
                                 block, raw,
-                                heading_font(*level, body),
+                                heading_font(*level, &prose(ui, body)),
                                 pal.text_main,
                                 pal,
                                 width,
@@ -5363,7 +5305,7 @@ fn render_block(
                 Kind::Paragraph => {
                     selectable_label(ui,
                         egui::Label::new(native::inline_job_for(
-                            block, raw, FontId::proportional(body), pal.text_main, pal, width,
+                            block, raw, prose(ui, body), pal.text_main, pal, width,
                             highlight.as_ref().map(|range| range.start.saturating_sub(block.range.start)..range.end.saturating_sub(block.range.start)),
                         ))
                         .selectable(false),
@@ -5373,7 +5315,7 @@ fn render_block(
                 Kind::List { ordered, marker } => {
                     let job = native::inline_job_for(
                         block, raw,
-                        FontId::proportional(body),
+                        prose(ui, body),
                         pal.text_main,
                         pal,
                         width - 22.0,
@@ -5398,7 +5340,7 @@ fn render_block(
                         selectable_label(ui,
                             egui::Label::new(native::inline_job_for(
                                 block, raw,
-                                FontId::proportional(body),
+                                prose(ui, body),
                                 pal.text_faint,
                                 pal,
                                 width - 24.0,
@@ -5437,7 +5379,7 @@ fn render_block(
                             selectable_label(ui,
                                 egui::Label::new(inline_job(
                                     &text,
-                                    FontId::proportional(body),
+                                    prose(ui, body),
                                     pal.text_main,
                                     pal,
                                     width - 28.0,
@@ -5567,12 +5509,22 @@ fn render_block(
                         );
                         ui.add_space(body * 0.45);
                     }
+                    Some(
+                        ImageEntry::Evicted(size)
+                        | ImageEntry::Loading {
+                            size: Some(size), ..
+                        },
+                    ) => {
+                        ui.add_space(4.0);
+                        ui.allocate_space(image_display(*size, width));
+                        ui.add_space(body * 0.45);
+                    }
                     _ => {
                         ui.add_space(4.0);
                         selectable_label(ui,
                             egui::Label::new(plain_job(
                                 &image_failure_label(alt, src),
-                                FontId::proportional(body * 0.85),
+                                prose(ui, body * 0.85),
                                 pal.text_faint,
                                 width,
                             ))
@@ -6486,7 +6438,7 @@ mod tests {
     fn table_header_is_bold_and_cells_render_inline_styles() {
         let pal = crate::DARK;
         let text = "中文 *强调* `code` [link](target)";
-        let job = table_cell_job(text, 0..text.len(), true, 16.0, &pal, None);
+        let job = table_cell_job(text, 0..text.len(), true, FontId::proportional(16.0), &pal, None);
         assert_eq!(job.text, "中文 强调 code link");
         assert!(
             job.sections
@@ -6496,7 +6448,7 @@ mod tests {
         );
         let text = r"甲\|乙 **粗体**";
         assert_eq!(
-            table_cell_job(text, 0..text.len(), false, 16.0, &pal, None).text,
+            table_cell_job(text, 0..text.len(), false, FontId::proportional(16.0), &pal, None).text,
             "甲|乙 粗体"
         );
     }
@@ -7506,6 +7458,9 @@ mod tests {
         file.sync_draft();
         app.active_mut().unwrap().markdown_mode = Mode::Live;
         let url = format!("http://{address}/dot.png");
+        draw(&ctx, &mut app, vec![]);
+        assert!(!app.active().unwrap().markdown.images.contains_key(&url));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("markdown_remote_images"), true));
         for _ in 0..100 {
             draw(&ctx, &mut app, vec![]);
             if matches!(
@@ -7519,6 +7474,41 @@ mod tests {
         match app.active().unwrap().markdown.images.get(&url) {
             Some(ImageEntry::Ready { size, .. }) => assert_eq!(*size, [8, 5]),
             _ => panic!("remote image must finish loading without blocking the UI"),
+        }
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("markdown_remote_images"), false));
+        app.active_mut().unwrap().markdown_mode = Mode::Split;
+        draw(&ctx, &mut app, vec![]);
+        assert!(!app.active().unwrap().markdown.images.contains_key(&url));
+    }
+
+    #[test]
+    fn distant_images_are_not_requested_and_unc_is_not_a_local_file() {
+        for src in [
+            "//host/image.png",
+            r"\\host\image.png",
+            "file://host/image.png",
+        ] {
+            assert!(resolve_image_path(Path::new("."), src).is_none());
+        }
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        for mode in [Mode::Split, Mode::Live] {
+            let mut app = markdown_app();
+            let file = app.active_mut().unwrap();
+            file.draft_text = Some(format!(
+                "{}![far](far-away.png)\n",
+                "Paragraph.\n\n".repeat(160)
+            ));
+            file.sync_draft();
+            file.markdown_mode = mode;
+            draw(&ctx, &mut app, vec![]);
+            assert!(
+                !app.active()
+                    .unwrap()
+                    .markdown
+                    .images
+                    .contains_key("far-away.png")
+            );
         }
     }
 
@@ -7538,8 +7528,15 @@ mod tests {
         file.draft_text = Some("# Title\n\n![dot](dot.png)\n\nAfter.\n".to_owned());
         file.sync_draft();
         app.active_mut().unwrap().markdown_mode = Mode::Split;
-        for _ in 0..3 {
+        for _ in 0..100 {
             draw(&ctx, &mut app, vec![]);
+            if matches!(
+                app.active().unwrap().markdown.images.get("dot.png"),
+                Some(ImageEntry::Ready { .. })
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let images = &app.active().unwrap().markdown.images;
         match images.get("dot.png") {
@@ -7552,8 +7549,15 @@ mod tests {
         let file = app.active_mut().unwrap();
         file.draft_text = Some("![gone](missing.png)\n".to_owned());
         file.sync_draft();
-        for _ in 0..3 {
+        for _ in 0..100 {
             draw(&ctx, &mut app, vec![]);
+            if matches!(
+                app.active().unwrap().markdown.images.get("missing.png"),
+                Some(ImageEntry::Failed)
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(matches!(
             app.active().unwrap().markdown.images.get("missing.png"),
@@ -9362,6 +9366,80 @@ mod tests {
     }
 
     #[test]
+    fn markdown_uses_prose_in_preview_and_mono_for_code_and_source() {
+        let ctx = egui::Context::default();
+        let mut app = markdown_app();
+        app.apply_font_choice(&ctx);
+        let source = "# Reading\n\nBody 中文\n\n```txt\n012345\n```\n";
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some(source.into());
+        file.sync_draft();
+        for mode in [Mode::Live, Mode::Split, Mode::Source] {
+            app.active_mut().unwrap().markdown_mode = mode;
+            let out = draw(&ctx, &mut app, vec![]);
+            let has = |label: &str, family: FontFamily| {
+                out.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().trim() == label.trim()
+                    && t.galley.job.sections.iter().any(|s| s.format.font_id.family == family))
+            })
+            };
+            if mode != Mode::Source {
+                let body = FontFamily::Name("reading-prose".into());
+                assert!(has("Reading", body.clone()), "{mode:?}");
+                assert!(has("Body 中文", body), "{mode:?}");
+                assert!(has("012345", FontFamily::Monospace), "{mode:?}");
+            }
+            if mode != Mode::Live {
+                assert!(has(source, FontFamily::Monospace), "{mode:?}");
+            }
+        }
+        assert_eq!(app.active().unwrap().draft_text.as_deref(), Some(source));
+    }
+
+    #[test]
+    fn smooth_typing_follows_live_paragraph_list_and_quoted_text() {
+        use crate::caret_motion::{Feel, tests::positions};
+        use egui::{Event::Ime, ImeEvent};
+        for source in ["hello", "- hello", "> hello"] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            Feel::Smooth.publish(&ctx);
+            let mut app = markdown_app();
+            let file = app.active_mut().unwrap();
+            file.draft_text = Some(source.into());
+            file.sync_draft();
+            file.markdown_mode = Mode::Live;
+            file.markdown.editing = Some(Editing {
+                range: 0..source.len(),
+                text: source.into(),
+                focus: true,
+                fresh: true,
+                code: false,
+                cursor: Some(source.chars().count()),
+            });
+            for _ in 0..3 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            let (_, at) = positions(&draw(&ctx, &mut app, vec![]));
+            let event = egui::Event::Text("中".into());
+            let (start, end) = positions(&draw(&ctx, &mut app, vec![event]));
+            assert!(end > at && start == at, "{source}: {at} → {start} / {end}");
+            assert_eq!(app.active().unwrap().draft_text.as_ref().unwrap(), &format!("{source}中"));
+            let events = vec![Ime(ImeEvent::Enabled), Ime(ImeEvent::Preedit("wen".into()))];
+            let (next, pinyin) = positions(&draw(&ctx, &mut app, events));
+            assert!(at < next && next < end && end < pinyin, "{source}");
+            assert_eq!(app.active().unwrap().draft_text.as_ref().unwrap(), &format!("{source}中"));
+            for _ in 0..5 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            let events = vec![Ime(ImeEvent::Commit("文".into())), Ime(ImeEvent::Disabled)];
+            let (from, han) = positions(&draw(&ctx, &mut app, events));
+            assert!(from == pinyin && end < han && han < pinyin, "{source}");
+            assert_eq!(app.active().unwrap().draft_text.as_ref().unwrap(), &format!("{source}中文"));
+        }
+    }
+
+    #[test]
     fn live_inline_emphasis_accepts_another_star_at_the_caret() {
         for source in ["*xxx*", "# *xxx*", "**xxx**"] {
             let ctx = egui::Context::default();
@@ -9454,7 +9532,7 @@ mod tests {
             &galley.job.text[section.byte_range.clone()] == "bold"
         }).unwrap();
         assert_eq!(bold.format.font_id.family, FontFamily::Name("bold".into()));
-        assert_eq!(bold.format.font_id.size, heading_font(1, 15.0).size);
+        assert_eq!(bold.format.font_id.size, heading_size(1, 15.0));
         assert!(galley.job.sections.iter().any(|section| {
             &galley.job.text[section.byte_range.clone()] == "italic" && section.format.italics
         }));

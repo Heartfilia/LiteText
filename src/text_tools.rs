@@ -4,6 +4,7 @@ use eframe::egui;
 use std::ops::Range;
 #[path = "background_search.rs"]
 pub(crate) mod background_search;
+mod replacements;
 #[path = "indent_guides.rs"]
 pub(crate) mod indent_guides;
 #[path = "selection_matches.rs"]
@@ -635,8 +636,7 @@ pub(crate) fn replace_range_with_cursor(
 
 fn finish_large_change(file: &mut crate::LoadedFile) {
     file.character_count = file.editor_state.large.characters;
-    file.bytes = Vec::new();
-    file.lines = Vec::new();
+    file.bytes = Default::default();
     file.bytes_dirty = true;
     for (range, inserted) in file.editor_state.large.take_tool_edits() {
         file.editor_state.tools.apply_edit(range, inserted);
@@ -1215,36 +1215,40 @@ pub(crate) fn reveal_line(file: &mut crate::LoadedFile, ctx: &egui::Context, lin
     ctx.request_repaint();
 }
 
+/// Let TextEdit apply the prefix to the actual selection before a final bulk
+/// paste. Leave more complex interleavings to the native ordered event loop.
+pub(crate) fn ordered_paste(file: &mut crate::LoadedFile, ctx: &egui::Context, focus: bool) -> Option<String> {
+    if file.editor_state.composing || file.editor_state.caret_active || file.editor_state.block.is_some() {
+        return None;
+    }
+    let id = egui::Id::new(if file.editor_state.large.active { "large_editor" } else { "draft_editor" })
+        .with(file.editor_key());
+    if !ctx.memory(|m| m.has_focus(id)) && !focus { return None; }
+    let len = file.draft_text.as_ref()?.len();
+    let deferred = ctx.input_mut(|i| {
+        let index = i.events.iter().position(|event| matches!(event, egui::Event::Paste(s)
+            if s.len() >= 64 * 1024 && len.saturating_add(s.len()) >= crate::large_editor::THRESHOLD))?;
+        let edit = |e: &egui::Event| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)
+            | egui::Event::Cut | egui::Event::Copy | egui::Event::Ime(_) | egui::Event::PointerButton { .. }
+            | egui::Event::Key { pressed: true, .. });
+        if i.events[index + 1..].iter().any(edit) || i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
+            return None;
+        }
+        let defer = i.pointer.any_down() || i.events[..index].iter().any(edit);
+        let egui::Event::Paste(payload) = i.events.remove(index) else { unreachable!() };
+        Some((defer, payload))
+    });
+    let (defer, payload) = deferred?;
+    if defer { return Some(payload); }
+    bulk_paste(file, ctx, payload);
+    None
+}
+
 /// Intercept bulk paste before TextEdit can lay out the entire inserted payload
 /// in a small editor (or a viewport window). One delta undo; original files stay
 /// untouched, and the cursor is revealed through the normal large editor path.
-pub(crate) fn bulk_paste(file: &mut crate::LoadedFile, ctx: &egui::Context, focus: bool) -> bool {
-    let id = egui::Id::new(if file.editor_state.large.active {
-        "large_editor"
-    } else {
-        "draft_editor"
-    })
-    .with(file.editor_key());
-    if !focus && !ctx.memory(|m| m.has_focus(id)) {
-        return false;
-    }
-    let Some(text) = file.draft_text.as_deref() else {
-        return false;
-    };
-    let Some((event, payload)) = ctx.input(|i| {
-        i.events.iter().enumerate().find_map(|(index, event)| {
-            if let egui::Event::Paste(payload) = event
-                && payload.len() >= 64 * 1024
-                && text.len().saturating_add(payload.len()) >= crate::large_editor::THRESHOLD
-            {
-                Some((index, payload.clone()))
-            } else {
-                None
-            }
-        })
-    }) else {
-        return false;
-    };
+pub(crate) fn bulk_paste(file: &mut crate::LoadedFile, ctx: &egui::Context, payload: String) {
+    let text = file.draft_text.as_deref().expect("text editor");
     let selection = file
         .editor_state
         .pending_selection
@@ -1254,11 +1258,21 @@ pub(crate) fn bulk_paste(file: &mut crate::LoadedFile, ctx: &egui::Context, focu
             cursor.primary.index.min(cursor.secondary.index)
                 ..cursor.primary.index.max(cursor.secondary.index)
         });
-    let range = byte_at(text, selection.start)..byte_at(text, selection.end);
-    let end = selection.start + payload.chars().count();
-    ctx.input_mut(|i| {
-        i.events.remove(event);
-    });
+    // Pending selections can run backwards. Resolve both ends through the
+    // live index and avoid scanning the prefix twice at a collapsed caret.
+    let start = selection.start.min(selection.end);
+    let stop = selection.start.max(selection.end);
+    let large = &file.editor_state.large;
+    let byte = |at| {
+        if large.active && large.indexed_len == Some(text.len()) {
+            large.byte_for_char(text, at)
+        } else {
+            byte_at(text, at)
+        }
+    };
+    let first = byte(start);
+    let range = first..if start == stop { first } else { byte(stop) };
+    let end = start + payload.chars().count();
     replace_range_with_cursor(
         file,
         ctx,
@@ -1269,7 +1283,6 @@ pub(crate) fn bulk_paste(file: &mut crate::LoadedFile, ctx: &egui::Context, focu
     file.editor_state.pending_selection = Some(end..end);
     file.editor_state.focus_requested = true;
     ctx.request_repaint();
-    true
 }
 
 fn search_action(file: &mut crate::LoadedFile, ctx: &egui::Context, action: usize) {
@@ -1319,7 +1332,14 @@ fn search_action(file: &mut crate::LoadedFile, ctx: &egui::Context, action: usiz
                 .and_then(|m| m.find_at(text, range.start))
                 .is_some_and(|m| m.range() == range)
         {
-            let replacement = file.editor_state.tools.replacement_for(text, &range);
+            let replacement = match replacements::plan(&file.editor_state.tools, text, Some(&range), || false) {
+                Ok(Some(plan)) => plan.inserted,
+                Ok(None) => return,
+                Err(error) => {
+                    file.editor_state.tools.search_error = Some(error);
+                    return;
+                }
+            };
             // Replacing selects the next hit right away, like the mainstream
             // editors: each press replaces the current match and lands on the
             // following one, so repeated replaces need no extra "next".
@@ -1610,6 +1630,7 @@ impl Tools {
 
     fn prepare_matcher(&mut self, revision: (u64, u64)) -> bool {
         self.invalidate_search_if_changed(revision);
+        self.search_error = None;
         if self.query.is_empty() {
             return false;
         }
@@ -1643,7 +1664,7 @@ impl Tools {
         };
     }
 
-    /// Full enumeration is reserved for explicit count/replace-all actions.
+    #[cfg(test)]
     fn refresh_search(&mut self, text: &str, revision: (u64, u64)) {
         if self.prepare_matcher(revision) {
             self.matches = std::sync::Arc::new(
@@ -1753,17 +1774,6 @@ impl Tools {
         }
     }
 
-    fn replacement_for(&self, text: &str, range: &Range<usize>) -> String {
-        if self.regex
-            && let Some(matcher) = &self.matcher
-            && let Some(captures) = matcher.captures_at(text, range.start)
-        {
-            let mut result = String::new();
-            captures.expand(&self.replacement, &mut result);
-            return result;
-        }
-        self.replacement.clone()
-    }
 }
 
 #[cfg(test)]
@@ -1785,45 +1795,23 @@ fn navigate(matches: &[Range<usize>], from: usize, backwards: bool) -> Option<Ra
 }
 
 fn replace_all(file: &mut crate::LoadedFile, ctx: &egui::Context) {
-    file.editor_state.tools.refresh_search(
-        file.draft_text.as_deref().unwrap(),
-        (file.content_revision, file.editor_state.large.revision),
-    );
-    if file.editor_state.tools.search_error.is_some() {
-        return;
-    }
-    if file.editor_state.tools.matches.is_empty() {
-        file.editor_state.tools.not_found = true;
-        return;
-    }
     let text = file.draft_text.as_deref().unwrap();
     let tools = &mut file.editor_state.tools;
-    let replacements: Vec<_> = tools
-        .matches
-        .iter()
-        .map(|range| (range.clone(), tools.replacement_for(text, range)))
-        .collect();
-    if text.len() >= 2 * 1024 * 1024 && replacements.len() > 1000 {
-        crate::line_commands::commit_edits(file, ctx, replacements, None);
+    if !tools.prepare_matcher((file.content_revision, file.editor_state.large.revision)) {
         return;
     }
-    let mut result = String::with_capacity(text.len());
-    let mut offset = 0;
-    for (range, replacement) in &replacements {
-        result.push_str(&text[offset..range.start]);
-        result.push_str(replacement);
-        offset = range.end;
-    }
-    result.push_str(&text[offset..]);
-    let (old, new) = crate::large_editor::difference(text, &result);
-    let inserted = result[new].to_owned();
+    let plan = match replacements::plan(tools, text, None, || false) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => { tools.not_found = true; return; }
+        Err(error) => { tools.search_error = Some(error); return; }
+    };
     // Update marks per match, but commit the replacement as one undoable edit.
-    for (range, replacement) in replacements.into_iter().rev() {
-        tools.apply_edit(range, replacement.len());
+    for (range, length) in plan.edits.into_iter().rev() {
+        tools.apply_edit(range, length);
     }
     let marks = std::mem::take(&mut tools.marks);
     let bookmarks = std::mem::take(&mut tools.bookmarks);
-    replace_range(file, ctx, old, inserted);
+    replace_range(file, ctx, plan.range, plan.inserted);
     file.editor_state.tools.marks = marks;
     file.editor_state.tools.bookmarks = bookmarks;
 }
@@ -3852,7 +3840,7 @@ mod tests {
         tools.replacement = "数字${n}".to_owned();
         tools.refresh_search(text, (0, 0));
         assert_eq!(tools.matches.len(), 2);
-        assert_eq!(tools.replacement_for(text, &tools.matches[0]), "数字42");
+        assert_eq!(replacements::plan(&tools, text, Some(&tools.matches[0]), || false).unwrap().unwrap().inserted, "数字42");
         tools.query = "[".to_owned();
         tools.refresh_search(text, (0, 0));
         assert!(tools.search_error.is_some());

@@ -221,6 +221,20 @@ fn tree_clicks_expand_copy_and_reveal_without_changing_json() {
 }
 
 #[test]
+fn closing_source_releases_json_tree_but_closing_other_tabs_keeps_it() {
+    let mut app = LiteTextApp::default();
+    add(&mut app, r#"{"value":42}"#);
+    let id = app.active_id.unwrap();
+    app.open_json_view(&egui::Context::default(), false);
+    wait(&mut app.json_view);
+    app.new_document();
+    app.close_tab(app.active_id.unwrap());
+    assert!(app.json_view.result.is_some());
+    app.close_tab(id);
+    assert!(app.json_view.result.is_none() && app.json_view.pending.is_none());
+}
+
+#[test]
 fn large_tree_uses_visible_rows_and_handles_working_copy_changes() {
     let mut app = LiteTextApp::default();
     let ctx = egui::Context::default();

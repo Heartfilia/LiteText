@@ -112,18 +112,7 @@ pub(crate) fn selected_bytes(file: &LoadedFile, text: &str) -> Range<usize> {
         if large.active && large.indexed_len == Some(text.len()) {
             return large.line_byte_start(first)..large.line_byte_start(last.saturating_add(1));
         }
-        let start = if first == 0 {
-            0
-        } else {
-            text.match_indices('\n')
-                .nth(first - 1)
-                .map_or(text.len(), |(i, _)| i + 1)
-        };
-        let end = text
-            .match_indices('\n')
-            .nth(last)
-            .map_or(text.len(), |(i, _)| i + 1);
-        start..end
+        crate::editor::line_bytes(text, first..last.saturating_add(1))
     } else {
         let cursor = file.editor_state.cursor.unwrap_or_default();
         let byte = |character| {
@@ -461,8 +450,7 @@ fn apply_batch(
             .large
             .commit_prepared(file.draft_text.as_mut().unwrap(), document);
         file.character_count = file.editor_state.large.characters;
-        file.bytes.clear();
-        file.lines.clear();
+        file.bytes = Default::default();
         file.bytes_dirty = true;
         file.editor_state.selection = None;
         file.editor_state.tools.apply_edit(range, 0); // Invalidate search; marks are restored below.

@@ -203,40 +203,34 @@ fn font_feedback_reports_fallback_instead_of_claiming_success() {
             path: root.path().join("missing.ttf"),
             index: 0,
         };
-        crate::fonts::apply(&ctx, Some(&choice));
         let mut app = LiteTextApp {
             lang,
             show_settings: true,
             font_page: true,
-            workspace_font: Some(choice),
+            font_roles: crate::fonts::Profile::with_prose(choice),
             ..Default::default()
         };
+        app.apply_font_choice(&ctx);
         app.font_scan.seed(vec![]);
         for _ in 0..5 {
             draw(&ctx, &mut app, &LIGHT, vec![]);
         }
         let output = draw(&ctx, &mut app, &LIGHT, vec![]);
         let expected = if lang == Lang::ZhCn {
-            "字体不可用，已回退内置字体"
+            "Unavailable 不可用，已回退至 Noto Serif"
         } else {
-            "Font unavailable; using the built-in font"
+            "Unavailable unavailable; using Noto Serif"
         };
         option_text(&output, expected);
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == expected && t.galley.job.sections.iter().all(|section| section.format.color == LIGHT.danger))));
         let reset = ctx
-            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("font_reset_rect")))
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("font_role_reset")))
             .unwrap();
         click(&ctx, &mut app, &LIGHT, reset.center());
         let output = draw(&ctx, &mut app, &LIGHT, vec![]);
-        assert!(app.workspace_font.is_none());
-        option_text(
-            &output,
-            if lang == Lang::ZhCn {
-                "正在使用内置字体"
-            } else {
-                "Using the built-in font"
-            },
-        );
+        assert!(app.selected_installed().is_none());
+        assert!(maybe_option_text(&output, expected).is_none());
+        option_text(&output, "Noto Serif");
     }
 }
 
@@ -701,6 +695,10 @@ fn general_rows_share_one_uniform_gap() {
         "撤销步数",
         "本地历史版本",
     ];
+    for moved in ["滚动手感", "滚动速度", "界面动效", "快捷键"] {
+        assert!(maybe_option_text(&output, moved).is_none(), "{moved}");
+    }
+    option_text(&output, "操控设置");
     let mut ys: Vec<f32> = labels
         .iter()
         .map(|label| option_text(&output, label).y)
@@ -714,6 +712,59 @@ fn general_rows_share_one_uniform_gap() {
         (max - (crate::SETTINGS_ROW_HEIGHT + crate::SETTINGS_ROW_GAP)).abs() < 0.6,
         "row pitch must follow the shared control rhythm: {gaps:?}"
     );
+}
+
+#[test]
+fn scrolling_controls_change_feel_speed_and_reset_independently() {
+    for (lang, classic) in [(Lang::En, "Classic"), (Lang::ZhCn, "经典")] {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let mut app = LiteTextApp {
+            lang,
+            show_settings: true,
+            shortcuts_page: true,
+            terminal_installed: Some(vec![]),
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            draw(&ctx, &mut app, &DARK, vec![]);
+        }
+        let id = egui::Id::new("settings_scroll_feel");
+        let feel = ctx.data(|d| d.get_temp::<egui::Rect>(id.with("button_rect"))).unwrap();
+        let (slider, reset) = ctx
+            .data(|d| d.get_temp::<(egui::Rect, egui::Rect)>(egui::Id::new("settings_scroll_speed")))
+            .unwrap();
+        assert!((feel.left() - slider.left()).abs() < 1.0, "{feel:?} {slider:?}");
+        assert!(reset.left() > slider.right());
+        click(&ctx, &mut app, &DARK, slider.right_center() - egui::vec2(3., 0.));
+        assert_eq!(app.scrolling.speed, 200);
+        click(&ctx, &mut app, &DARK, feel.center());
+        for _ in 0..3 {
+            draw(&ctx, &mut app, &DARK, vec![]);
+        }
+        let choice = ctx
+            .data(|d| d.get_temp::<egui::Rect>(id.with(("option_rect", classic))))
+            .unwrap();
+        click(&ctx, &mut app, &DARK, choice.center());
+        assert_eq!(app.scrolling.feel, crate::scroll_motion::Feel::Classic);
+        assert_eq!(app.scrolling.speed, 200);
+        click(&ctx, &mut app, &DARK, reset.center());
+        assert_eq!(app.scrolling.speed, 100);
+        let motion = egui::Id::new("settings_ui_motion");
+        let button = ctx.data(|d| d.get_temp::<egui::Rect>(motion.with("button_rect"))).unwrap();
+        click(&ctx, &mut app, &DARK, button.center());
+        for _ in 0..3 {
+            draw(&ctx, &mut app, &DARK, vec![]);
+        }
+        let off = if lang == Lang::En { "Off" } else { "关闭" };
+        let choice = ctx
+            .data(|d| d.get_temp::<egui::Rect>(motion.with(("option_rect", off))))
+            .unwrap();
+        click(&ctx, &mut app, &DARK, choice.center());
+        assert!(!app.ui_motion && !crate::ui_motion::enabled(&ctx));
+        assert_eq!(app.scrolling.feel, crate::scroll_motion::Feel::Classic);
+        assert_eq!(app.typing_feel, crate::caret_motion::Feel::Smooth);
+    }
 }
 
 #[test]
@@ -777,6 +828,274 @@ fn editor_preview_dropdown_selects_all_three_modes() {
             }
         }
     }
+}
+
+#[test]
+fn font_page_opens_directly_on_roles_with_search_and_independent_reset() {
+    use crate::caret_motion::Feel;
+    use egui::Id;
+    for (lang, pal) in [(Lang::ZhCn, &DARK), (Lang::En, &LIGHT)] {
+        let zh = lang == Lang::ZhCn;
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        crate::apply_style(&ctx, pal);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+        let mut app = LiteTextApp {
+            show_settings: true,
+            font_page: true,
+            lang,
+            typing_feel: Feel::Smooth,
+            typing_effects: true,
+            ..Default::default()
+        };
+        app.apply_font_choice(&ctx);
+        app.font_scan.seed(crate::fonts::scan(&[root]));
+        let hit = |id| ctx.data(|d| d.get_temp::<egui::Rect>(id)).unwrap().center();
+        let frame = |app: &mut LiteTextApp| draw(&ctx, app, pal, vec![]);
+        for _ in 0..4 {
+            frame(&mut app);
+        }
+        let out = frame(&mut app);
+        for label in [
+            "字体样式", "系统默认", "软件内置", "Claude 风格", "自选字体", "恢复默认",
+            "Style", "System default", "Built-in", "Claude style", "Custom", "Reset to default",
+        ] {
+            assert!(maybe_option_text(&out, label).is_none(), "obsolete preset: {label}");
+        }
+        for face in ["Noto Serif", "Inter", "JetBrains Mono"] {
+            option_text(&out, face);
+        }
+        let role = |out: &egui::FullOutput, label| option_text(out, label) + egui::vec2(6., 6.);
+        let prose = if zh { "正文" } else { "Prose" };
+        let interface = if zh { "界面" } else { "Interface" };
+        let code = if zh { "代码与 HEX" } else { "Code & HEX" };
+        let header = ctx.data(|d| d.get_temp::<egui::Rect>(Id::new("settings_header_rect"))).unwrap();
+        let top = option_text(&out, prose).y;
+        assert!((header.bottom()..header.bottom() + 48.).contains(&top));
+        assert_eq!(top, option_text(&out, interface).y);
+        assert_eq!(top, option_text(&out, code).y);
+        click(&ctx, &mut app, pal, role(&out, interface));
+        frame(&mut app);
+        click(&ctx, &mut app, pal, hit(Id::new("font_search_rect")));
+        draw(
+            &ctx,
+            &mut app,
+            pal,
+            vec![egui::Event::Text("hArMoNy".into())],
+        );
+        frame(&mut app);
+        let row = hit(Id::new(("font_row", "HarmonyOS Sans".to_owned())));
+        click(&ctx, &mut app, pal, row);
+        let out = frame(&mut app);
+        assert_eq!(app.selected_installed().unwrap().family, "HarmonyOS Sans");
+        click(&ctx, &mut app, pal, role(&out, prose));
+        frame(&mut app);
+        assert!(app.selected_installed().is_none());
+        click(&ctx, &mut app, pal, hit(Id::new(("reading_face", "Inter"))));
+        let out = frame(&mut app);
+        assert!(maybe_option_text(&out, "HarmonyOS Sans").is_some());
+        click(&ctx, &mut app, pal, hit(Id::new("font_role_reset")));
+        let out = frame(&mut app);
+        option_text(&out, "Noto Serif");
+        click(&ctx, &mut app, pal, role(&out, interface));
+        assert_eq!(app.selected_installed().unwrap().family, "HarmonyOS Sans");
+        let out = frame(&mut app);
+        click(&ctx, &mut app, pal, role(&out, code));
+        let out = frame(&mut app);
+        let license = if zh { "字体许可" } else { "Font licenses" };
+        click(&ctx, &mut app, pal, role(&out, license));
+        assert!(app.font_picker.license, "license didn't open for {lang:?}");
+        let out = frame(&mut app);
+        option_text(&out, "Noto Serif · Inter · JetBrains Mono");
+        assert!(app.settings_back() && app.font_page);
+        let out = frame(&mut app);
+        option_text(&out, code);
+        assert!(app.settings_back() && !app.font_page);
+        assert_eq!(app.typing_feel, Feel::Smooth);
+        assert!(app.typing_effects);
+    }
+}
+
+#[test]
+fn font_page_keeps_typing_controls_and_font_list_within_minimum_window() {
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 420.0));
+    for lang in [Lang::En, Lang::ZhCn] {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        crate::apply_style(&ctx, &DARK);
+        let mut app = LiteTextApp {
+            show_settings: true,
+            font_page: true,
+            lang,
+            ..Default::default()
+        };
+        app.font_scan.seed(vec![]);
+        app.apply_font_choice(&ctx);
+        let mut paint = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ctx| app.settings_window(ctx, &DARK),
+            )
+        };
+        for _ in 0..5 {
+            paint();
+        }
+        let frame = paint();
+        let rect = |key| ctx.data(|d| d.get_temp::<egui::Rect>(key)).unwrap();
+        let header = rect(egui::Id::new("settings_header_rect"));
+        let chip = rect(egui::Id::new("settings_typing_feel").with("button_rect"));
+        let list = option_text(
+            &frame,
+            if lang == Lang::En {
+                "No usable system fonts found"
+            } else {
+                "没有找到可用的系统字体"
+            },
+        );
+        assert!(bounds.contains_rect(header) && bounds.contains_rect(chip));
+        assert!(
+            list.y > chip.bottom() && list.y + 16. <= bounds.bottom(),
+            "{lang:?}: {chip:?} list={list:?}"
+        );
+    }
+}
+
+#[test]
+fn font_page_line_spacing_updates_preview_without_changing_letter_spacing() {
+    use crate::typography::{LineSpacing, Spacing};
+    let ctx = egui::Context::default();
+    crate::setup_fonts(&ctx);
+    let mut app = LiteTextApp {
+        show_settings: true,
+        font_page: true,
+        lang: Lang::En,
+        text_spacing: Spacing::Comfortable,
+        ..Default::default()
+    };
+    app.font_scan.seed(vec![]);
+    for _ in 0..4 {
+        draw(&ctx, &mut app, &DARK, vec![]);
+    }
+    let sample = |app: &mut LiteTextApp| {
+        draw(&ctx, app, &DARK, vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("Order shipped") => Some(t.galley.size()),
+            _ => None,
+        }).unwrap()
+    };
+    let before = sample(&mut app);
+    let wide = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("line_spacing", "Wide")))).unwrap();
+    click(&ctx, &mut app, &DARK, wide.center());
+    assert_eq!(app.line_spacing, LineSpacing::Wide);
+    assert_eq!(LineSpacing::current(&ctx), LineSpacing::Wide);
+    assert_eq!(app.text_spacing, Spacing::Comfortable);
+    let after = sample(&mut app);
+    assert_eq!(after.x, before.x);
+    assert!(after.y > before.y);
+}
+
+#[test]
+fn font_page_typing_feel_switches_live_independently_of_delete_and_spacing() {
+    use crate::caret_motion::Feel;
+    for pal in [&DARK, &LIGHT] {
+        for lang in [Lang::ZhCn, Lang::En] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut app = LiteTextApp {
+                lang,
+                show_settings: true,
+                font_page: true,
+                typing_effects: true,
+                text_spacing: crate::typography::Spacing::Comfortable,
+                ..Default::default()
+            };
+            app.font_scan.seed(vec![]);
+            assert_eq!(app.typing_feel, Feel::Smooth);
+            let id = egui::Id::new("settings_typing_feel");
+            for _ in 0..4 {
+                draw(&ctx, &mut app, pal, vec![]);
+            }
+            let zh = lang == Lang::ZhCn;
+            let title = if zh {
+                "文字输入手感"
+            } else {
+                "Typing feel"
+            };
+            for (mode, label) in [
+                (Feel::Classic, if zh { "经典" } else { "Classic" }),
+                (Feel::Smooth, if zh { "丝滑" } else { "Smooth" }),
+            ] {
+                let output = draw(&ctx, &mut app, pal, vec![]);
+                option_text(&output, title);
+                let rect = |key| ctx.data(|d| d.get_temp::<egui::Rect>(key)).unwrap();
+                let chip = rect(id.with("button_rect"));
+                assert_eq!(chip.width(), crate::SETTINGS_SELECT_WIDTH);
+                click(&ctx, &mut app, pal, chip.center());
+                for _ in 0..3 {
+                    draw(&ctx, &mut app, pal, vec![]);
+                }
+                let option = rect(id.with(("option_rect", label)));
+                click(&ctx, &mut app, pal, option.center());
+                assert_eq!(app.typing_feel, mode);
+                assert_eq!(
+                    ctx.data(|d| d.get_temp::<Feel>(egui::Id::new("typing_feel"))),
+                    Some(mode)
+                );
+                assert!(!ctx.memory(|m| m.is_popup_open(id)));
+                assert!(app.typing_effects);
+                assert_eq!(app.text_spacing, crate::typography::Spacing::Comfortable);
+            }
+        }
+    }
+}
+
+#[test]
+fn font_page_replays_a_single_preview_at_the_selected_speed() {
+    use crate::caret_motion::Feel;
+    let ctx = egui::Context::default();
+    crate::setup_fonts(&ctx);
+    let mut app = LiteTextApp {
+        lang: Lang::En,
+        show_settings: true,
+        font_page: true,
+        typing_feel: Feel::Classic,
+        ..Default::default()
+    };
+    app.font_scan.seed(vec![]);
+    let sample = "LiteText  Aa Bb 0123\nOrder shipped  16:30";
+    let caret = |out: &egui::FullOutput| {
+        let origin = option_text(out, sample);
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points, .. }
+                if points[0].x == points[1].x && (points[0].y - origin.y).abs() < 0.1 =>
+            {
+                Some(points[0].x - origin.x)
+            }
+            _ => None,
+        })
+    };
+    for _ in 0..5 {
+        draw(&ctx, &mut app, &DARK, vec![]);
+    }
+    let idle = draw(&ctx, &mut app, &DARK, vec![]);
+    assert_eq!(caret(&idle), None);
+    let pos = option_text(&idle, sample) + egui::vec2(5., 5.);
+    let direct = caret(&click(&ctx, &mut app, &DARK, pos)).unwrap();
+    assert!(direct > 0.0);
+    app.typing_feel = Feel::Smooth;
+    let start = caret(&click(&ctx, &mut app, &DARK, pos)).unwrap();
+    let moving = caret(&draw(&ctx, &mut app, &DARK, vec![])).unwrap();
+    assert!(start < moving && moving < direct);
+    let later = ctx.run(
+        egui::RawInput {
+            time: Some(ctx.input(|i| i.time) + 4.0),
+            ..Default::default()
+        },
+        |ctx| app.settings_window(ctx, &DARK),
+    );
+    assert_eq!(caret(&later), None);
 }
 
 #[test]
@@ -857,13 +1176,15 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
             path: path.clone(),
             index: 0,
             chinese: true,
+            fixed: false,
         },
-        // With a Chinese UI this Latin-only row must not be listed.
+        // The optional Chinese-support filter hides this row.
         crate::fonts::SystemFont {
             family: "Latin Only".into(),
             path: path.clone(),
             index: 0,
             chinese: false,
+            fixed: false,
         },
     ]);
     let mut output = draw(&ctx, &mut app, &DARK, vec![]);
@@ -907,13 +1228,9 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
         draw(&ctx, &mut app, &DARK, vec![]);
     }
     let output = draw(&ctx, &mut app, &DARK, vec![]);
-    assert!(
-        output
-            .shapes
-            .iter()
-            .any(|s| matches!(&s.shape, egui::Shape::Text(t)
-        if t.galley.text() == "内置默认字体"))
-    );
+    for title in ["正文", "界面", "代码与 HEX"] {
+        option_text(&output, title);
+    }
     // Choose through the actual font settings page, not just the model.
     assert_eq!(app.text_spacing, crate::typography::Spacing::Compact);
     let anchors = |frame: &egui::FullOutput| {
@@ -936,13 +1253,13 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
         assert_eq!(app.workspace_font_size, 14.);
         assert_eq!(anchors(&draw(&ctx, &mut app, &DARK, vec![])), initial);
     }
-    // A Chinese UI hides faces that cannot set Chinese text.
-    let latin_row = ctx
-        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("font_row", "Latin Only".to_owned()))));
-    assert!(
-        latin_row.is_none(),
-        "non-Chinese fonts must be filtered out"
-    );
+    let latin = egui::Id::new(("font_row", "Latin Only".to_owned()));
+    assert!(ctx.data(|d| d.get_temp::<egui::Rect>(latin)).is_some());
+    let filter = option_text(&output, "支持中文") + egui::vec2(5., 5.);
+    click(&ctx, &mut app, &DARK, filter);
+    ctx.data_mut(|d| d.remove::<egui::Rect>(latin));
+    draw(&ctx, &mut app, &DARK, vec![]);
+    assert!(ctx.data(|d| d.get_temp::<egui::Rect>(latin)).is_none());
     // Selecting the row stores the choice and applies it live.
     let row = ctx
         .data(|d| {
@@ -950,7 +1267,7 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
         })
         .expect("the scanned family must be listed");
     click(&ctx, &mut app, &DARK, row.center());
-    let choice = app.workspace_font.clone().expect("choice stored");
+    let choice = app.selected_installed().expect("choice stored");
     assert_eq!(choice.family, "HarmonyOS Sans");
     assert_eq!(choice.path, path);
     // The current choice is painted in its own font: the preview image is a
@@ -1005,16 +1322,15 @@ fn font_page_lists_system_fonts_and_applies_the_choice() {
     click(&ctx, &mut app, &DARK, minus.center());
     assert_eq!(app.workspace_font_size, 10.0);
     let reset = ctx
-        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("font_reset_rect")))
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("font_role_reset")))
         .unwrap();
     click(&ctx, &mut app, &DARK, reset.center());
-    assert!(app.workspace_font.is_none());
-    // Outside Chinese the full list is available again.
-    app.lang = Lang::En;
+    assert!(app.selected_installed().is_none());
+    click(&ctx, &mut app, &DARK, filter);
     let _ = draw(&ctx, &mut app, &DARK, vec![]);
     let latin_row = ctx
         .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("font_row", "Latin Only".to_owned()))));
-    assert!(latin_row.is_some(), "an English UI must list every family");
+    assert!(latin_row.is_some(), "clearing the filter restores the list");
 }
 
 #[test]

@@ -16,6 +16,7 @@ mod background_io;
 mod block_select;
 mod cache_center;
 mod cache_cleanup;
+mod caret_motion;
 mod changes;
 mod clipboard_diff;
 mod command_palette;
@@ -47,6 +48,7 @@ mod json_plugin;
 mod json_tools;
 mod json_view;
 mod large_editor;
+mod large_save;
 mod line_commands;
 mod line_endings;
 mod line_tools;
@@ -69,6 +71,7 @@ mod multiline_tabs;
 mod new_window;
 mod notebook;
 mod perf;
+mod tab_resources;
 mod pinned_tabs;
 mod plugin_menu;
 mod preferences;
@@ -78,6 +81,7 @@ mod reload;
 mod rename_draft;
 mod save_all;
 mod scratch;
+mod scroll_motion;
 mod search_history;
 #[cfg(test)]
 #[path = "settings_popup_tests.rs"]
@@ -86,6 +90,8 @@ mod shortcuts;
 mod smoke;
 mod split;
 mod sql_plugin;
+#[cfg(test)]
+mod stability_tests;
 #[cfg(test)]
 #[path = "status_bar_tests.rs"]
 mod status_bar_tests;
@@ -105,6 +111,7 @@ mod typography;
 mod timing;
 mod typing_effects;
 mod ui_material;
+mod ui_motion;
 mod undo_settings;
 mod update_diagnostics;
 mod updater;
@@ -185,7 +192,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport,
-        persistence_path: Some(startup.persistence_path.clone()),
+        persistence_path: Some(startup.directory.join("app.ron")),
         ..Default::default()
     };
     eframe::run_native(
@@ -205,6 +212,7 @@ fn main() -> eframe::Result {
                     .unwrap_or_default()
             };
             app.preferences.config = Some(startup.config);
+            app.updater.begin_startup();
             app.migrate_legacy_theme();
             {
                 let _timing = timing::phase("startup.preferences");
@@ -213,7 +221,7 @@ fn main() -> eframe::Result {
                 }
                 {
                     let _timing = timing::phase("startup.workspace_font");
-                    crate::fonts::apply(&cc.egui_ctx, app.workspace_font.as_ref());
+                    app.apply_font_choice(&cc.egui_ctx);
                 }
             }
             app.initialize_diagnostics();
@@ -222,7 +230,7 @@ fn main() -> eframe::Result {
                 if let Some(transfer) = transfer {
                     app.tab_transfer = transfer;
                 } else {
-                    app.restore_session();
+                    app.restore_session_with_wake(Some(cc.egui_ctx.clone()));
                 }
             }
             {
@@ -420,9 +428,13 @@ fn setup_fonts(ctx: &egui::Context) {
 }
 
 /// The base font definitions: built-in HarmonyOS Sans, the CJK and symbol
-/// fallbacks from the platform. A user-selected workspace font is layered on
-/// top of this by [`crate::fonts::apply`].
+/// fallbacks from the platform. The three workspace roles build on this stack.
 fn build_font_definitions() -> egui::FontDefinitions {
+    base_fonts(None)
+}
+
+fn base_fonts(preferred_cjk: Option<egui::FontData>) -> egui::FontDefinitions {
+    use fonts::face::{Slot, shared};
     const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_Regular.ttf");
     const FONT_MEDIUM: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_Medium.ttf");
 
@@ -460,25 +472,21 @@ fn build_font_definitions() -> egui::FontDefinitions {
             "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", // Arch
         ],
     );
-    let mut cjk_loaded = false;
-    for path in cjk_candidates {
-        if let Some(data) = load_validated_cjk(&path) {
-            cjk_loaded = true;
-            fonts
-                .font_data
-                .insert("cjk".to_owned(), std::sync::Arc::new(data));
-            for family in [
-                FontFamily::Proportional,
-                FontFamily::Monospace,
-                FontFamily::Name("brand".into()),
-            ] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("cjk".to_owned());
-            }
-            break;
+    static CJK: Slot = Slot::new();
+    // Resolve the workspace face first so a successful PingFang selection
+    // doesn't also load a temporary Hiragino Regular collection.
+    let cjk = preferred_cjk.or_else(|| shared(&CJK, || {
+        cjk_candidates.iter().find_map(|path| load_validated_cjk(path))
+    }));
+    let cjk_loaded = cjk.is_some();
+    if let Some(data) = cjk {
+        fonts.font_data.insert("cjk".to_owned(), std::sync::Arc::new(data));
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            FontFamily::Name("brand".into()),
+        ] {
+            fonts.families.entry(family).or_default().push("cjk".to_owned());
         }
     }
 
@@ -490,29 +498,23 @@ fn build_font_definitions() -> egui::FontDefinitions {
             "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
         ],
     );
-    let mut symbols_ok = false;
-    for path in symbol_candidates {
-        if let Ok(bytes) = std::fs::read(path)
-            && let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(&bytes, 0)
-            && ab_glyph::Font::glyph_id(&font, '␀').0 != 0
-        {
-            fonts.font_data.insert(
-                "symbols".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            for family in [
-                FontFamily::Proportional,
-                FontFamily::Monospace,
-                FontFamily::Name("brand".into()),
-            ] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("symbols".to_owned());
-            }
-            symbols_ok = true;
-            break;
+    static SYMBOLS: Slot = Slot::new();
+    let symbols = shared(&SYMBOLS, || {
+        symbol_candidates.iter().find_map(|path| {
+            let data = fonts::face::read(path, 0)?;
+            let font = ab_glyph::FontRef::try_from_slice_and_index(&data.font, data.index).ok()?;
+            (ab_glyph::Font::glyph_id(&font, '␀').0 != 0).then_some(data)
+        })
+    });
+    let symbols_ok = symbols.is_some();
+    if let Some(data) = symbols {
+        fonts.font_data.insert("symbols".to_owned(), std::sync::Arc::new(data));
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            FontFamily::Name("brand".into()),
+        ] {
+            fonts.families.entry(family).or_default().push("symbols".to_owned());
         }
     }
     let _ = CONTROL_PICTURES.set(symbols_ok);
@@ -542,7 +544,8 @@ fn build_font_definitions() -> egui::FontDefinitions {
             "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
         ],
     );
-    if let Some(data) = fonts::installed_bold(&bold_latin, false) {
+    static BOLD_LATIN: Slot = Slot::new();
+    if let Some(data) = shared(&BOLD_LATIN, || fonts::installed_bold(&bold_latin, false)) {
         fonts
             .font_data
             .insert("strong-latin".into(), std::sync::Arc::new(data));
@@ -557,7 +560,8 @@ fn build_font_definitions() -> egui::FontDefinitions {
             "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
         ],
     );
-    if let Some(data) = fonts::installed_bold(&bold_cjk, true) {
+    static BOLD_CJK: Slot = Slot::new();
+    if let Some(data) = shared(&BOLD_CJK, || fonts::installed_bold(&bold_cjk, true)) {
         fonts
             .font_data
             .insert("strong-cjk".into(), std::sync::Arc::new(data));
@@ -574,18 +578,18 @@ fn build_font_definitions() -> egui::FontDefinitions {
 
 /// 读取并校验一个系统字体文件：必须能被 ab_glyph 解析，且真的包含中文字形。
 fn load_validated_cjk(path: &std::path::Path) -> Option<egui::FontData> {
-    let mut bytes = std::fs::read(path).ok()?;
-    let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, 0).ok()?;
+    let mut data = fonts::face::read(path, 0)?;
+    let font = ab_glyph::FontRef::try_from_slice_and_index(&data.font, data.index).ok()?;
     if ab_glyph::Font::glyph_id(&font, '中').0 == 0 {
         return None;
     }
-    patch_cjk_line_gap(&mut bytes);
-    Some(egui::FontData::from_owned(bytes))
+    patch_cjk_line_gap(data.font.to_mut(), data.index);
+    Some(data)
 }
 
 /// 将 sfnt/TTC 字体中 hhea 表的 lineGap 置 0。解析失败则原样返回（不影响使用）。
-fn patch_cjk_line_gap(data: &mut [u8]) {
-    let Some(base) = sfnt_base(data) else { return };
+fn patch_cjk_line_gap(data: &mut [u8], index: u32) {
+    let Some(base) = sfnt_base(data, index) else { return };
     if base + 6 > data.len() {
         return;
     }
@@ -607,15 +611,17 @@ fn patch_cjk_line_gap(data: &mut [u8]) {
     }
 }
 
-/// 返回 sfnt（含 TTC 首个字体）表目录的起始偏移。
-fn sfnt_base(data: &[u8]) -> Option<usize> {
+/// 返回 sfnt 或 TTC 中选定字面的表目录起始偏移。
+fn sfnt_base(data: &[u8], index: u32) -> Option<usize> {
     if data.len() < 12 {
         return None;
     }
     if &data[0..4] == b"ttcf" {
-        Some(u32::from_be_bytes(data.get(12..16)?.try_into().ok()?) as usize)
+        if index >= u32::from_be_bytes(data[8..12].try_into().ok()?) { return None; }
+        let at = (index as usize).checked_mul(4)?.checked_add(12)?;
+        Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
     } else {
-        Some(0)
+        (index == 0).then_some(0)
     }
 }
 
@@ -633,12 +639,6 @@ fn load_window_state(config: &config::Files) -> Option<WindowState> {
     serde_json::from_slice(&config.read(config::WINDOW).ok()?).ok()
 }
 
-fn save_window_state(config: &config::Files, ws: &WindowState) {
-    if let Ok(bytes) = serde_json::to_vec_pretty(ws) {
-        let _ = recovery::atomic_write(&config.root.join(config::WINDOW), &bytes);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 状态
 // ---------------------------------------------------------------------------
@@ -652,10 +652,14 @@ struct LiteTextApp {
     workspace_theme: workspace_theme::WorkspaceTheme,
     workspace_font_size: f32,
     text_spacing: typography::Spacing,
+    #[serde(skip)]
+    line_spacing: typography::LineSpacing,
     /// Last Markdown view chosen from the status bar. New Markdown documents
     /// open in this mode; it is persisted across app launches.
     #[serde(default)]
     markdown_mode: markdown::Mode,
+    #[serde(skip)]
+    markdown_remote_images: bool,
     /// Directory for untitled draft mirrors; `None` uses the app-data default.
     #[serde(default)]
     scratch_dir: Option<PathBuf>,
@@ -702,6 +706,12 @@ struct LiteTextApp {
     /// Optional visual feedback in source editors; legacy configurations stay off.
     #[serde(default)]
     typing_effects: bool,
+    #[serde(default)]
+    typing_feel: caret_motion::Feel,
+    #[serde(skip)]
+    scrolling: scroll_motion::Settings,
+    #[serde(skip)]
+    ui_motion: bool,
     #[serde(skip)]
     command_palette: command_palette::State,
     terminal: terminal::Settings,
@@ -728,8 +738,10 @@ struct LiteTextApp {
     cache_center_page: bool,
     #[serde(skip)]
     cache_center: cache_center::State,
-    /// 选中的工作区字体；`None` 表示内置默认栈。
-    workspace_font: Option<crate::fonts::Choice>,
+    #[serde(alias = "claude_fonts")]
+    font_roles: fonts::Profile,
+    #[serde(skip)]
+    font_picker: fonts::Picker,
     #[serde(skip)]
     font_scan: crate::fonts::Scan,
     #[serde(skip)]
@@ -773,6 +785,8 @@ struct LiteTextApp {
     show_curl_menu: bool,
     #[serde(skip)]
     recent_closed: recent_closed::State,
+    #[serde(skip)]
+    retired_tabs: Vec<u64>,
     #[serde(skip)]
     rename_draft: Option<rename_draft::Pending>,
     #[serde(skip)]
@@ -856,6 +870,8 @@ struct LiteTextApp {
     #[serde(skip)]
     background_io: background_io::State,
     #[serde(skip)]
+    output_state: new_window::outputs::State,
+    #[serde(skip)]
     pending_batch: Option<line_commands::PendingBatch>,
     #[serde(skip)]
     pending_search: Option<text_tools::background_search::PendingSearch>,
@@ -877,7 +893,13 @@ struct LiteTextApp {
     #[serde(skip)]
     update_restarting: bool,
     #[serde(skip)]
+    update_restore: Option<PathBuf>,
+    #[serde(skip)]
     pending_save: Option<linkage::PendingSave>,
+    #[serde(skip)]
+    large_save: Option<large_save::Task>,
+    #[serde(skip)]
+    saves: large_save::Queue,
     #[serde(skip)]
     last_disk_check: Option<std::time::Instant>,
     #[serde(skip)]
@@ -897,7 +919,9 @@ impl Default for LiteTextApp {
             workspace_theme: Default::default(),
             workspace_font_size: 14.0,
             text_spacing: Default::default(),
+            line_spacing: Default::default(),
             markdown_mode: markdown::Mode::Source,
+            markdown_remote_images: false,
             scratch_dir: None,
             scratch: scratch::State::default(),
             tab_mode: Default::default(),
@@ -917,6 +941,9 @@ impl Default for LiteTextApp {
             json_view: Default::default(),
             auto_save_state: Default::default(),
             typing_effects: false,
+            typing_feel: Default::default(),
+            scrolling: Default::default(),
+            ui_motion: ui_motion::default_enabled(),
             command_palette: Default::default(),
             terminal: Default::default(),
             updates: Default::default(),
@@ -931,7 +958,8 @@ impl Default for LiteTextApp {
             about_page: false,
             cache_center_page: false,
             cache_center: cache_center::State::default(),
-            workspace_font: None,
+            font_roles: Default::default(),
+            font_picker: Default::default(),
             font_scan: Default::default(),
             font_previews: Default::default(),
             shortcut_keys: Default::default(),
@@ -952,6 +980,7 @@ impl Default for LiteTextApp {
             menu_conversion_open: false,
             show_curl_menu: false,
             recent_closed: Default::default(),
+            retired_tabs: Vec::new(),
             rename_draft: None,
             text_diff: Default::default(),
             clipboard_diff: Default::default(),
@@ -991,6 +1020,7 @@ impl Default for LiteTextApp {
             io_error: None,
             open_errors: Vec::new(),
             background_io: Default::default(),
+            output_state: Default::default(),
             pending_batch: None,
             pending_search: None,
             encoding_task: None,
@@ -1002,7 +1032,10 @@ impl Default for LiteTextApp {
             pending_window_close: false,
             window_close_ready: false,
             update_restarting: false,
+            update_restore: None,
             pending_save: None,
+            large_save: None,
+            saves: Default::default(),
             last_disk_check: None,
             last_checked_tab: None,
             had_focus: false,
@@ -1021,10 +1054,8 @@ struct LoadedFile {
     name: String,
     // 内容不入持久化存储：恢复会话时从磁盘重读
     #[serde(skip)]
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
     is_binary: bool,
-    #[serde(skip)]
-    lines: Vec<String>,
     view: ViewMode,
     #[serde(default)]
     language_override: Option<String>,
@@ -1037,7 +1068,7 @@ struct LoadedFile {
     encoding: recovery::Encoding,
     /// 上次从原文件读取或成功保存的字节，用于修改判断和外部变更保护。
     #[serde(skip)]
-    saved_bytes: Vec<u8>,
+    saved_bytes: bytes::Bytes,
     #[serde(skip)]
     character_count: usize,
     #[serde(skip)]
@@ -1066,10 +1097,18 @@ struct LoadedFile {
     #[serde(skip)]
     scratch_path: Option<PathBuf>,
     #[serde(skip)]
+    mirror_proof: Option<scratch::Proof>,
+    #[serde(skip)]
     saved_generation: u64,
 }
 
 impl LoadedFile {
+    /// A fresh HEX view and the disk baseline share immutable storage. Edits
+    /// replace the view, leaving all outstanding readers on the old version.
+    fn shares_saved_bytes(&self) -> bool {
+        std::ptr::eq::<[u8]>(self.bytes.as_ref(), self.saved_bytes.as_ref())
+    }
+
     fn newline_counts(&self) -> line_endings::Counts {
         if self.editor_state.large.active && self.editor_state.large.indexed_len.is_some() {
             self.editor_state.large.newlines
@@ -1085,7 +1124,7 @@ impl LoadedFile {
             return;
         }
         let text = self.draft_text.as_deref().expect("text document");
-        let saved = self.saved_encoding.decode_as(&self.saved_bytes);
+        let saved = self.saved_encoding.saved_text(&self.saved_bytes);
         self.saved_large_revision = self.editor_state.large.import_history(
             ctx,
             self.editor_key(),
@@ -1094,6 +1133,8 @@ impl LoadedFile {
             saved.as_deref(),
         );
         self.editor_state.large.active = true;
+        // The two editors have independent revision counters.
+        self.editor_state.changes.revision = None;
         self.editor_state.large.set_encoding(text, self.encoding);
         // Transfer focus without changing the document cursor or selection.
         let key = self.editor_key();
@@ -1102,6 +1143,29 @@ impl LoadedFile {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("large_editor").with(key)));
         }
     }
+    /// Only for text freshly decoded from the saved bytes. Recovered edits
+    /// must derive their comparison baseline from the original disk version.
+    fn prepare_loaded_changes(&mut self) {
+        let Some(text) = &self.draft_text else {
+            return;
+        };
+        if self.path.as_os_str().is_empty() && self.source_path.is_none() {
+            self.prepare_changes();
+            return;
+        }
+        let large = &self.editor_state.large;
+        let (baseline, revision) = if large.active {
+            (large.line_fingerprints().to_vec(), large.revision)
+        } else {
+            (changes::lines(text), self.content_revision)
+        };
+        self.editor_state.changes = changes::Changes {
+            marked: vec![false; baseline.len()],
+            baseline: Some(baseline),
+            revision: Some(revision),
+        };
+    }
+
     fn prepare_changes(&mut self) {
         if self.editor_state.changes.baseline.is_none()
             && (!self.path.as_os_str().is_empty() || self.source_path.is_some())
@@ -1109,8 +1173,8 @@ impl LoadedFile {
         {
             let text = self
                 .saved_encoding
-                .decode_as(&self.saved_bytes)
-                .unwrap_or_else(|| recovery::Encoding::decode(&self.saved_bytes).1);
+                .saved_text(&self.saved_bytes)
+                .unwrap_or_else(|| recovery::Encoding::decode(&self.saved_bytes).1.into());
             self.editor_state.changes.baseline = Some(changes::lines(&text));
             self.editor_state.changes.revision = None;
         }
@@ -1129,19 +1193,14 @@ impl LoadedFile {
         if let Some(text) = &self.draft_text {
             match self.encoding.encode(text) {
                 Ok(bytes) => {
-                    self.bytes = bytes;
+                    self.bytes = bytes.into();
                     self.hex_preview_error = None;
                 }
                 Err(error) => {
-                    self.bytes.clear();
+                    self.bytes = Default::default();
                     self.hex_preview_error = Some(error.to_string());
                 }
             }
-            self.lines = if text.len() < large_editor::THRESHOLD {
-                text.split('\n').map(str::to_owned).collect()
-            } else {
-                Vec::new()
-            };
             self.character_count = text.chars().count();
             if self.editor_state.large.active {
                 let tools = self.editor_state.tools.clone();
@@ -1174,7 +1233,7 @@ impl LoadedFile {
                 || if self.editor_state.large.active {
                     self.saved_large_revision != Some(self.editor_state.large.revision)
                 } else {
-                    self.bytes != self.saved_bytes
+                    !self.shares_saved_bytes() && self.bytes != self.saved_bytes
                 })
     }
 
@@ -1215,11 +1274,11 @@ impl LoadedFile {
             let text = self.draft_text.as_ref().expect("text buffer");
             match self.encoding.encode(text) {
                 Ok(bytes) => {
-                    self.bytes = bytes;
+                    self.bytes = bytes.into();
                     self.hex_preview_error = None;
                 }
                 Err(error) => {
-                    self.bytes.clear();
+                    self.bytes = Default::default();
                     self.hex_preview_error = Some(error.to_string());
                 }
             }
@@ -1233,7 +1292,7 @@ impl LoadedFile {
         } else if let Some(text) = &self.draft_text {
             text.bytes().filter(|&b| b == b'\n').count() + 1
         } else {
-            self.lines.len()
+            0
         }
     }
 
@@ -1258,7 +1317,7 @@ impl LoadedFile {
         }
         self.editor_state.large.set_encoding(text, encoding);
         self.encoding = encoding;
-        self.bytes = bytes;
+        self.bytes = bytes.into();
         self.bytes_dirty = false;
         self.hex_preview_error = None;
         self.content_revision += 1;
@@ -1319,6 +1378,7 @@ type RecoveryKey = (
         bool,
         Option<PathBuf>,
         markdown::Mode,
+        Option<scratch::Proof>,
     )>,
 );
 
@@ -1349,6 +1409,12 @@ impl LiteTextApp {
             && file.encoding == file.saved_encoding;
         if !file.is_modified() || untouched_blank {
             RecoveryIndicator::Idle
+        } else if !self.restore_session_on_startup {
+            if self.has_current_draft(file) {
+                RecoveryIndicator::BackedUp
+            } else {
+                RecoveryIndicator::Pending
+            }
         } else if self.recovery_versions.get(&file.id)
             == Some(&(file.content_revision, file.editor_state.large.revision))
         {
@@ -1369,6 +1435,7 @@ impl LiteTextApp {
     }
 
     fn remember_recovered_versions(&mut self) {
+        self.scratch.remember_session(&self.files);
         self.recovery_versions = self
             .files
             .iter()
@@ -1383,45 +1450,38 @@ impl LiteTextApp {
 
     fn write_recovery(&mut self) -> std::io::Result<()> {
         self.finish_restore();
+        if new_window::finished() {
+            return Ok(());
+        }
         // Draft mirrors are authoritative for untitled tabs; flush them before
         // the session snapshot so a crash right after this write loses nothing.
         self.scratch_flush(None, true);
+        self.publish_open_paths();
         // Background workers only stage private temporary files. They can never
         // publish an older snapshot after this synchronous lifecycle barrier.
         self.invalidate_recovery_worker();
-        self.prune_io_caches();
-        if new_window::finished() {
-            return Ok(());
+        if self.scratch_stale() {
+            self.recovery_versions.clear();
+            self.recovery_key = None;
+            return Err(std::io::Error::other(tr(self.lang).scratch_write_failed));
         }
         // With startup restore disabled, keep the previous snapshot intact so
         // re-enabling the setting resumes where the user left off. Draft
         // mirrors were already flushed above and remain authoritative.
         if !self.restore_session_on_startup {
+            if self.files.iter().any(|f| {
+                f.path.as_os_str().is_empty()
+                    && f.has_unsaved_changes()
+                    && !self.has_current_draft(f)
+            }) {
+                return Err(std::io::Error::other(tr(self.lang).scratch_write_failed));
+            }
             return Ok(());
         }
         let path = self
             .recovery_path()
             .ok_or_else(|| std::io::Error::other("Application storage directory unavailable"))?;
-        let key = (
-            self.active_id,
-            self.files
-                .iter()
-                .map(|f| {
-                    (
-                        f.id,
-                        f.path.clone(),
-                        f.name.clone(),
-                        f.view,
-                        f.content_revision,
-                        f.editor_state.large.revision,
-                        f.language_override.clone(),
-                        f.pinned,
-                        f.scratch_path.clone(),
-                        f.markdown_mode,
-                    )
-                })
-                .collect(),
-        );
+        let key = self.recovery_version_key();
         let stamp = |path: &std::path::Path| {
             std::fs::metadata(path)
                 .ok()
@@ -1433,11 +1493,15 @@ impl LiteTextApp {
             self.recovery_versions.clear();
             let validate = self.recovery_key.is_none() || external_change;
             self.recovery_key = None;
-            recovery::store_buffers(&path, &self.files, self.active_id, validate)?;
+            recovery::store_workspace(&path, &self.files, self.active_id, validate, &self.scratch.deferred)?;
             self.scratch_snapshot_committed();
             self.recovery_key = Some(key);
             self.recovery_stamp = stamp(&path);
             self.remember_recovered_versions();
+        } else if !self.scratch.imports.is_empty() {
+            // A second window or a busy directory may have deferred migration
+            // after this exact snapshot was successfully written.
+            self.scratch_snapshot_committed();
         }
         self.last_recovery = Some(std::time::Instant::now());
         Ok(())
@@ -1463,7 +1527,7 @@ impl LiteTextApp {
         let Some(target) = dialog.save_file() else {
             return;
         };
-        match std::fs::write(&target, markdown_export::to_html(text, &title)) {
+        match advanced_search::export(self, &target, &markdown_export::to_html(text, &title)) {
             Ok(()) => {
                 self.io_error = None;
             }
@@ -1504,15 +1568,40 @@ impl LiteTextApp {
     }
 
     fn reject_locked_save(&mut self, id: u64) -> bool {
-        if let Some(f) = self.files.iter().find(|f| f.id == id && f.editor_state.read_only) {
-            self.io_error = Some(format!("{}: {}", f.name, if self.lang == Lang::ZhCn {"请先取消只读模式再保存"} else {"Turn off read-only mode before saving"}));
-            return true;
-        }
-        false
+        let Some(file) = self.files.iter().find(|f| f.id == id) else {
+            return false;
+        };
+        let zh = self.lang == Lang::ZhCn;
+        let message = match (
+            file.disk.unavailable.is_some(),
+            file.editor_state.read_only,
+            zh,
+        ) {
+            (true, _, true) => "文件暂不可用，请先重新加载。",
+            (true, _, false) => "File unavailable. Reload it before saving.",
+            (_, true, true) => "请先取消只读模式再保存",
+            (_, true, false) => "Turn off read-only mode before saving",
+            _ => return false,
+        };
+        self.io_error = Some(format!("{}: {message}", file.name));
+        true
     }
 
     fn save_file(&mut self, id: u64) -> bool {
-        if self.reject_locked_save(id) {return false;}
+        if self.reject_locked_save(id) {
+            return false;
+        }
+        if self.queue_repeat_save(id) {
+            return false;
+        }
+        if let Some(file) = self
+            .files
+            .iter()
+            .find(|f| f.id == id && large_save::needed(f))
+            && !file.path.as_os_str().is_empty()
+        {
+            return self.request_save_to(id, file.path.clone());
+        }
         if let Some(file) = self.files.iter_mut().find(|f| f.id == id) {
             linkage::check(file, true);
             if file.disk.pending.is_some() {
@@ -1542,12 +1631,23 @@ impl LiteTextApp {
     }
 
     fn commit_save(&mut self, id: u64, target: &std::path::Path, expected: Option<&[u8]>) -> bool {
-        if self.reject_locked_save(id) {return false;}
-        if self.files.iter().any(|f| {
-            f.id != id
-                && !f.path.as_os_str().is_empty()
-                && linkage::resolved(&f.path) == linkage::resolved(target)
-        }) {
+        self.commit_save_with_intent(id, target, expected, false)
+    }
+
+    fn commit_save_with_intent(
+        &mut self,
+        id: u64,
+        target: &std::path::Path,
+        expected: Option<&[u8]>,
+        idle: bool,
+    ) -> bool {
+        if self.reject_locked_save(id) {
+            return false;
+        }
+        if self.output_blocked(target, Some(id), idle) {
+            if idle {
+                return false;
+            }
             self.report_save_failure(
                 id,
                 target.to_path_buf(),
@@ -1555,34 +1655,16 @@ impl LiteTextApp {
             );
             return false;
         }
-        let history_root = self.history_settings.enabled.then(|| self.history_root()).flatten();
+        if self.start_large_save(id, target, large_save::Intent::Commit(expected)) {
+            return false;
+        }
         let Some(file) = self.files.iter_mut().find(|f| f.id == id) else {
             return false;
         };
-        let mirror = file.scratch_path.clone();
         let capture = local_history::Capture::before(&self.history_settings, file, target, expected);
         match recovery::save_document_checked(file, target, expected) {
             Ok(()) => {
-                if self
-                    .save_failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.document_id() == id)
-                {
-                    self.save_failure = None;
-                    self.io_error = None;
-                }
-                let path = file.path.clone();
-                if let Some(capture) = capture {
-                    self.local_history.record(history_root, &self.history_settings, file, capture);
-                }
-                self.recent_files.retain(|p| p != &path);
-                self.recent_files.insert(0, path);
-                self.recent_files.truncate(10);
-                // The document now has a real path; its untitled mirror is
-                // obsolete. Retire it before rewriting the session so a crash
-                // cannot leave both a mirror and a real-file record behind.
-                self.retire_mirror_after_save(id, mirror, target);
-                self.backup_or_report();
+                self.after_save(id, capture);
                 true
             }
             Err(error) => {
@@ -1590,6 +1672,38 @@ impl LiteTextApp {
                 self.report_save_failure(id, target.to_path_buf(), error);
                 false
             }
+        }
+    }
+
+    fn after_save(&mut self, id: u64, capture: Option<local_history::Capture>) {
+        let Some(file) = self.files.iter().find(|file| file.id == id) else {
+            return;
+        };
+        if self
+            .save_failure
+            .as_ref()
+            .is_some_and(|failure| failure.document_id() == id)
+        {
+            self.save_failure = None;
+            self.io_error = None;
+        }
+        let path = file.path.clone();
+        if let Some(capture) = capture {
+            self.local_history
+                .record(self.history_root(), &self.history_settings, file, capture);
+        }
+        self.recent_files.retain(|p| p != &path);
+        self.recent_files.insert(0, path.clone());
+        self.recent_files.truncate(10);
+        if file.has_unsaved_changes() {
+            // A newer revision still needs its own recovery copy. Keep the old
+            // mirror until a replacement has been written and committed.
+            self.invalidate_recovery_worker();
+            self.last_recovery = None;
+            self.publish_open_paths();
+        } else {
+            self.retire_mirror_after_save(id, file.scratch_path.clone(), &path);
+            self.backup_or_report();
         }
     }
 
@@ -1683,26 +1797,58 @@ impl LiteTextApp {
         }
     }
 
+    fn close_summary(&self, ui: &mut egui::Ui, ids: &[u64]) {
+        ui.memory_mut(|memory| memory.set_modal_layer(ui.layer_id()));
+        ui.set_max_width((ui.ctx().screen_rect().width() - 52.0).clamp(260.0, 520.0));
+        ui.label(tr(self.lang).close_unsaved);
+        ui.strong(if self.lang == Lang::ZhCn {
+            format!("未保存的文档（{}）", ids.len())
+        } else {
+            format!("Unsaved documents ({})", ids.len())
+        });
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() * 0.4).min(260.0))
+            .show(ui, |ui| {
+                for file in self.files.iter().filter(|file| ids.contains(&file.id)) {
+                    let label = if file.path.as_os_str().is_empty() {
+                        file.name.clone()
+                    } else {
+                        file.path.to_string_lossy().into_owned()
+                    };
+                    ui.add(egui::Label::new(label).wrap());
+                }
+            });
+    }
+
     fn file_dialogs(&mut self, ctx: &egui::Context) {
         let t = tr(self.lang);
-        if self.pending_save.is_none() {
+        if self.pending_save.is_none() && self.large_save.is_none() {
             self.external_file_notifications(ctx);
         }
         self.overwrite_dialog(ctx);
+        self.resume_close_saves(ctx);
         if self.pending_close.is_some()
+            && self.large_save.is_none()
             && self.pending_save.is_none()
             && self.save_failure.is_none()
             && !self.reload_blocks_ui()
         {
             let mut choice = 0;
+            let ids = self.closing_ids(self.pending_close.as_ref().unwrap());
+            let dirty: Vec<_> = self
+                .files
+                .iter()
+                .filter(|f| ids.contains(&f.id) && f.has_unsaved_changes())
+                .map(|f| f.id)
+                .collect();
             egui::Window::new(t.save)
                 .id(egui::Id::new("unsaved_close"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(t.close_unsaved);
-                    ui.horizontal(|ui| {
+                    self.close_summary(ui, &dirty);
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button(t.save_and_close).clicked() {
                             choice = 1;
                         }
@@ -1721,14 +1867,7 @@ impl LiteTextApp {
             if choice != 0 {
                 let action = self.pending_close.take().unwrap();
                 if choice == 1 {
-                    let ids = self.closing_ids(&action);
-                    let dirty: Vec<_> = self
-                        .files
-                        .iter()
-                        .filter(|f| ids.contains(&f.id) && f.has_unsaved_changes())
-                        .map(|f| f.id)
-                        .collect();
-                    if dirty.into_iter().all(|id| self.save_file(id)) {
+                    if self.save_before_close(&dirty) {
                         self.apply_tab_action(action);
                     } else {
                         self.pending_close = Some(action);
@@ -1768,15 +1907,14 @@ impl LiteTextApp {
             id,
             path: PathBuf::new(),
             name: format!("{} {}", tr(self.lang).untitled, number),
-            bytes: Vec::new(),
+            bytes: Default::default(),
             is_binary: false,
-            lines: Vec::new(),
             view: ViewMode::Text,
             language_override: None,
             draft_text: Some(String::new()),
             editor_state: editor::EditorState::default(),
             encoding: recovery::Encoding::default(),
-            saved_bytes: Vec::new(),
+            saved_bytes: Default::default(),
             character_count: 0,
             saved_large_revision: None,
             bytes_dirty: false,
@@ -1789,6 +1927,7 @@ impl LiteTextApp {
             markdown_mode: markdown::Mode::Source,
             markdown: markdown::State::default(),
             scratch_path: None,
+            mirror_proof: None,
             saved_generation: 0,
         };
         file.sync_draft();
@@ -1838,16 +1977,12 @@ impl LiteTextApp {
                 } else {
                     recovery::Encoding::decode(&bytes)
                 };
-                let lines: Vec<String> = if is_binary || text.len() >= large_editor::THRESHOLD {
-                    Vec::new()
-                } else {
-                    text.split('\n').map(str::to_owned).collect()
-                };
                 let id = self.next_file_id;
                 self.next_file_id += 1;
                 let character_count = text.chars().count();
                 let line_ending =
                     line_endings::Counts::of(&text).preferred(line_endings::LineEnding::default());
+                let bytes = bytes::Bytes::from(bytes);
                 self.files.push(LoadedFile {
                     pinned: false,
                     id,
@@ -1859,7 +1994,6 @@ impl LiteTextApp {
                     saved_bytes: bytes.clone(),
                     bytes,
                     is_binary,
-                    lines,
                     view: if is_binary {
                         ViewMode::Hex
                     } else {
@@ -1881,6 +2015,7 @@ impl LiteTextApp {
                     markdown_mode: markdown::Mode::Source,
                     markdown: markdown::State::default(),
                     scratch_path: None,
+                    mirror_proof: None,
                     saved_generation: 0,
                 });
                 self.apply_markdown_default_to_last();
@@ -1896,8 +2031,55 @@ impl LiteTextApp {
         }
     }
 
-    /// 启动时恢复上次会话：从磁盘重读文件内容，磁盘上已不存在的标签丢弃。
+    // An update keeps its window ID, including on rollback. Ordinary launches
+    // use a fresh ID and never consume another window's handoff.
+    fn update_snapshot_path(&self) -> Option<PathBuf> {
+        Some(self.recovery_path()?.with_file_name("update-session.json"))
+    }
+
+    fn backup_for_update(&mut self) -> std::io::Result<()> {
+        if self.saves_busy() {
+            return Err(std::io::Error::other("Save in progress"));
+        }
+        if self.restore_session_on_startup {
+            self.write_recovery()?;
+            // A failed installation may have left an earlier handoff behind.
+            // Preserve it for inspection instead of preferring it to a newer session.
+            if let Some(path) = self.update_snapshot_path().filter(|path| path.is_file()) {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                std::fs::rename(
+                    &path,
+                    path.with_file_name(format!("unresolved-update-{stamp}.json")),
+                )?;
+            }
+            return Ok(());
+        }
+        self.finish_restore();
+        self.invalidate_recovery_worker();
+        self.scratch_flush(None, true);
+        let path = self
+            .update_snapshot_path()
+            .ok_or_else(|| std::io::Error::other("No recovery directory"))?;
+        recovery::store_handoff(&path, &self.files, self.active_id)
+    }
+
+    #[cfg(test)]
     fn restore_session(&mut self) {
+        self.restore_session_with_wake(None);
+    }
+
+    fn restore_session_with_wake(&mut self, wake: Option<egui::Context>) {
+        if let Some(path) = self.update_snapshot_path().filter(|p| p.is_file()) {
+            self.updater.restored_snapshot = linkage::ReadStamp::path(&path).ok().map(|stamp| (path.clone(), stamp));
+            self.update_restore = Some(path.clone());
+            self.start_restore_with_wake(path, None, wake);
+            #[cfg(test)]
+            self.finish_restore();
+            return;
+        }
         if !self.restore_session_on_startup {
             // Explicit files from the command line still open; only the
             // automatic snapshot is skipped, and it stays on disk untouched.
@@ -1910,42 +2092,13 @@ impl LiteTextApp {
         let source = new_window::restore_path();
         #[cfg(test)]
         let source = self.recovery_path_override.clone();
-        #[cfg(not(test))]
         if let Some(path) = source {
-            let scratch = self.scratch_root();
-            self.start_restore(path, scratch);
-            return;
-        }
-        #[cfg(test)]
-        if let Some(path) = source {
-            let result = recovery::load(&path).and_then(|session| {
-                Ok(match session {
-                    Some(session) => {
-                        let active = session.active_id;
-                        let scratch_active = session.scratch_active().map(str::to_owned);
-                        let scratch_meta = session.scratch_meta();
-                        let (files, leases) = session.restore_claimed()?;
-                        background_io::Restored {
-                            files,
-                            leases,
-                            active,
-                            scratch_active,
-                            scratch_meta,
-                            drafts: scratch::scan(self.scratch_root().as_deref()),
-                        }
-                    }
-                    None => background_io::Restored {
-                        files: Vec::new(),
-                        leases: Default::default(),
-                        active: None,
-                        scratch_active: None,
-                        scratch_meta: Vec::new(),
-                        drafts: scratch::scan(self.scratch_root().as_deref()),
-                    },
-                })
-            });
-            self.apply_restored(result);
-            self.recent_files.retain(|p| p.exists());
+            self.start_restore_with_wake(path, self.scratch_root(), wake);
+            #[cfg(test)]
+            {
+                self.finish_restore();
+                self.recent_files.retain(|p| p.exists());
+            }
             return;
         }
         self.open_scratch_files();
@@ -2058,6 +2211,15 @@ impl LiteTextApp {
         let Some(file) = self.files.iter().find(|f| f.id == id) else {
             return String::new();
         };
+        let title = self.document_title(file);
+        if file.disk.unavailable.is_some() {
+            format!("! {title}")
+        } else {
+            title
+        }
+    }
+
+    fn document_title(&self, file: &LoadedFile) -> String {
         if let Some(title) = self.draft_display_title(file) {
             return title;
         }
@@ -2075,7 +2237,11 @@ impl LiteTextApp {
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect()
         };
-        if let Some(other) = self.files.iter().find(|f| f.name == *name && f.id != id) {
+        if let Some(other) = self
+            .files
+            .iter()
+            .find(|f| f.name == *name && f.id != file.id)
+        {
             let a = comps(file);
             let b = comps(other);
             let dirs = a.len().saturating_sub(1).min(b.len().saturating_sub(1));
@@ -2392,13 +2558,21 @@ impl eframe::App for LiteTextApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.updater.unconfirmed_candidate() {
+            // The installer may still roll back this process. Do not let a
+            // queued input event edit a buffer before its first complete frame.
+            raw.events.clear();
+            raw.dropped_files.clear();
+            return;
+        }
         #[cfg(target_os = "macos")]
         title_bar::sync_system_theme(raw, &self.workspace_theme);
         self.tab_drag_input(ctx, raw);
+        self.scrolling.input(ctx, raw);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.scratch_flush(None, true);
+        if self.updater.unconfirmed_candidate() { return; }
         #[cfg(test)]
         self.backup_or_report();
         #[cfg(not(test))]
@@ -2407,14 +2581,7 @@ impl eframe::App for LiteTextApp {
             self.io_error = Some(format!("Unable to save preferences: {error}"));
         }
         eframe::set_value(storage, eframe::APP_KEY, self);
-        if let Some(config) = &self.preferences.config {
-            if let Ok(bytes) = serde_json::to_vec(self) {
-                let _ = recovery::atomic_write(&config.root.join(config::LAST_SETTINGS), &bytes);
-            }
-            if let (Some(size), Some(pos)) = (self.window_size, self.window_pos) {
-                save_window_state(config, &WindowState { size, pos });
-            }
-        }
+        self.save_window_metadata();
     }
 
     fn auto_save_interval(&self) -> std::time::Duration {
@@ -2422,19 +2589,25 @@ impl eframe::App for LiteTextApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.updater.unconfirmed_candidate() { return; }
         self.diagnostic_event("INFO", "session", "Window exiting");
         self.cancel_open();
-        if let Err(error) = self.write_recovery() {
+        let backup = if self.update_restarting {
+            self.backup_for_update()
+        } else {
+            self.write_recovery()
+        };
+        if let Err(error) = backup {
             self.diagnostic_event(
                 "ERROR",
                 "recovery",
                 &format!("Exit recovery failed: kind={:?}", error.kind()),
             );
             eprintln!("Recovery save on exit failed: {error}");
+            // Do not publish an unchecked final session over the last good one.
+            return;
         }
-        if !self.update_restarting
-            && let Err(error) =
-                new_window::finish(&self.files, self.active_id, self.restore_session_on_startup)
+        if !self.update_restarting && let Err(error) = new_window::finish(self)
         {
             eprintln!("Unable to finalize window session: {error}");
         }
@@ -2448,6 +2621,9 @@ impl eframe::App for LiteTextApp {
             .then(std::time::Instant::now);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         self.text_spacing.publish(ctx);
+        self.line_spacing.publish(ctx);
+        ui_motion::publish(ctx, self.ui_motion);
+        self.typing_feel.publish(ctx);
         // Sizes are whole points: the shortcuts step by 1 and the settings
         // control has no half-point precision.
         self.workspace_font_size = if self.workspace_font_size.is_finite() {
@@ -2472,11 +2648,32 @@ impl eframe::App for LiteTextApp {
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("typing_effects_enabled"), self.typing_effects)
         });
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("markdown_remote_images"),
+                self.markdown_remote_images,
+            )
+        });
+        for file in &mut self.files {
+            if Some(file.id) != self.active_id || file.markdown_mode == markdown::Mode::Source {
+                file.markdown.release_images();
+            }
+        }
         self.poll_terminal();
         self.poll_updates();
         #[cfg(not(test))]
         self.schedule_update_check(ctx);
         self.poll_background_io(ctx);
+        if self.updater.candidate_failed() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.updater.unconfirmed_candidate() && self.restoring() {
+            self.background_io_panel(ctx);
+            self.acknowledge_startup();
+            return;
+        }
+        self.poll_large_save(ctx);
         self.poll_tab_transfer(ctx, frame);
         self.poll_search(ctx);
         // 跟踪窗口几何（外框），供退出时持久化
@@ -2535,7 +2732,7 @@ impl eframe::App for LiteTextApp {
                 .last_disk_check
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
         {
-            self.start_disk_checks(force);
+            self.start_disk_checks(ctx, force);
             self.last_disk_check = Some(std::time::Instant::now());
             self.last_checked_tab = self.active_id;
         }
@@ -2597,7 +2794,7 @@ impl eframe::App for LiteTextApp {
                 if shortcuts_blocked {
                     ui.disable();
                 }
-                if self.show_table_workspace(ui, pal) {
+                if self.unavailable_file_panel(ui, pal) || self.show_table_workspace(ui, pal) {
                     return;
                 }
                 let file = active_id.and_then(|id| self.files.iter_mut().find(|f| f.id == id));
@@ -2611,7 +2808,11 @@ impl eframe::App for LiteTextApp {
                                 self.focus_editor = None;
                             }
                         }
-                        ViewMode::Text => text_view(ui, file, pal),
+                        ViewMode::Text => {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(RichText::new(tr(self.lang).empty_file).color(pal.text_faint));
+                            });
+                        }
                         ViewMode::Hex => hex_view(
                             ui,
                             file,
@@ -2650,29 +2851,54 @@ impl eframe::App for LiteTextApp {
         self.inspector_popup_window(ctx, pal);
         // Handle save after TextEdit so this frame's input is included.
         self.finish_shortcut_save(ctx, pending_shortcut);
+        if self.updater.unconfirmed_candidate() {
+            // Render once before confirming, but leave recovery and automatic
+            // writes to a subsequent frame where rollback has been ruled out.
+            self.acknowledge_startup();
+            if self.updater.candidate_failed() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint();
+            }
+            return;
+        }
         self.save_all_tick(ctx, pal);
         // Let edits, Save As and tab-close requests reset or suspend idle save
         // before a timer that expired in this frame can write the original.
         self.auto_save_tick(ctx);
+        self.large_save_notice(ctx);
         // Flush mirrors first: a recovery snapshot may only reference a
         // mirror after it contains the current revision.
         self.scratch_flush(Some(ctx), false);
+        self.publish_open_paths();
         if self
             .last_recovery
             .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5))
+            && self.start_background_recovery()
         {
-            self.start_background_recovery();
             ctx.request_repaint();
         }
         self.background_io_panel(ctx);
         self.encoding_dialog(ctx);
         self.reload_dialog(ctx);
-        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        // File checks and update confirmation need the shorter interval.
+        // Draft-only windows can sleep until the recovery tick. Other work
+        // (including the caret, autosave and IPC) requests its own wakeups.
+        let watch_disk = self.files.iter().any(|f| !f.path.as_os_str().is_empty());
+        let interval = std::time::Duration::from_secs(if watch_disk || self.updater.awaiting_receipt() { 2 } else { 5 });
+        // Do not restart the recovery timer on each user interaction. If a
+        // capture is already overdue, its worker/debounce owns the next wake.
+        let delay = self.last_recovery
+            .and_then(|last| std::time::Duration::from_secs(5).checked_sub(last.elapsed()))
+            .map_or(interval, |left| left.min(interval));
+        let early = ctx.input(|i| std::time::Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default());
+        ctx.request_repaint_after(delay.saturating_add(early));
         if ctx.input(|i| i.viewport().close_requested()) {
             self.request_window_close(ctx);
         }
         self.file_dialogs(ctx);
-        updater::acknowledge_startup();
+        self.release_retired_tabs(ctx);
+        self.acknowledge_startup();
         self.finish_update_restart(ctx, frame);
         if let Err(error) = self.save_preferences(false) {
             self.io_error = Some(format!("Unable to save preferences: {error}"));
@@ -3439,23 +3665,24 @@ impl LiteTextApp {
                                         let p = ui.painter_at(
                                             rect.expand2(egui::vec2(TAB_FILLET_RADIUS, 0.0)),
                                         );
+                                        let (face, fill) = ui_motion::tab(ui, &resp, active, pal, false, xs[i] - origin_x);
 
                                         if active {
                                             // 贯通底部的激活标签 + 两侧外弯圆弧
                                             p.rect_filled(
-                                                rect,
+                                                face,
                                                 egui::CornerRadius {
                                                     nw: 6,
                                                     ne: 6,
                                                     sw: 0,
                                                     se: 0,
                                                 },
-                                                pal.bg_window,
+                                                fill,
                                             );
                                             for (fill_rect, circle_center) in
-                                                tab_fillet_shapes(&rect)
+                                                tab_fillet_shapes(&face)
                                             {
-                                                p.rect_filled(fill_rect, 0.0, pal.bg_window);
+                                                p.rect_filled(fill_rect, 0.0, fill);
                                                 p.circle_filled(
                                                     circle_center,
                                                     TAB_FILLET_RADIUS,
@@ -3464,12 +3691,9 @@ impl LiteTextApp {
                                             }
                                         } else {
                                             // 非激活：独立圆角与轻描边，避免相邻标签粘连。
-                                            p.rect_filled(rect, 6.0, pal.bg_elevated);
-                                            if resp.hovered() {
-                                                p.rect_filled(rect, 6.0, pal.bg_inset);
-                                            }
+                                            p.rect_filled(face, 6.0, fill);
                                             p.rect_stroke(
-                                                rect,
+                                                face,
                                                 6.0,
                                                 Stroke::new(
                                                     1.0_f32,
@@ -3630,7 +3854,7 @@ impl LiteTextApp {
         // 可切换时外圈有强调色描边；二进制固定 010，灰显、无描边、点击无效。
         if let Some(file) = self.active() {
             let is_binary = file.is_binary;
-            let enabled = !is_binary;
+            let enabled = !is_binary && file.disk.unavailable.is_none();
             let show_hex = is_binary || file.view == ViewMode::Hex;
             let mut toggled = false;
 
@@ -3725,6 +3949,9 @@ impl LiteTextApp {
 
     fn status_bar(&mut self, ctx: &egui::Context, pal: &Palette) {
         let Some(file) = self.active() else { return };
+        if file.disk.unavailable.is_some() {
+            return;
+        }
         let t = tr(self.lang);
         let info = if file.is_binary {
             t.binary_info(file.bytes.len())
@@ -3927,6 +4154,7 @@ impl LiteTextApp {
         let mut done_clicked = false;
         egui::Window::new(RichText::new(t.settings).size(15.0).strong())
             .id(egui::Id::new("system_settings"))
+            .fade_in(self.ui_motion && ctx.style().animation_time > 0.)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -3950,8 +4178,8 @@ impl LiteTextApp {
                 egui::vec2((ctx.screen_rect().width() - 56.0).clamp(320.0, 780.0), (ctx.screen_rect().height() - 80.0).clamp(260.0, 700.0))
             } else if self.font_page {
                 egui::vec2(
-                    (ctx.screen_rect().width() - 56.0).clamp(320.0, 560.0),
-                    (ctx.screen_rect().height() - 80.0).clamp(260.0, 640.0),
+                    (ctx.screen_rect().width() - 64.0).clamp(320.0, 660.0),
+                    (ctx.screen_rect().height() - 56.0).clamp(260.0, 680.0),
                 )
             } else { egui::vec2((ctx.screen_rect().width() - 80.0).clamp(280.0, 540.0), (ctx.screen_rect().height() - 100.0).clamp(180.0, 660.0)) })
             .frame(if !self.shortcuts_page && !self.diagnostics.page && !self.workspace_theme_page && !self.about_page && !self.updater.diagnostics.open && !self.cache_center_page && !self.font_page {
@@ -3964,7 +4192,7 @@ impl LiteTextApp {
                 settings_control_style(ui, pal);
                 let zh = self.lang == Lang::ZhCn;
                 let subpage = if self.shortcuts_page {
-                    Some((t.shortcuts, "shortcuts_back_rect"))
+                    Some((t.controls, "shortcuts_back_rect"))
                 } else if self.diagnostics.page {
                     Some((if zh { "诊断日志" } else { "Diagnostic logs" }, "diagnostics_back_rect"))
                 } else if self.workspace_theme_page {
@@ -4104,7 +4332,11 @@ impl LiteTextApp {
                                         let options = vec![(if zh { "否" } else { "No" }.to_owned(), false), (if zh { "是" } else { "Yes" }.to_owned(), true)];
                                         if let Some(value) = dropdown(ui, pal, egui::Id::new("settings_restore_session"),
                                             if self.restore_session_on_startup { options[1].0.clone() } else { options[0].0.clone() }, options, SETTINGS_SELECT_WIDTH) {
-                                            self.restore_session_on_startup = value; ui.ctx().request_repaint();
+                                            self.restore_session_on_startup = value;
+                                            self.invalidate_recovery_worker();
+                                            self.last_recovery = None;
+                                            self.recovery_key = None;
+                                            ui.ctx().request_repaint();
                                         }
                                     });
                                 });
@@ -4235,12 +4467,13 @@ impl LiteTextApp {
                                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings_font_rect"), font.rect));
                                 if font.clicked() {
                                     self.font_page = true;
+                                    self.font_picker = Default::default();
                                     self.font_scan.start();
                                 }
                                 ui.add_space(4.0);
-                                let shortcuts = ui_material::navigation(ui, pal, t.shortcuts, ui_material::SettingsIcon::Shortcuts);
-                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings_shortcuts_rect"), shortcuts.rect));
-                                if shortcuts.clicked() { self.shortcuts_page = true; }
+                                let controls = ui_material::navigation(ui, pal, t.controls, ui_material::SettingsIcon::Shortcuts);
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings_shortcuts_rect"), controls.rect));
+                                if controls.clicked() { self.shortcuts_page = true; }
                                 if self.diagnostics_settings.unlocked {
                                     ui.add_space(4.0);
                                     let diagnostics = ui_material::navigation(ui, pal, if zh { "诊断日志" } else { "Diagnostic logs" }, ui_material::SettingsIcon::Diagnostics);
@@ -4250,6 +4483,18 @@ impl LiteTextApp {
                             });
                             ui.add_space(SETTINGS_ROW_GAP);
                             settings_card(ui, pal, |ui| {
+                                section_header(ui, pal, "Markdown");
+                                settings_row(ui, |ui| {
+                                    ui.checkbox(&mut self.markdown_remote_images, if self.lang == Lang::ZhCn {
+                                        "允许加载 Markdown 网络图片"
+                                    } else {
+                                        "Allow remote Markdown images"
+                                    }).on_hover_text(if self.lang == Lang::ZhCn {
+                                        "开启后，预览会向图片所在网站发送请求。"
+                                    } else {
+                                        "When enabled, previews send requests to image hosts."
+                                    });
+                                });
                                 section_header(ui, pal, if self.lang == Lang::ZhCn { "终端" } else { "Terminal" });
                                 self.terminal_settings_ui(ui, pal);
                             });
@@ -4349,6 +4594,10 @@ impl LiteTextApp {
         if !self.show_settings {
             self.shortcut_recording = None;
             self.shortcut_error = None;
+            if self.font_page {
+                self.font_picker = Default::default();
+                self.font_previews.clear();
+            }
             self.diagnostics.reset_clicks();
         }
         if self.applied.as_ref() != Some(&self.workspace_theme.palette(ctx.system_theme())) {
@@ -4368,6 +4617,9 @@ impl LiteTextApp {
         } else if self.workspace_theme_page {
             self.workspace_theme_page = false;
         } else if self.font_page {
+            if std::mem::take(&mut self.font_picker.license) {
+                return true;
+            }
             self.font_page = false;
             self.font_previews.clear();
         } else if self.about_page {
@@ -4382,152 +4634,136 @@ impl LiteTextApp {
         true
     }
 
-    /// 系统设置 → 工作区字体：默认使用内置等宽字体栈，也可换成系统字体。
-    /// 扫描在后台线程执行，只读取字体文件的 name 表，选中时才加载整份文件。
+    fn apply_font_choice(&self, ctx: &egui::Context) {
+        self.font_roles.apply(ctx);
+        ctx.request_repaint();
+    }
+
+    /// 系统设置 → 工作区字体：直接按用途选择和预览字体。
     fn font_ui(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let zh = self.lang == Lang::ZhCn;
         let t = tr(self.lang);
+        if self.font_picker.license {
+            self.font_license(ui);
+            return;
+        }
+        let compact = ui.available_height() < 450.;
         settings_card(ui, pal, |ui| {
-            ui.label(RichText::new(t.font_desc).size(11.0).color(pal.text_faint))
-                .on_hover_text(if zh {
-                    "中文界面仅列出支持中文的字体。建议使用等宽字体，避免 HEX 列错位；字体不可用时回退内置字体。"
-                } else {
-                    "A Chinese UI lists only fonts with Chinese glyphs. Prefer monospaced fonts for HEX alignment. Unavailable fonts fall back to the built-in font."
-                });
-            ui.add_space(6.0);
+            if compact {
+                ui.spacing_mut().item_spacing.y = 3.;
+            }
+            self.font_role_cards(ui, pal, compact);
+            if !compact {
+                ui.separator();
+            }
             ui.horizontal(|ui| {
-                let current = self
-                    .workspace_font
-                    .as_ref()
-                    .map_or(t.font_builtin.to_owned(), |choice| choice.family.clone());
-                ui.label(RichText::new(current).size(13.0).strong());
-                let reset = ui.button(t.font_reset);
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(egui::Id::new("font_reset_rect"), reset.rect));
-                if reset.clicked() {
-                    self.workspace_font = None;
-                    crate::fonts::apply(ui.ctx(), None);
-                    ui.ctx().request_repaint();
+                ui.label(RichText::new(t.font_size).size(13.0))
+                    .on_hover_text(t.font_size_desc);
+                if compact {
+                    self.font_size_control(ui, pal, false);
+                    ui.add_space(14.);
+                    self.text_spacing.picker(ui, zh);
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.font_size_control(ui, pal, true);
+                    });
                 }
             });
-            let outcome = ui.ctx().data(|d| {
-                d.get_temp::<crate::fonts::Applied>(egui::Id::new("workspace_font_applied"))
-            });
-            let (status, color) = match outcome {
-                Some(crate::fonts::Applied::Fallback) => (
-                    if zh {
-                        "字体不可用，已回退内置字体"
-                    } else {
-                        "Font unavailable; using the built-in font"
-                    },
-                    pal.danger,
-                ),
-                _ if self.workspace_font.is_none() => (
-                    if zh {
-                        "正在使用内置字体"
-                    } else {
-                        "Using the built-in font"
-                    },
-                    pal.text_faint,
-                ),
-                Some(crate::fonts::Applied::Selected) => (
-                    if zh {
-                        "已应用于工作区"
-                    } else {
-                        "Applied to the workspace"
-                    },
-                    pal.text_faint,
-                ),
-                _ => (
-                    if zh {
-                        "已选择；启动时加载"
-                    } else {
-                        "Selected; loaded on startup"
-                    },
-                    pal.text_faint,
-                ),
+            if !compact {
+                self.text_spacing.picker(ui, zh);
+            }
+            self.line_spacing.picker(ui, zh);
+            self.font_input_controls(ui, pal);
+            let font = self.font_preview_id(ui);
+            self.text_spacing
+                .preview(ui, zh, font, pal, self.typing_feel);
+        });
+        self.font_list(ui, pal);
+    }
+
+    fn font_size_control(&mut self, ui: &mut egui::Ui, pal: &Palette, show_shortcut: bool) {
+        let reverse = ui.layout().main_dir() == egui::Direction::RightToLeft;
+        let adjust = |ui: &mut egui::Ui, increase: bool| {
+            let (label, id) = if increase {
+                ("+", "font_size_plus_rect")
+            } else {
+                ("−", "font_size_minus_rect")
             };
-            let status =
-                ui.add(egui::Label::new(RichText::new(status).size(11.0).color(color)).wrap());
+            let response = ui.add(egui::Button::new(label).min_size(egui::vec2(26.0, 22.0)));
             ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new("font_status_rect"), status.rect));
-            ui.add_space(8.0);
-            // The same value the zoom shortcuts adjust, exposed here so it is
-            // discoverable and settable without a keyboard chord.
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(t.font_size).size(13.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let plus = ui.add(egui::Button::new("+").min_size(egui::vec2(26.0, 22.0)));
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(egui::Id::new("font_size_plus_rect"), plus.rect)
-                    });
-                    let value = ui.add(
-                        egui::DragValue::new(&mut self.workspace_font_size)
-                            .speed(1.0)
-                            .range(MIN_WORKSPACE_FONT_SIZE..=MAX_WORKSPACE_FONT_SIZE)
-                            .fixed_decimals(0),
-                    );
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(egui::Id::new("font_size_value_rect"), value.rect)
-                    });
-                    let minus =
-                        ui.add(egui::Button::new("\u{2212}").min_size(egui::vec2(26.0, 22.0)));
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(egui::Id::new("font_size_minus_rect"), minus.rect)
-                    });
-                    if plus.clicked() {
-                        self.workspace_font_size = (self.workspace_font_size + 1.0)
-                            .clamp(MIN_WORKSPACE_FONT_SIZE, MAX_WORKSPACE_FONT_SIZE);
-                    }
-                    if minus.clicked() {
-                        self.workspace_font_size = (self.workspace_font_size - 1.0)
-                            .clamp(MIN_WORKSPACE_FONT_SIZE, MAX_WORKSPACE_FONT_SIZE);
-                    }
-                    if plus.clicked() || minus.clicked() || value.changed() {
-                        ui.ctx().request_repaint();
-                    }
-                    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
-                    ui.label(
-                        RichText::new(if mac {
-                            "\u{2318} + / \u{2318} \u{2212}"
-                        } else {
-                            "Ctrl + / Ctrl \u{2212}"
-                        })
-                        .size(11.0)
-                        .color(pal.text_faint),
-                    );
-                });
-            });
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(t.font_size_desc)
-                    .size(11.0)
-                    .color(pal.text_faint),
-            );
-            settings_row(ui, |ui| {
-                let label = if zh { "文字删除特效" } else { "Text deletion effects" };
-                ui.label(RichText::new(label).size(13.0)).on_hover_text(if zh {
+                .data_mut(|d| d.insert_temp(egui::Id::new(id), response.rect));
+            response.clicked()
+        };
+        let first = adjust(ui, reverse);
+        let value = ui.add(
+            egui::DragValue::new(&mut self.workspace_font_size)
+                .speed(1.0)
+                .range(MIN_WORKSPACE_FONT_SIZE..=MAX_WORKSPACE_FONT_SIZE)
+                .fixed_decimals(0),
+        );
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("font_size_value_rect"), value.rect));
+        let second = adjust(ui, !reverse);
+        if first || second {
+            let step = if first == reverse { 1. } else { -1. };
+            self.workspace_font_size = (self.workspace_font_size + step)
+                .clamp(MIN_WORKSPACE_FONT_SIZE, MAX_WORKSPACE_FONT_SIZE);
+        }
+        if first || second || value.changed() {
+            ui.ctx().request_repaint();
+        }
+        if !show_shortcut {
+            return;
+        }
+        let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+        ui.label(
+            RichText::new(if mac {
+                "\u{2318} + / \u{2318} \u{2212}"
+            } else {
+                "Ctrl + / Ctrl \u{2212}"
+            })
+            .size(11.0)
+            .color(pal.text_faint),
+        );
+    }
+
+    fn font_input_controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let zh = self.lang == Lang::ZhCn;
+        settings_row(ui, |ui| {
+            let label = if zh {
+                "文字删除特效"
+            } else {
+                "Text deletion effects"
+            };
+            ui.label(RichText::new(label).size(13.0)).on_hover_text(if zh {
                     "删除文字时从右向左擦除；输入保持正常，编辑立即生效。仅源文本编辑区。"
                 } else {
                     "Wipe deleted text from right to left; normal typing and immediate editing. Source editors only."
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let options = vec![
-                        (if zh { "否" } else { "No" }.to_owned(), false),
-                        (if zh { "是" } else { "Yes" }.to_owned(), true),
-                    ];
-                    let current = options[usize::from(self.typing_effects)].0.clone();
-                    if let Some(value) = dropdown(
-                        ui, pal, egui::Id::new("settings_typing_effects"), current, options, SETTINGS_SELECT_WIDTH,
-                    ) {
-                        self.typing_effects = value;
-                        ui.ctx().request_repaint();
-                    }
-                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let options = vec![
+                    (if zh { "否" } else { "No" }.to_owned(), false),
+                    (if zh { "是" } else { "Yes" }.to_owned(), true),
+                ];
+                let current = options[usize::from(self.typing_effects)].0.clone();
+                if let Some(value) = dropdown(
+                    ui,
+                    pal,
+                    egui::Id::new("settings_typing_effects"),
+                    current,
+                    options,
+                    SETTINGS_SELECT_WIDTH,
+                ) {
+                    self.typing_effects = value;
+                    ui.ctx().request_repaint();
+                }
             });
-            self.text_spacing.picker(ui, zh, self.workspace_font_size, pal);
         });
-        ui.add_space(8.0);
+        self.typing_feel.picker(ui, zh, pal);
+    }
+
+    fn font_list(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let t = tr(self.lang);
         self.font_scan.poll();
         let Some(fonts) = self.font_scan.list() else {
             ui.horizontal(|ui| {
@@ -4541,19 +4777,26 @@ impl LiteTextApp {
             ui.ctx().request_repaint();
             return;
         };
-        egui::ScrollArea::vertical()
-            .id_salt("font_list")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        let visible = self.installed_browser(ui, &fonts, pal);
+        let choice = self.selected_installed();
+        self.font_scroll()
+            .show_rows(ui, 26., visible.len().max(1), |ui, rows| {
                 ui.set_min_width(ui.available_width());
-                // A Chinese UI only lists faces that can actually set Chinese
-                // text; the rest would make the document fall back mid-run.
-                let visible: Vec<&crate::fonts::SystemFont> =
-                    fonts.iter().filter(|font| !zh || font.chinese).collect();
+                if visible.is_empty() {
+                    ui.label(
+                        RichText::new(self.empty_fonts())
+                            .size(12.0)
+                            .color(pal.text_faint),
+                    );
+                    return;
+                }
                 let sample_groups = ["【简中 繁體】", "[Eng 01]", "[良い]", "[한국인]"];
-                for font in visible.iter().copied() {
-                    let selected = self.workspace_font.as_ref().is_some_and(|choice| {
-                        choice.family == font.family && choice.path == font.path
+                for &index in &visible[rows] {
+                    let font = &fonts[index];
+                    let selected = choice.as_ref().is_some_and(|choice| {
+                        choice.family == font.family
+                            && choice.path == font.path
+                            && choice.index == font.index
                     });
                     // Both the name and the sample are painted with the font
                     // itself (rasterized once, cached, tinted by theme), so the
@@ -4565,7 +4808,9 @@ impl LiteTextApp {
                     );
                     let row = row
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(font.path.display().to_string());
+                        .on_hover_ui_at_pointer(|ui| {
+                            ui.label(font.path.display().to_string());
+                        });
                     // Rasterizing reads the font file; only do it for rows
                     // that are actually on screen.
                     if ui.is_rect_visible(rect) {
@@ -4669,26 +4914,9 @@ impl LiteTextApp {
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(egui::Id::new(("font_row", font.family.clone())), rect)
                     });
-                    if row.clicked() {
-                        self.workspace_font = Some(crate::fonts::Choice {
-                            family: font.family.clone(),
-                            path: font.path.clone(),
-                            index: font.index,
-                        });
-                        crate::fonts::apply(ui.ctx(), self.workspace_font.as_ref());
-                        ui.ctx().request_repaint();
+                    if row.clicked() && !selected {
+                        self.select_installed(ui.ctx(), font);
                     }
-                }
-                if visible.is_empty() {
-                    ui.label(
-                        RichText::new(if zh {
-                            "没有找到支持中文的系统字体"
-                        } else {
-                            "No usable system fonts found"
-                        })
-                        .size(12.0)
-                        .color(pal.text_faint),
-                    );
                 }
             });
     }
@@ -4781,16 +5009,11 @@ fn pill_button(ui: &mut egui::Ui, label: &str, primary: bool, pal: &Palette) -> 
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
+    let hover = ui_motion::hover(ui, &resp);
     let fill = if primary {
-        if resp.hovered() {
-            pal.accent_hover
-        } else {
-            pal.accent
-        }
-    } else if resp.hovered() {
-        pal.bg_elevated
+        pal.accent.lerp_to_gamma(pal.accent_hover, hover)
     } else {
-        Color32::TRANSPARENT
+        pal.bg_elevated.gamma_multiply(hover)
     };
     if fill != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, size.y * 0.5, fill);
@@ -4806,14 +5029,11 @@ fn new_file_icon_button(ui: &mut egui::Ui, tooltip: &str, pal: &Palette) -> egui
     let resp = resp
         .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let color = if resp.hovered() {
-        pal.accent_hover
-    } else {
-        pal.text_faint
-    };
+    let hover = ui_motion::hover(ui, &resp);
+    let color = pal.text_faint.lerp_to_gamma(pal.accent_hover, hover);
     let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(rect, 6.0, pal.bg_elevated);
+    if hover > 0. {
+        p.rect_filled(rect, 6.0, pal.bg_elevated.gamma_multiply(hover));
     }
     let icon = egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 18.0));
     let fold = 4.0;
@@ -4855,8 +5075,9 @@ fn app_menu_row(ui: &mut egui::Ui, label: &str, active: bool, pal: &Palette) -> 
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.hovered() || active {
-        ui.painter().rect_filled(rect, 5.0, pal.bg_elevated);
+    let hover = ui_motion::hover(ui, &resp);
+    if hover > 0. || active {
+        ui.painter().rect_filled(rect, 5.0, if active { pal.bg_elevated } else { pal.bg_elevated.gamma_multiply(hover) });
     }
     let font = FontId::proportional(13.0);
     let color = if !ui.is_enabled() {
@@ -4913,8 +5134,9 @@ fn settings_icon_button(
         .on_hover_cursor(egui::CursorIcon::PointingHand);
 
     let active = *open;
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 6.0, pal.bg_elevated);
+    let hover = ui_motion::hover(ui, &resp);
+    if hover > 0. {
+        ui.painter().rect_filled(rect, 6.0, pal.bg_elevated.gamma_multiply(hover));
     }
     if active {
         ui.painter()
@@ -4923,10 +5145,8 @@ fn settings_icon_button(
 
     let color = if active {
         pal.accent
-    } else if resp.hovered() {
-        pal.text_main
     } else {
-        pal.text_faint
+        pal.text_faint.lerp_to_gamma(pal.text_main, hover)
     };
     let stroke = Stroke::new(1.6_f32, color);
     let p = ui.painter();
@@ -5789,10 +6009,13 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
     file.prepare_changes();
     text_tools::find_bar(ui, file, pal, tr(lang));
     let panes = split::layout(ui, file, pal);
+    let mut deferred_paste = None;
     if ui.is_enabled() && !file.editor_state.read_only {
         editing::pair_input(file, ui.ctx());
         multi_edit::handle_input(file, ui.ctx(), focus);
-        text_tools::bulk_paste(file, ui.ctx(), focus);
+        if file.editor_state.large.active || !markdown::is_markdown(file) || file.markdown_mode == markdown::Mode::Source {
+            deferred_paste = text_tools::ordered_paste(file, ui.ctx(), focus);
+        }
     }
     // The rendered modes parse the whole buffer; huge documents keep the
     // windowed source editor instead of freezing on a full Markdown layout.
@@ -5948,11 +6171,13 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
             file.character_count = file.editor_state.large.characters;
             file.bytes_dirty = true;
             // The baseline remains available for conflict checks; do not retain a stale HEX copy.
-            file.bytes = Vec::new();
-            file.lines = Vec::new();
+            file.bytes = Default::default();
         } else {
             file.sync_draft();
         }
+    }
+    if let Some(payload) = deferred_paste {
+        text_tools::bulk_paste(file, ui.ctx(), payload);
     }
     if before_selection
         != (
@@ -5964,33 +6189,6 @@ fn draft_editor(ui: &mut egui::Ui, file: &mut LoadedFile, pal: &Palette, focus: 
     }
 }
 
-fn text_view(ui: &mut egui::Ui, file: &LoadedFile, pal: &Palette) {
-    if file.lines.is_empty() {
-        ui.centered_and_justified(|ui| {
-            ui.label(RichText::new(tr(Lang::default()).empty_file).color(pal.text_faint));
-        });
-        return;
-    }
-    const ROW_HEIGHT: f32 = 19.0;
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show_rows(ui, ROW_HEIGHT, file.lines.len(), |ui, range| {
-            for i in range {
-                ui.horizontal(|row| {
-                    row.monospace(
-                        RichText::new(format!("{:>6}  ", i + 1))
-                            .color(pal.text_faint.gamma_multiply(0.7))
-                            .size(12.0),
-                    );
-                    row.monospace(
-                        RichText::new(file.lines[i].as_str())
-                            .size(13.5)
-                            .color(pal.text_main),
-                    );
-                });
-            }
-        });
-}
 
 /// HEX 视图选项（由顶部工具栏控制）。
 #[derive(Clone, Copy)]
@@ -6119,6 +6317,9 @@ fn hex_view(
     let minimap_enabled = preview_mode != minimap::Mode::Off
         && (!markdown::is_markdown(file) || file.markdown_mode == markdown::Mode::Source);
     let minimap_id = ui.make_persistent_id(("hex_minimap", file.id));
+    if minimap_enabled {
+        tab_resources::track_hex(ui.ctx(), file.id, minimap_id);
+    }
     if !minimap_enabled {
         let cache_id = minimap_id.with("cache");
         if let Some(mut preview) = ui.ctx().data_mut(|d| d.remove_temp::<minimap::Preview>(cache_id)) {
@@ -6138,14 +6339,17 @@ fn hex_view(
             bottom: 0,
         })
         .show(ui, |ui| {
+            let salt = ("hex_rows", file.id);
             let mut scroll = egui::ScrollArea::both()
-                .id_salt(("hex_rows", file.id))
+                .id_salt(salt)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
             // Only a successful command requests scrolling. A retained selection
             // must not pin the viewport against manual scrolling or the minimap.
-            if let Some(byte) = ui.ctx().data_mut(|d| {
+            let reveal = ui.ctx().data_mut(|d| {
                 d.remove_temp::<usize>(hex_search::reveal_id(file.id))
-            }) {
+            });
+            scroll_motion::begin(ui, salt, reveal.is_some());
+            if let Some(byte) = reveal {
                 let row = byte / HEX_BYTES_PER_ROW;
                 let col = hex_col_char_x(byte % HEX_BYTES_PER_ROW);
                 let stride = row_height + ui.spacing().item_spacing.y;
@@ -6370,6 +6574,7 @@ fn hex_view(
                             }
                         });
                 });
+            scroll_motion::finish(ui, &scroll_output);
             if minimap_enabled {
                 // inner_rect excludes the vertical scrollbar; the frozen header
                 // lives outside the ScrollArea and therefore outside this rect.
@@ -7656,7 +7861,7 @@ mod tests {
         assert_ne!(second.id, first_id);
         assert_ne!(app.files[0].name, second.name);
         assert_eq!(second.draft_text.as_deref(), Some(""));
-        assert_eq!(second.lines, vec![""]);
+        assert_eq!(second.line_count(), 1);
         assert!(second.bytes.is_empty());
         assert!(second.path.as_os_str().is_empty());
         assert_eq!(app.focus_editor, Some(second.id));
@@ -7695,8 +7900,8 @@ mod tests {
         }
         let file = app.active().unwrap();
         assert_eq!(file.draft_text.as_deref(), Some("hello\nworld\n"));
-        assert_eq!(file.bytes, b"hello\nworld\n");
-        assert_eq!(file.lines, vec!["hello", "world", ""]);
+        assert_eq!(&file.bytes[..], b"hello\nworld\n");
+        assert_eq!(file.line_count(), 3);
     }
 
     #[test]

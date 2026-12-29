@@ -118,7 +118,7 @@ impl LiteTextApp {
         {
             action = Some(TabAction::OpenFolder(id));
         }
-        let reload = menu.add_enabled(has_path && !file.editor_state.read_only, egui::Button::new(if zh { "从磁盘重新加载" } else { "Reload from disk" }))
+        let reload = menu.add_enabled(has_path && (!file.editor_state.read_only || file.disk.unavailable.is_some()), egui::Button::new(if zh { "从磁盘重新加载" } else { "Reload from disk" }))
             .on_hover_text(if zh { "重新读取原文件，成功后重置标记与撤销历史；失败或取消保留工作区。" } else { "Reread disk; reset marks and undo history only on success. Cancel/failure retains the workspace." });
         menu.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::new(("reload_tab_rect", id)), reload.rect));
@@ -207,21 +207,16 @@ impl LiteTextApp {
                             )
                             .on_hover_ui(|ui| self.tab_hover_ui(ui, id));
                         let painter = ui.painter_at(rect);
+                        let (face, fill) = crate::ui_motion::tab(ui, &response, active, pal, false, index as f32);
                         painter.rect_filled(
-                            rect,
+                            face,
                             egui::CornerRadius {
                                 nw: 6,
                                 ne: 6,
                                 sw: if active { 0 } else { 6 },
                                 se: if active { 0 } else { 6 },
                             },
-                            if active {
-                                pal.bg_window
-                            } else if response.hovered() {
-                                pal.bg_inset
-                            } else {
-                                pal.bg_elevated
-                            },
+                            fill,
                         );
                         if file.has_unsaved_changes() {
                             painter.rect_filled(
@@ -235,18 +230,19 @@ impl LiteTextApp {
                         } else {
                             pal.text_faint
                         };
-                        let label: String =
-                            if file.path.as_os_str().is_empty() && file.source_path.is_none() {
-                                file.name
-                                    .rsplit(' ')
-                                    .next()
-                                    .unwrap_or(&file.name)
-                                    .chars()
-                                    .take(2)
-                                    .collect()
-                            } else {
-                                file.name.chars().take(2).collect()
-                            };
+                        let label: String = if file.disk.unavailable.is_some() {
+                            format!("!{}", file.name.chars().next().unwrap_or_default())
+                        } else if file.path.as_os_str().is_empty() && file.source_path.is_none() {
+                            file.name
+                                .rsplit(' ')
+                                .next()
+                                .unwrap_or(&file.name)
+                                .chars()
+                                .take(2)
+                                .collect()
+                        } else {
+                            file.name.chars().take(2).collect()
+                        };
                         let (title_rect, mut action) = self.split_icon(ui, id, rect, pal);
                         crate::paint_tab_label(&painter, rect, title_rect, &label, color);
                         if response.clicked() && !active && action.is_none() {

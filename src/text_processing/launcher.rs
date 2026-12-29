@@ -90,7 +90,7 @@ fn navigation(ui: &mut Ui, pal: &Palette, zh: bool, page: &mut Page, compact: bo
     let offset = ui.ctx().animate_value_with_time(
         ui.id().with(("active_bar", compact)),
         active as f32,
-        ui.style().animation_time.min(0.15),
+        crate::ui_motion::duration(ui, 0.15),
     ) * pitch;
     let width = if compact {
         pitch - 4.
@@ -307,7 +307,7 @@ impl LiteTextApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if let Some(start) = self.text_processing.changed_at {
-                            let duration = ui.style().animation_time.min(0.14);
+                            let duration = crate::ui_motion::duration(ui, 0.14);
                             let elapsed = ui.input(|i| i.time - start) as f32;
                             if elapsed < duration && duration > 0. {
                                 ui.multiply_opacity(

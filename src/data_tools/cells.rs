@@ -476,7 +476,8 @@ impl State {
             ui.painter()
                 .layout_job(metrics.single_line(text, font.clone(), pal.text_main))
         };
-        let input = TextEdit::singleline(&mut edit.value)
+        let mut preview = crate::ime::Preview::begin(&ctx, id, &edit.value);
+        let input = TextEdit::singleline(preview.buffer(&mut edit.value))
             .id(id)
             .layouter(&mut layout)
             .font(egui::TextStyle::Monospace)
@@ -485,7 +486,9 @@ impl State {
             .frame(false)
             .return_key(None)
             .lock_focus(true);
-        let response = child.add(input);
+        let mut output = crate::caret_motion::show(&mut child, input);
+        preview.finish(&ctx, &mut output);
+        let response = output.response;
         if !composing
             && !oversized
             && let Some((key, reverse)) = ctx.input(|i| {

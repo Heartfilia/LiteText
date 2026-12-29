@@ -1,5 +1,5 @@
-//! Shared settings live in the user's profile. Only these three files are copied:
-//! window registration, document recovery and local history use the data root.
+//! Shared settings live exclusively in ~/.litetext. Window registration,
+//! document recovery and local history use the separate data root.
 use std::{
     fs,
     io::{self, Write},
@@ -9,6 +9,27 @@ use std::{
 pub(crate) const PREFERENCES: &str = "preferences.json";
 pub(crate) const WINDOW: &str = "window.json";
 pub(crate) const LAST_SETTINGS: &str = "last-settings.json";
+
+/// Bound cross-process contention. Callers retain pending state on timeout.
+pub(crate) fn lock_for(file: &fs::File, wait: std::time::Duration) -> io::Result<()> {
+    use fs2::FileExt;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock_exclusive() {
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "文件锁繁忙，请重试 / File lock busy; please retry",
+                    ));
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(3)));
+            }
+            result => return result,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -35,31 +56,14 @@ pub(crate) struct Files {
 
 impl Files {
     pub(crate) fn for_user() -> Option<Self> {
-        let data = eframe::storage_dir("LiteText")?;
-        let root = profile_dir().unwrap_or_else(|| data.clone());
-        Some(Self { root, data })
+        Some(Self {
+            root: profile_dir()?,
+            data: eframe::storage_dir("LiteText")?,
+        })
     }
 
-    // A populated update directory does not imply any settings were migrated.
-    // Check each file independently, including when another window is starting.
     pub(crate) fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        let dest = self.root.join(name);
-        match read_file(&dest) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound && self.root != self.data => {}
-            result => return result,
-        }
-        let bytes = read_file(&self.data.join(name))?;
-        if let Err(err) = publish(&dest, &bytes) {
-            // Another process may have published a newer value. If the
-            // profile is read-only, use the original and retry next launch.
-            match read_file(&dest) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    log::warn!("Unable to migrate {name}: {err}");
-                }
-                current => return current,
-            }
-        }
-        Ok(bytes)
+        read_file(&self.root.join(name))
     }
 }
 

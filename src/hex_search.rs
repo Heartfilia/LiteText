@@ -506,8 +506,9 @@ mod tests {
         let mut app = LiteTextApp::default();
         app.new_document();
         let file = app.active_mut().unwrap();
-        file.bytes = vec![0; 131_072];
-        file.bytes[65535..65538].copy_from_slice(b"abc");
+        let mut bytes = vec![0; 131_072];
+        bytes[65535..65538].copy_from_slice(b"abc");
+        file.bytes = bytes.into();
         for reverse in [false, true] {
             let mut scan = Scan::new(&file.bytes, b"abc".to_vec(), None, reverse).unwrap();
             assert_eq!(scan.step(&file.bytes, 65536), Poll::Pending);
@@ -540,8 +541,9 @@ mod tests {
         app.new_document();
         let file = app.active_mut().unwrap();
         file.view = ViewMode::Hex;
-        file.bytes = vec![0; 80_000];
-        file.bytes[4095..4098].copy_from_slice(b"abc");
+        let mut bytes = vec![0; 80_000];
+        bytes[4095..4098].copy_from_slice(b"abc");
+        file.bytes = bytes.into();
         let old = file.clone();
         let frame = |app: &mut LiteTextApp, key: egui::KeyboardShortcut, text: &str| {
             let mut events = vec![];

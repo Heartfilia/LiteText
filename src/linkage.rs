@@ -17,6 +17,13 @@ pub(crate) enum External {
 
 #[derive(Clone, Default)]
 pub(crate) struct DiskState {
+    /// A pinned path restored without a buffer. No disk baseline exists until
+    /// a successful read; never save or compare the empty storage as content.
+    pub unavailable: Option<String>,
+    /// Cached for the lifetime of this saved baseline. Reset on save/reload.
+    pub baseline_hash: std::sync::OnceLock<[u8; 32]>,
+    /// Recovered edits whose original disk contents could not be verified.
+    pub unverified: bool,
     pub checked: bool,
     pub stamp: Option<(u64, SystemTime)>,
     pub pending: Option<External>,
@@ -31,7 +38,7 @@ pub(crate) struct DiskState {
 }
 
 /// A best-effort stable read token, not a cross-process filesystem lock.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReadStamp {
     len: u64,
     modified: SystemTime,
@@ -45,6 +52,17 @@ pub(crate) struct ReadStamp {
 }
 
 impl ReadStamp {
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        #[cfg(unix)]
+        {
+            (self.device, self.inode)
+        }
+        #[cfg(windows)]
+        {
+            self.identity.parts()
+        }
+    }
+
     pub(crate) fn file(file: &std::fs::File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         #[cfg(unix)]
@@ -71,10 +89,16 @@ impl ReadStamp {
 mod windows_identity {
     use std::{ffi::c_void, fs::File, io, os::windows::io::AsRawHandle};
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub(super) struct Identity {
         volume: u32,
         index: u64,
+    }
+
+    impl Identity {
+        pub(super) fn parts(&self) -> (u64, u64) {
+            (u64::from(self.volume), self.index)
+        }
     }
 
     // Win32 BY_HANDLE_FILE_INFORMATION, including all fields required by the ABI.
@@ -138,6 +162,25 @@ pub(crate) fn stamp(path: &Path) -> io::Result<(u64, SystemTime)> {
     Ok((metadata.len(), metadata.modified()?))
 }
 
+/// Compare every byte, including EOF, without allocating another document.
+/// Treat short reads as progress and propagate errors to the conflict guard.
+pub(crate) fn matches_bytes(path: &Path, mut expected: &[u8]) -> io::Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = vec![0; expected.len().clamp(1, 128 * 1024)];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(expected.is_empty()),
+            Ok(n) => match expected.strip_prefix(&buffer[..n]) {
+                Some(rest) => expected = rest,
+                None => return Ok(false),
+            },
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn resolved(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| {
         let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -151,7 +194,10 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn check(file: &mut LoadedFile, force: bool) {
-    if file.path.as_os_str().is_empty() || file.disk.pending.is_some() {
+    if file.path.as_os_str().is_empty()
+        || file.disk.pending.is_some()
+        || file.disk.unavailable.is_some()
+    {
         return;
     }
     let result = stamp(&file.path);
@@ -164,9 +210,9 @@ pub(crate) fn check(file: &mut LoadedFile, force: bool) {
     }
     file.disk.checked = true;
     file.disk.stamp = result.ok();
-    let pending = match std::fs::read(&file.path) {
-        Ok(bytes) if bytes != file.saved_bytes => Some(External::Changed),
-        Ok(_) => None,
+    let pending = match matches_bytes(&file.path, &file.saved_bytes) {
+        Ok(false) => Some(External::Changed),
+        Ok(true) => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(External::Missing),
         Err(error) => Some(External::Unreadable(error.to_string())),
     };
@@ -222,12 +268,8 @@ pub(crate) fn reload(file: &mut LoadedFile) -> io::Result<()> {
     file.encoding = encoding;
     file.saved_encoding = encoding;
     file.character_count = text.chars().count();
-    file.lines = if !binary && text.len() < crate::large_editor::THRESHOLD {
-        text.split('\n').map(str::to_owned).collect()
-    } else {
-        Vec::new()
-    };
     file.draft_text = (!binary).then_some(text);
+    let bytes = bytes::Bytes::from(bytes);
     file.bytes = bytes.clone();
     file.saved_bytes = bytes;
     file.saved_generation += 1;
@@ -256,6 +298,30 @@ pub(crate) struct PendingSave {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_disk_comparison_checks_prefix_boundaries_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("comparison.bin");
+        assert_eq!(
+            matches_bytes(&path, &[]).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let mut bytes = vec![0; 2 * 128 * 1024 + 3];
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches_bytes(&path, &bytes).unwrap());
+        for at in [0, 131_071, 131_072, bytes.len() - 1] {
+            bytes[at] = 1;
+            assert!(!matches_bytes(&path, &bytes).unwrap());
+            bytes[at] = 0;
+        }
+        assert!(!matches_bytes(&path, &bytes[..bytes.len() - 1]).unwrap());
+        bytes.push(0);
+        assert!(!matches_bytes(&path, &bytes).unwrap());
+        std::fs::write(&path, []).unwrap();
+        assert!(matches_bytes(&path, &[]).unwrap());
+        assert!(!matches_bytes(&path, &[0]).unwrap());
+    }
 
     #[cfg(windows)]
     #[test]
@@ -294,7 +360,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         recovery::store_buffers(&snapshot, &app.files, app.active_id, false).unwrap();
         let restored = recovery::load(&snapshot).unwrap().unwrap().restore();
-        assert_eq!(restored[0].bytes, original);
+        assert_eq!(&restored[0].bytes[..], original);
         assert!(restored[0].path.as_os_str().is_empty());
         assert!(restored[0].source_path.is_some());
     }

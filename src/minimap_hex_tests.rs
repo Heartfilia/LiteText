@@ -75,7 +75,7 @@ fn hex_preview_off_prevents_hover_and_can_be_reenabled() {
     let mut app = LiteTextApp::default();
     app.new_document();
     let file = app.active_mut().unwrap();
-    file.bytes = vec![0x42; 16_000];
+    file.bytes = vec![0x42; 16_000].into();
     let original = file.bytes.clone();
     let ctx = egui::Context::default();
     let key = egui::Id::new("editor_preview_mode");
@@ -133,7 +133,7 @@ fn dynamic_hex_minimap_does_not_reveal_without_a_vertical_scrollbar() {
     let mut app = LiteTextApp::default();
     app.new_document();
     let file = app.active_mut().unwrap();
-    file.bytes = vec![0x42; 32];
+    file.bytes = vec![0x42; 32].into();
     let original = file.bytes.clone();
     let ctx = egui::Context::default();
     let mut selection = Some((1, 3));
@@ -183,7 +183,7 @@ fn hex_minimap_excludes_header_and_scrollbar_and_navigates_without_editing() {
     let mut app = LiteTextApp::default();
     app.new_document();
     let file = app.active_mut().unwrap();
-    file.bytes = vec![0x42; 160_000];
+    file.bytes = vec![0x42; 160_000].into();
     let original = file.bytes.clone();
     let ctx = egui::Context::default();
     let mut selection = Some((17, 23));
@@ -458,7 +458,7 @@ fn hex_minimap_is_not_created_for_markdown_live_or_split() {
     app.new_document();
     let file = app.active_mut().unwrap();
     file.path = PathBuf::from("notes.md");
-    file.bytes = vec![b'x'; 16_000];
+    file.bytes = vec![b'x'; 16_000].into();
     assert!(markdown::is_markdown(file));
     for mode in [
         markdown::Mode::Live,

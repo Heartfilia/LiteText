@@ -129,11 +129,11 @@ impl LiteTextApp {
         {
             return;
         }
-        let Some(file) = self
-            .files
-            .iter()
-            .find(|file| file.id == id && !file.editor_state.read_only && !file.path.as_os_str().is_empty())
-        else {
+        let Some(file) = self.files.iter().find(|file| {
+            file.id == id
+                && (!file.editor_state.read_only || file.disk.unavailable.is_some())
+                && !file.path.as_os_str().is_empty()
+        }) else {
             return;
         };
         // An automatic request can never discard local edits or an explicit
@@ -172,7 +172,11 @@ impl LiteTextApp {
             self.reload_task = None;
             return;
         };
-        let encoding = (!file.is_binary).then_some(file.saved_encoding);
+        let mode = if file.disk.unavailable.is_some() {
+            background_io::ReadMode::Restore(file.saved_encoding)
+        } else {
+            background_io::ReadMode::Open((!file.is_binary).then_some(file.saved_encoding))
+        };
         let path = task.path.clone();
         let (cancel, progress, total, phase) = (
             task.cancel.clone(),
@@ -185,15 +189,16 @@ impl LiteTextApp {
         task.progress.store(0, Ordering::Relaxed);
         task.total.store(0, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let result = if encoding == Some(recovery::Encoding::Lossy) {
+            let result = if matches!(
+                mode,
+                background_io::ReadMode::Open(Some(recovery::Encoding::Lossy))
+            ) {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "Unknown/lossy encoding: use Reopen with encoding to choose the correct encoding; working copy retained",
                 ))
             } else {
-                background_io::load_with_progress(
-                    &path, &cancel, &progress, &total, &phase, encoding,
-                )
+                background_io::load_with_progress(&path, &cancel, &progress, &total, &phase, mode)
             };
             let _ = sender.send(result);
         });
@@ -218,7 +223,7 @@ impl LiteTextApp {
                 Ok(result) => {
                     if !self.files.iter().any(|file| {
                         file.id == task.id
-                            && !file.editor_state.read_only
+                            && (!file.editor_state.read_only || file.disk.unavailable.is_some())
                             && file.path == task.path
                             && revision(file) == task.revision
                     }) {
@@ -226,6 +231,13 @@ impl LiteTextApp {
                     }
                     match result.and_then(|file| {
                         linkage::validate_loaded(&file)?;
+                        if self.files.iter().any(|other| {
+                            other.id != task.id
+                                && (other.path == file.path
+                                    || other.scratch_path.as_ref() == Some(&file.path))
+                        }) {
+                            return Err(std::io::Error::other(crate::tr(self.lang).target_open));
+                        }
                         Ok(file)
                     }) {
                         Ok(mut loaded) => {
@@ -237,10 +249,13 @@ impl LiteTextApp {
                             let cursor = relocated_cursor(file, &loaded);
                             loaded.id = file.id;
                             loaded.pinned = file.pinned;
+                            if file.disk.unavailable.is_some() {
+                                loaded.line_ending = file.line_ending;
+                            }
                             // A reload replaces the working copy; the old edit
                             // mirror no longer describes this tab.
                             if let Some(mirror) = file.scratch_path.take() {
-                                let _ = crate::scratch::remove(&mirror);
+                                self.scratch.retire_reloaded(file.id, &mirror);
                             }
                             loaded.content_revision = file.content_revision + 1;
                             loaded.saved_generation = file.saved_generation + 1;
@@ -353,8 +368,11 @@ impl LiteTextApp {
                 if let Some(file) = self.files.iter_mut().find(|file| file.id == task.id) {
                     file.disk.reload_error = Some(error);
                     file.disk.notice_dismissed = false;
-                    // A previously clean copy now needs inline recovery too.
-                    file.content_revision += 1;
+                    // A previously clean working copy now needs inline recovery.
+                    // A path-only tab still has no content to snapshot.
+                    if file.disk.unavailable.is_none() {
+                        file.content_revision += 1;
+                    }
                 }
             } else {
                 self.reload_task = Some(task);

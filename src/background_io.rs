@@ -17,6 +17,10 @@ type RestoredSession = io::Result<Restored>;
 
 /// Session tabs plus the untitled drafts mirrored in the scratch directory.
 pub(crate) struct Restored {
+    deferred: recovery::Deferred,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) imports: crate::scratch::Imports,
+    pub(crate) rewrites: crate::scratch::PendingRewrites,
     pub(crate) leases: std::collections::HashMap<PathBuf, std::fs::File>,
     pub(crate) files: Vec<LoadedFile>,
     pub(crate) active: Option<u64>,
@@ -35,7 +39,7 @@ pub(crate) struct State {
     pub(crate) recovery: Option<Recovering>,
     capturing: Option<Capturing>,
     disk: Option<mpsc::Receiver<Vec<DiskResult>>>,
-    baselines: std::collections::HashMap<u64, (u64, Arc<Vec<u8>>)>,
+    force_disk_recheck: bool,
     restoring: Option<mpsc::Receiver<RestoredSession>>,
     queued_total: usize,
     completed: usize,
@@ -82,6 +86,11 @@ fn stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
+pub(crate) enum ReadMode {
+    Open(Option<recovery::Encoding>),
+    Restore(recovery::Encoding),
+}
+
 pub(crate) fn load_with_encoding(
     path: &Path,
     cancel: &AtomicBool,
@@ -89,7 +98,14 @@ pub(crate) fn load_with_encoding(
     total: &AtomicU64,
     explicit: Option<recovery::Encoding>,
 ) -> io::Result<LoadedFile> {
-    load_with_progress(path, cancel, progress, total, &AtomicU8::new(0), explicit)
+    load_with_progress(
+        path,
+        cancel,
+        progress,
+        total,
+        &AtomicU8::new(0),
+        ReadMode::Open(explicit),
+    )
 }
 
 pub(crate) fn load_with_progress(
@@ -98,9 +114,9 @@ pub(crate) fn load_with_progress(
     progress: &AtomicU64,
     total: &AtomicU64,
     phase: &AtomicU8,
-    explicit: Option<recovery::Encoding>,
+    mode: ReadMode,
 ) -> io::Result<LoadedFile> {
-    load_inner(path, cancel, progress, total, phase, explicit, || {})
+    load_inner(path, cancel, progress, total, phase, mode, || {})
 }
 
 fn load_inner(
@@ -109,7 +125,7 @@ fn load_inner(
     progress: &AtomicU64,
     total: &AtomicU64,
     phase: &AtomicU8,
-    explicit: Option<recovery::Encoding>,
+    mode: ReadMode,
     after_read: impl FnOnce(),
 ) -> io::Result<LoadedFile> {
     let _timing = crate::timing::phase("open.read_decode_index");
@@ -159,17 +175,27 @@ fn load_inner(
     }
     phase.store(1, Ordering::Relaxed);
     let decode_timing = crate::timing::phase("open.decode");
-    let binary = explicit.is_none() && crate::detect_binary(&bytes);
-    let (encoding, text) = if let Some(encoding) = explicit {
-        (encoding, encoding.decode_explicit(&bytes)?)
-    } else if binary {
-        (recovery::Encoding::default(), String::new())
-    } else {
-        recovery::Encoding::decode(&bytes)
+    let (binary, encoding, text) = match mode {
+        ReadMode::Open(Some(encoding)) => (false, encoding, encoding.decode_explicit(&bytes)?),
+        ReadMode::Open(None) => recovery::Encoding::default().decode_restored(&bytes),
+        ReadMode::Restore(encoding) => encoding.decode_restored(&bytes),
     };
     drop(decode_timing);
     phase.store(2, Ordering::Relaxed);
     let _index_timing = crate::timing::phase("open.index_baseline");
+    let mut editor_state = editor::EditorState::default();
+    let (character_count, newlines) = if crate::large_editor::needs_windowing(&text) {
+        let mut large =
+            crate::large_editor::State::for_open(&text, || cancel.load(Ordering::Relaxed))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "Loading cancelled"))?;
+        large.set_encoding(&text, encoding);
+        let counts = (large.characters, large.newlines);
+        editor_state.large = large;
+        counts
+    } else {
+        (text.chars().count(), crate::line_endings::Counts::of(&text))
+    };
+    let bytes = bytes::Bytes::from(bytes);
     let mut file = LoadedFile {
         pinned: false,
         id: 0,
@@ -182,24 +208,19 @@ fn load_inner(
         saved_bytes: bytes.clone(),
         bytes,
         is_binary: binary,
-        lines: if !binary && text.len() < crate::large_editor::THRESHOLD {
-            text.split('\n').map(str::to_owned).collect()
-        } else {
-            Vec::new()
-        },
         view: if binary {
             ViewMode::Hex
         } else {
             ViewMode::Text
         },
         language_override: None,
-        character_count: text.chars().count(),
-        line_ending: crate::line_endings::Counts::of(&text).preferred(Default::default()),
+        character_count,
+        line_ending: newlines.preferred(Default::default()),
         draft_text: (!binary).then_some(text),
-        editor_state: editor::EditorState::default(),
+        saved_large_revision: editor_state.large.active.then_some(0),
+        editor_state,
         encoding,
         saved_encoding: encoding,
-        saved_large_revision: None,
         bytes_dirty: false,
         hex_preview_error: None,
         content_revision: 0,
@@ -207,6 +228,7 @@ fn load_inner(
         markdown_mode: crate::markdown::Mode::Source,
         markdown: crate::markdown::State::default(),
         scratch_path: None,
+        mirror_proof: None,
         saved_generation: 0,
         disk: linkage::DiskState {
             checked: false,
@@ -216,17 +238,7 @@ fn load_inner(
             ..Default::default()
         },
     };
-    // Build expensive logical-line indices off the UI thread, with no native history to migrate.
-    if let Some(text) = file
-        .draft_text
-        .as_deref()
-        .filter(|text| crate::large_editor::needs_windowing(text))
-    {
-        file.editor_state.large.prepare_loaded(text);
-        file.editor_state.large.set_encoding(text, encoding);
-        file.saved_large_revision = Some(0);
-    }
-    file.prepare_changes();
+    file.prepare_loaded_changes();
     linkage::validate_loaded(&file)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
@@ -242,28 +254,52 @@ impl LiteTextApp {
         self.background_io.restoring.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn start_restore(&mut self, path: PathBuf, scratch_root: Option<PathBuf>) {
+        self.start_restore_with_wake(path, scratch_root, None);
+    }
+
+    pub(crate) fn start_restore_with_wake(
+        &mut self,
+        path: PathBuf,
+        scratch_root: Option<PathBuf>,
+        wake: Option<egui::Context>,
+    ) {
         let (sender, receiver) = mpsc::channel();
+        let lang = self.lang;
         std::thread::spawn(move || {
             let _timing = crate::timing::phase("restore.load_decode_index");
             let loaded = {
                 let _t = crate::timing::phase("restore.read_json");
-                recovery::load(&path)
+                crate::new_window::load_claim(&path)
             };
             let result = loaded.and_then(|session| {
-                let (active, scratch_active, scratch_meta, mut files, leases) = match session {
+                let mut warnings = Vec::new();
+                let mut index = crate::scratch::DraftIndex::new(scratch_root.as_deref());
+                let (active, scratch_active, scratch_meta, mut files, mut leases) = match session {
                     Some(session) => {
                         let active = session.active_id;
                         let scratch_active = session.scratch_active().map(str::to_owned);
                         let scratch_meta = session.scratch_meta();
                         let files = {
                             let _t = crate::timing::phase("restore.build_files");
-                            session.restore_claimed()?
+                            session.restore_claimed(&mut warnings, &mut index, lang)?
                         };
                         (active, scratch_active, scratch_meta, files.0, files.1)
                     }
                     None => (None, None, Vec::new(), Vec::new(), Default::default()),
                 };
+                recovery::preserve_unresolved(&path, &mut warnings, lang);
+                if !index.deferred.is_empty() {
+                    warnings.push(match (lang == crate::Lang::ZhCn, index.directory_busy) {
+                        (true, true) => "草稿目录忙，已保留未恢复的记录。请稍后重启。",
+                        (false, true) => "Draft directory busy. Unrestored records were retained. Restart later to retry.",
+                        (true, false) => "部分恢复文件仍被占用，已保留记录。请在其他窗口退出后重新启动。",
+                        (false, false) => "Some recovery files are busy. Their records were retained. Restart after closing other windows.",
+                    }.into());
+                }
+                let mut drafts = index.scan();
+                index.reconcile(&mut files, active, &mut leases, &mut drafts, warnings.is_empty());
                 {
                     let _t = crate::timing::phase("restore.index_files");
                     // Only the tab that will be drawn needs its large-buffer
@@ -286,11 +322,18 @@ impl LiteTextApp {
                             file.editor_state.large.set_encoding(text, file.encoding);
                             file.saved_large_revision = (!modified).then_some(0);
                         }
-                        file.prepare_changes();
+                        if !modified && file.shares_saved_bytes() {
+                            file.prepare_loaded_changes();
+                        } else {
+                            file.prepare_changes();
+                        }
                     }
                 }
-                let drafts = crate::scratch::scan(scratch_root.as_deref());
                 Ok(Restored {
+                    deferred: index.deferred,
+                    warnings,
+                    imports: index.imports,
+                    rewrites: index.rewrites,
                     files,
                     active,
                     scratch_active,
@@ -299,17 +342,26 @@ impl LiteTextApp {
                     leases,
                 })
             });
-            let _ = sender.send(result);
+            if sender.send(result).is_ok()
+                && let Some(ctx) = wake
+            {
+                ctx.request_repaint();
+            }
         });
         self.background_io.restoring = Some(receiver);
     }
 
     pub(crate) fn apply_restored(&mut self, result: RestoredSession) {
+        let handoff = self.update_restore.take();
         match result {
             Ok(restored) => {
                 self.scratch.leases = restored.leases;
+                self.scratch.imports = restored.imports;
+                self.scratch.rewrites = restored.rewrites;
+                self.scratch.deferred = restored.deferred;
                 self.files = restored.files;
-                self.next_file_id = self.files.iter().map(|file| file.id).max().unwrap_or(0) + 1;
+                self.next_file_id = self.files.iter().map(|file| file.id).max().unwrap_or(0)
+                    .max(self.scratch.deferred.max_id()) + 1;
                 self.add_scratch_drafts(restored.drafts);
                 self.restore_scratch_meta(&restored.scratch_meta);
                 // Restored tabs keep the Markdown view recorded with them;
@@ -333,12 +385,35 @@ impl LiteTextApp {
                         })
                     });
                 self.active_id = active.or_else(|| self.files.first().map(|file| file.id));
-                self.remember_recovered_versions();
+                if handoff.is_none() {
+                    self.remember_recovered_versions();
+                }
+                if handoff.is_some() || !restored.warnings.is_empty() {
+                    self.recovery_versions.clear();
+                }
+                self.recovery_versions
+                    .retain(|id, _| !self.scratch.imports.contains(*id));
                 self.last_recovery = Some(std::time::Instant::now());
                 self.scratch_maintenance();
+                if !restored.warnings.is_empty() {
+                    self.updater.restored_snapshot = None;
+                    self.io_error = Some(format!(
+                        "{}:\n{}",
+                        tr(self.lang).recovery_review,
+                        restored.warnings.join("\n")
+                    ));
+                }
             }
             Err(error) => {
+                self.updater.restored_snapshot = None;
+                self.updater.restore_failed();
+                // An unreadable handoff must not acknowledge this candidate.
+                self.update_restore = handoff;
                 self.io_error = Some(format!("{}: {error}", tr(self.lang).recovery_failed));
+                if self.updater.candidate_failed() {
+                    // The original process must recover the untouched workspace.
+                    return;
+                }
                 // A damaged session must not hide drafts that are safely on disk.
                 self.open_scratch_files();
                 self.active_id = self
@@ -353,16 +428,20 @@ impl LiteTextApp {
         if !self.background_io.queue.is_empty() {
             let mut selected = None;
             self.background_io.queue.retain(|(path, _)| {
-                if let Some(file) = self.files.iter().find(|file| {
-                    file.path == *path || file.scratch_path.as_ref() == Some(path)
-                }) {
+                if let Some(file) = self
+                    .files
+                    .iter()
+                    .find(|file| file.path == *path || file.scratch_path.as_ref() == Some(path))
+                {
                     selected = Some(file.id);
                     false
                 } else {
                     true
                 }
             });
-            if self.background_io.allow_focus && let Some(id) = selected {
+            if self.background_io.allow_focus
+                && let Some(id) = selected
+            {
                 self.focus_opened(id, true);
             }
             self.background_io.queued_total = self.background_io.queue.len();
@@ -378,11 +457,6 @@ impl LiteTextApp {
                 .unwrap_or_else(|_| Err(io::Error::other("Session restore worker stopped")));
             self.apply_restored(result);
         }
-    }
-    pub(crate) fn prune_io_caches(&mut self) {
-        self.background_io
-            .baselines
-            .retain(|id, _| self.files.iter().any(|file| file.id == *id));
     }
     pub(crate) fn cancel_open(&mut self) {
         // Restore cancelled disk entries in reverse request order so the next
@@ -406,8 +480,7 @@ impl LiteTextApp {
     pub(crate) fn opening_files(&self) -> bool {
         self.background_io.opening.is_some() || !self.background_io.queue.is_empty()
     }
-    #[cfg(any(windows, test))]
-    pub(crate) fn pending_open_paths(&self) -> impl Iterator<Item = &Path> {
+    pub(crate) fn pending_open_paths(&self) -> impl Iterator<Item = &Path> + Clone {
         let state = &self.background_io;
         state
             .opening
@@ -483,9 +556,10 @@ impl LiteTextApp {
                 self.background_io.queued_total += 1;
             }
         }
+        self.publish_open_paths();
     }
 
-    fn recovery_version_key(&self) -> RecoveryKey {
+    pub(crate) fn recovery_version_key(&self) -> RecoveryKey {
         (
             self.active_id,
             self.files
@@ -502,41 +576,53 @@ impl LiteTextApp {
                         file.pinned,
                         file.scratch_path.clone(),
                         file.markdown_mode,
+                        // An atomic rewrite can keep the same path and editor
+                        // revision but invalidate a staged session's proof.
+                        file.mirror_proof.clone(),
                     )
                 })
                 .collect(),
         )
     }
 
-    pub(crate) fn start_background_recovery(&mut self) {
+    /// Only a newly scheduled capture needs a frame immediately. In particular,
+    /// a pending mirror owns its own debounce timer and completion wakeup.
+    pub(crate) fn start_background_recovery(&mut self) -> bool {
+        if !self.restore_session_on_startup {
+            self.invalidate_recovery_worker();
+            self.last_recovery = Some(std::time::Instant::now());
+            return false;
+        }
         if self.restoring()
             || self.background_io.capturing.is_some()
             || self.background_io.recovery.is_some()
             || crate::new_window::finished()
         {
-            return;
+            return false;
         }
         // Never publish a snapshot that points at a mirror which is still
         // waiting for the debounce; keep the previous snapshot one more frame.
         if self.scratch_stale() {
-            return;
+            return false;
         }
         self.last_recovery = Some(std::time::Instant::now());
         let Some(path) = self.recovery_path() else {
             self.io_error = Some(tr(self.lang).recovery_failed.to_owned());
-            return;
+            return false;
         };
         let key = self.recovery_version_key();
         let stamp = stamp(&path);
         if self.recovery_key.as_ref() == Some(&key) && self.recovery_stamp == stamp {
-            return;
+            return false;
         }
         self.background_io.capturing = Some(Capturing {
             path,
             key,
             stamp,
-            capture: recovery::Capture::new(&self.files, self.active_id),
+            capture: recovery::Capture::new(&self.files, self.active_id)
+                .with_deferred(&self.scratch.deferred),
         });
+        true
     }
 
     pub(crate) fn invalidate_recovery_worker(&mut self) {
@@ -545,23 +631,26 @@ impl LiteTextApp {
     }
 
     pub(crate) fn poll_background_io(&mut self, ctx: &egui::Context) {
+        if !self.restore_session_on_startup {
+            self.invalidate_recovery_worker();
+        }
         if let Some(receiver) = self.background_io.restoring.take() {
             match receiver.try_recv() {
                 Ok(result) => self.apply_restored(result),
                 Err(mpsc::TryRecvError::Empty) => {
                     self.background_io.restoring = Some(receiver);
-                    // Restore usually finishes in a few tens of milliseconds;
-                    // a 30 ms poll made the tabs appear a whole frame or two
-                    // later than necessary. Poll tightly only while restoring.
-                    ctx.request_repaint_after(std::time::Duration::from_millis(5));
+                    // Completion wakes the UI. Keep a fallback for a stopped worker.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.io_error = Some("Session restore worker stopped".into())
+                    self.apply_restored(Err(io::Error::other("Session restore worker stopped")));
                 }
             }
+            if self.updater.candidate_failed() {
+                return;
+            }
         }
-        self.prune_io_caches();
         if crate::new_window::finished() {
             self.cancel_open();
             self.invalidate_recovery_worker();
@@ -574,8 +663,11 @@ impl LiteTextApp {
                 let session = pending.capture.finish();
                 let (sender, receiver) = mpsc::channel();
                 let target = pending.path.clone();
+                let wake = ctx.clone();
                 std::thread::spawn(move || {
-                    let _ = sender.send(recovery::stage(&target, &session));
+                    if sender.send(recovery::stage(&target, &session)).is_ok() {
+                        wake.request_repaint();
+                    }
                 });
                 self.background_io.recovery = Some(Recovering {
                     path: pending.path,
@@ -605,6 +697,15 @@ impl LiteTextApp {
                                 && file.disk.pending.is_none()
                         }) {
                             file.disk.checked = true;
+                            if file.disk.unavailable.is_some() {
+                                // A path-only tab has no baseline to compare. Retry once
+                                // when it becomes readable or changes after a failed read.
+                                if file.disk.stamp != result.stamp {
+                                    file.disk.reload_error = None;
+                                }
+                                file.disk.stamp = result.stamp;
+                                continue;
+                            }
                             file.disk.stamp = result.stamp;
                             if file.disk.pending != result.external {
                                 // A missing/unreadable or retained binary copy
@@ -617,6 +718,11 @@ impl LiteTextApp {
                 }
                 Err(mpsc::TryRecvError::Empty) => self.background_io.disk = Some(receiver),
                 Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+            if self.background_io.disk.is_none()
+                && std::mem::take(&mut self.background_io.force_disk_recheck)
+            {
+                self.start_disk_checks(ctx, true);
             }
         }
         if let Some(job) = self.background_io.recovery.take() {
@@ -730,8 +836,14 @@ impl LiteTextApp {
             let restore = view.clone();
             std::thread::spawn(move || {
                 let encoding = restore.as_ref().and_then(|v| v.encoding);
-                let mut result =
-                    load_with_progress(&target, &cancelled, &read, &size, &stage, encoding);
+                let mut result = load_with_progress(
+                    &target,
+                    &cancelled,
+                    &read,
+                    &size,
+                    &stage,
+                    ReadMode::Open(encoding),
+                );
                 if let (Ok(file), Some(view)) = (&mut result, restore) {
                     view.restore(file);
                 }
@@ -757,12 +869,12 @@ impl LiteTextApp {
                 activate: activate && self.active_id == self.background_io.focus_owner,
             });
         }
-        if self.background_io.opening.is_some()
-            || self.background_io.capturing.is_some()
-            || self.background_io.recovery.is_some()
-            || self.background_io.disk.is_some()
-        {
+        if self.background_io.opening.is_some() || self.background_io.capturing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        } else if self.background_io.recovery.is_some() || self.background_io.force_disk_recheck {
+            // A queued focus check must run promptly even if an unchanged
+            // metadata pass completes quietly. Ordinary passes use the next tick.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
@@ -778,28 +890,22 @@ impl LiteTextApp {
         });
     }
 
-    pub(crate) fn start_disk_checks(&mut self, force: bool) {
+    pub(crate) fn start_disk_checks(&mut self, ctx: &egui::Context, force: bool) {
         if self.background_io.disk.is_some() {
+            // Coalesce focus and tab changes instead of losing a forced byte
+            // comparison while a metadata-only pass is still running.
+            self.background_io.force_disk_recheck |= force;
+            if force {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
             return;
         }
         let mut files = Vec::new();
-        for file in self
-            .files
-            .iter()
-            .filter(|file| {
-                !file.path.as_os_str().is_empty()
-                    && file.disk.pending.is_none()
-                    && !self.data_tools.following(file.id)
-            })
-        {
-            let baseline = self
-                .background_io
-                .baselines
-                .entry(file.id)
-                .or_insert_with(|| (file.saved_generation, Arc::new(file.saved_bytes.clone())));
-            if baseline.0 != file.saved_generation {
-                *baseline = (file.saved_generation, Arc::new(file.saved_bytes.clone()));
-            }
+        for file in self.files.iter().filter(|file| {
+            !file.path.as_os_str().is_empty()
+                && file.disk.pending.is_none()
+                && !self.data_tools.following(file.id)
+        }) {
             files.push((
                 file.id,
                 file.path.clone(),
@@ -808,37 +914,54 @@ impl LiteTextApp {
                     file.editor_state.large.revision,
                     file.saved_generation,
                 ),
-                file.disk.clone(),
-                baseline.1.clone(),
+                file.disk.checked.then_some(file.disk.stamp).flatten(),
+                file.disk
+                    .unavailable
+                    .is_none()
+                    .then(|| file.saved_bytes.clone()),
             ));
         }
         if files.is_empty() {
             return;
         }
         let (sender, receiver) = mpsc::channel();
+        let wake = ctx.clone();
         std::thread::spawn(move || {
+            let mut changed = false;
             let results = files
                 .into_iter()
                 .map(|(id, path, revision, previous, baseline)| {
+                    let Some(baseline) = baseline else {
+                        // Do not open devices, directories or pipes, or read an
+                        // entire returning file on the periodic check thread.
+                        let stamp = std::fs::metadata(&path)
+                            .ok()
+                            .filter(|m| m.is_file())
+                            .and_then(|m| Some((m.len(), m.modified().ok()?)))
+                            .filter(|_| std::fs::File::open(&path).is_ok());
+                        changed |= stamp != previous;
+                        return DiskResult {
+                            id,
+                            path,
+                            revision,
+                            stamp,
+                            external: None,
+                        };
+                    };
                     let stamp = stamp(&path);
-                    let external = if !force
-                        && previous.checked
-                        && stamp.is_some()
-                        && stamp == previous.stamp
-                    {
+                    let external = if !force && stamp.is_some() && stamp == previous {
                         None
                     } else {
-                        match std::fs::read(&path) {
-                            Ok(bytes) if bytes.as_slice() != baseline.as_slice() => {
-                                Some(linkage::External::Changed)
-                            }
-                            Ok(_) => None,
+                        match linkage::matches_bytes(&path, &baseline) {
+                            Ok(false) => Some(linkage::External::Changed),
+                            Ok(true) => None,
                             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                                 Some(linkage::External::Missing)
                             }
                             Err(error) => Some(linkage::External::Unreadable(error.to_string())),
                         }
                     };
+                    changed |= external.is_some();
                     DiskResult {
                         id,
                         path,
@@ -848,7 +971,11 @@ impl LiteTextApp {
                     }
                 })
                 .collect();
-            let _ = sender.send(results);
+            // Updating checked/stamp alone has no visible effect. Deliver the
+            // result before deciding whether a frame is necessary.
+            if sender.send(results).is_ok() && changed {
+                wake.request_repaint();
+            }
         });
         self.background_io.disk = Some(receiver);
     }

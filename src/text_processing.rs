@@ -265,7 +265,7 @@ fn floating_button(
         .constrain_to(bounds)
         .movable(true)
         .sense(Sense::click_and_drag())
-        .fade_in(ctx.style().animation_time > 0.)
+        .fade_in(crate::ui_motion::enabled(ctx) && ctx.style().animation_time > 0.)
         .show(ctx, |ui| {
             let (rect, hover) = ui.allocate_exact_size(size, Sense::hover());
             let a = tool_ui::hover(ui, &hover);

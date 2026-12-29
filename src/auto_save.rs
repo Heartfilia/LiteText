@@ -10,9 +10,16 @@ impl crate::LiteTextApp {
             self.auto_save_state.clear();
             return;
         }
+        // Reset the idle clock through composition and the commit/cancel frame,
+        // including Markdown editors which do not set the source editor flag.
+        let ime_busy = crate::shortcuts::ime_busy(ctx);
+        if ime_busy && let Some(id) = self.active_id {
+            self.auto_save_state.remove(&id);
+        }
         // Do not commit an edit while its owner is deciding whether to
         // discard it, or change the baseline of an encoding transaction.
-        if self.save_all.running()
+        if self.saves_busy()
+            || self.save_all.running()
             || self.reload_task.is_some()
             || self.pending_save.is_some()
             || self.pending_close.is_some()
@@ -29,6 +36,8 @@ impl crate::LiteTextApp {
         let mut seen = Vec::new();
         for file in &self.files {
             if file.path.as_os_str().is_empty()
+                || file.editor_state.composing
+                || (ime_busy && Some(file.id) == self.active_id)
                 || self.editing_table_cell(file.id)
                 || self.data_tools.following(file.id)
                 || file.editor_state.read_only
@@ -71,13 +80,19 @@ impl crate::LiteTextApp {
             let Some(file) = self.files.iter_mut().find(|file| file.id == id) else {
                 continue;
             };
+            if crate::large_save::needed(file) {
+                let target = file.path.clone();
+                self.start_large_save(id, &target, crate::large_save::Intent::Idle);
+                self.auto_save_state.remove(&id);
+                break;
+            }
             crate::linkage::check(file, true);
             if file.disk.pending.is_some() {
                 continue;
             }
             let target = file.path.clone();
             // Commit against the saved baseline, never with overwrite approval.
-            if self.commit_save(id, &target, None) {
+            if self.commit_save_with_intent(id, &target, None, true) {
                 self.auto_save_state.remove(&id);
             } else {
                 // Keep the idle clock so a transient failure is retried after

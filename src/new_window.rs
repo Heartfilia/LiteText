@@ -1,10 +1,8 @@
 //! Independent live buffers, serialized window membership and last-window restore.
-//! Normal closes retire private snapshots; crash/update handoff keeps recovery.
+//! Normal closes retain private snapshots until a cold launch merges them.
 use crate::config;
-use std::{
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+use std::{path::PathBuf, sync::OnceLock};
+pub(crate) mod outputs;
 
 static WINDOW: OnceLock<String> = OnceLock::new();
 static RUNTIME: OnceLock<std::sync::Mutex<Runtime>> = OnceLock::new();
@@ -15,11 +13,17 @@ struct Runtime {
     id: String,
     lock: Option<std::fs::File>,
     restore: Option<PathBuf>,
+    claim: Option<Claim>,
     finished: bool,
 }
 
+type Claim = std::thread::JoinHandle<std::io::Result<Option<crate::recovery::Session>>>;
+
 pub(crate) fn registry_lock(root: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use fs2::FileExt;
+    registry_lock_for(root, std::time::Duration::from_millis(75))
+}
+
+pub(crate) fn registry_lock_for(root: &std::path::Path, wait: std::time::Duration) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(root)?;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -27,7 +31,7 @@ pub(crate) fn registry_lock(root: &std::path::Path) -> std::io::Result<std::fs::
         .read(true)
         .write(true)
         .open(root.join("windows.lock"))?;
-    file.lock_exclusive()?;
+    config::lock_for(&file, wait)?;
     Ok(file)
 }
 
@@ -99,7 +103,9 @@ fn retire_inactive_snapshots(root: &std::path::Path, keep: &[String]) -> std::io
 /// unrecognized (drafts, archives, damaged snapshots, symlinks) keeps the
 /// whole directory.
 fn prune_window_directories(root: &std::path::Path, keep: &[String]) -> std::io::Result<()> {
-    const ALLOWED: [&str; 7] = [
+    const ALLOWED: [&str; 9] = [
+        outputs::INDEX,
+        outputs::REQUIRED,
         ACTIVATION,
         "tab-window-v1",
         ".DS_Store",
@@ -170,9 +176,28 @@ fn prune_window_directories(root: &std::path::Path, keep: &[String]) -> std::io:
 }
 
 impl Runtime {
+    #[cfg(test)]
     fn start(root: PathBuf, requested: Option<&str>) -> std::io::Result<Self> {
+        Self::start_with_restore(root, requested, true)
+    }
+
+    fn start_with_restore(
+        root: PathBuf,
+        requested: Option<&str>,
+        restore_enabled: bool,
+    ) -> std::io::Result<Self> {
+        Self::register(root, requested, restore_enabled, false)
+    }
+
+    fn register(
+        root: PathBuf,
+        requested: Option<&str>,
+        restore_enabled: bool,
+        background: bool,
+    ) -> std::io::Result<Self> {
         use fs2::FileExt;
-        let _registry = registry_lock(&root)?;
+        // Launchers may wait longer for a cold-start merge than the GUI.
+        let _registry = registry_lock_for(&root, std::time::Duration::from_secs(10))?;
         let live = live_windows(&root)?;
         let id = match requested {
             Some(id) => id.to_owned(),
@@ -199,88 +224,116 @@ impl Runtime {
             .write(true)
             .open(directory.join("window.lock"))?;
         lock.try_lock_exclusive()?;
+        // Fail closed while the new process is still restoring its tabs.
+        std::fs::write(directory.join(outputs::REQUIRED), [])?;
+        std::fs::write(directory.join(outputs::INDEX), b"loading")?;
         // Advertise before releasing the registry lock so a concurrent
         // Explorer launch can already queue a request during GUI startup.
         #[cfg(any(windows, test))]
         let _ = std::fs::File::create_new(directory.join(ACTIVATION));
         let own_session = directory.join("recovery/session.json");
-        let published = root.join("recovery/session.json");
-        let restore = if requested.is_some() {
-            // A menu/update window owns exactly its private snapshot.
-            own_session.is_file().then(|| own_session.clone())
-        } else if live.is_empty() {
-            // A cold launch merges every snapshot left by the previous run
-            // instead of trusting only the last window to close. A normal
-            // close keeps its private snapshot, so tabs from a window that was
-            // not the last one are still restored. The newest source supplies
-            // the active tab and the tab order.
-            let mut sources = Vec::new();
-            if published.is_file() {
-                sources.push(published.clone());
+        let mut claim = None;
+        let restore = if restore_enabled && requested.is_none() && live.is_empty() {
+            let work_root = root.clone();
+            let work_id = id.clone();
+            let work_path = own_session.clone();
+            let work = move || {
+                // Keep exclusive membership through the durable claim. The
+                // first window can render while the previous run is merged.
+                let _guard = _registry;
+                Self::claim_sessions(&work_root, &work_id, &work_path)
+            };
+            if background {
+                claim = Some(
+                    std::thread::Builder::new()
+                        .name("session-merge".into())
+                        .spawn(work)?,
+                );
+                Some(own_session)
+            } else {
+                work()?.map(|_| own_session)
             }
-            let mut windows: Vec<PathBuf> = std::fs::read_dir(root.join("windows"))?
-                .filter_map(Result::ok)
-                .map(|entry| entry.path().join("recovery/session.json"))
-                .filter(|path| path.is_file() && path != &own_session)
-                .collect();
-            windows.sort_by_key(|path| {
-                std::cmp::Reverse(std::fs::metadata(path).and_then(|m| m.modified()).ok())
-            });
-            sources.extend(windows);
-            let merged = crate::recovery::merge(sources.into_iter().filter_map(|path| {
-                crate::recovery::load(&path)
-                    .ok()
-                    .flatten()
-                    .filter(|session| session.has_files())
-            }));
-            match merged {
-                Some(session) => {
-                    std::fs::create_dir_all(own_session.parent().unwrap())?;
-                    crate::recovery::write_session(&own_session, &session)?;
-                    Some(own_session.clone())
-                }
-                None => None,
-            }
+        } else if restore_enabled && requested.is_some() && own_session.is_file() {
+            Some(own_session)
         } else {
-            // Another window is live; never steal or delete its tabs.
             None
         };
-        // A successful private claim becomes the only startup copy. Otherwise
-        // a closed tab could survive in an older shared/crashed snapshot.
-        let claimed = restore.as_ref().is_some_and(|path| {
-            crate::recovery::load(path).is_ok_and(|session| session.is_some_and(|s| s.has_files()))
-        });
-        if live.is_empty() {
-            if claimed {
-                retire_inactive_snapshots(&root, std::slice::from_ref(&id))?;
-            }
-            // Tidy-up must never prevent the application from starting.
-            let _ = prune_window_directories(&root, std::slice::from_ref(&id));
-        }
-        // Only a claimed snapshot may be removed. A second instance launched
-        // while another window is live must keep the last published session so
-        // the next cold start can still restore it.
-        if claimed
-            && std::fs::symlink_metadata(&published).is_ok_and(|m| m.is_file())
-            && crate::recovery::load(&published).is_ok_and(|s| s.is_some())
-        {
-            std::fs::remove_file(&published)?;
-        }
-        crate::recovery::prune_reload_archives(&published)?;
         Ok(Self {
             root,
             id,
             lock: Some(lock),
             restore,
+            claim,
             finished: false,
         })
     }
 
+    fn claim_sessions(
+        root: &std::path::Path,
+        id: &str,
+        own_session: &std::path::Path,
+    ) -> std::io::Result<Option<crate::recovery::Session>> {
+        let published = root.join("recovery/session.json");
+        // A cold launch merges every snapshot left by the previous run
+        // instead of trusting only the last window to close. A normal
+        // close keeps its private snapshot, so tabs from a window that was
+        // not the last one are still restored. The newest source supplies
+        // the active tab and the tab order.
+        let mut sources = Vec::new();
+        if published.is_file() {
+            sources.push(published.clone());
+        }
+        let mut windows: Vec<PathBuf> = std::fs::read_dir(root.join("windows"))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("recovery/session.json"))
+            .filter(|path| path.is_file() && path != own_session)
+            .collect();
+        windows.sort_by_key(|path| {
+            std::cmp::Reverse(std::fs::metadata(path).and_then(|m| m.modified()).ok())
+        });
+        sources.extend(windows);
+        let merged = crate::recovery::merge(sources.into_iter().filter_map(|path| {
+            crate::recovery::load(&path)
+                .ok()
+                .flatten()
+                .filter(|session| session.has_files())
+        }));
+        let keep = [id.to_owned()];
+        if let Some(session) = &merged {
+            crate::recovery::write_session(own_session, session)?;
+            // After publication a cleanup failure must not hide the claim.
+            let _ = retire_inactive_snapshots(root, &keep);
+        }
+        let _ = prune_window_directories(root, &keep);
+        // Only a claimed snapshot may be removed. A second instance launched
+        // while another window is live must keep the last published session so
+        // the next cold start can still restore it.
+        if merged.is_some()
+            && std::fs::symlink_metadata(&published).is_ok_and(|m| m.is_file())
+            && crate::recovery::load(&published).is_ok_and(|s| s.is_some())
+        {
+            let _ = std::fs::remove_file(&published);
+        }
+        let _ = crate::recovery::prune_reload_archives(&published);
+        Ok(merged)
+    }
+
+    #[cfg(test)]
     fn finish(
         &mut self,
         files: &[crate::LoadedFile],
         active: Option<u64>,
         persist: bool,
+    ) -> std::io::Result<()> {
+        self.finish_workspace(files, active, persist, &mut Default::default())
+    }
+
+    fn finish_workspace(
+        &mut self,
+        files: &[crate::LoadedFile],
+        active: Option<u64>,
+        persist: bool,
+        scratch: &mut crate::scratch::State,
     ) -> std::io::Result<()> {
         if self.finished {
             return Ok(());
@@ -291,11 +344,12 @@ impl Runtime {
         // Publish the final snapshot before releasing membership. Concurrent
         // closes are serialized, so exactly the last window wins.
         if persist && !others {
-            crate::recovery::store_buffers(
+            crate::recovery::store_workspace(
                 &self.root.join("recovery/session.json"),
                 files,
                 active,
                 true,
+                &scratch.deferred,
             )?;
         }
         // Keep this window's own snapshot. The next cold launch merges every
@@ -303,7 +357,7 @@ impl Runtime {
         // longer drops its tabs. The merged copy is written before these are
         // retired, so a crash cannot lose them.
         if persist {
-            crate::recovery::store_buffers(
+            crate::recovery::store_workspace(
                 &self
                     .root
                     .join("windows")
@@ -312,8 +366,12 @@ impl Runtime {
                 files,
                 active,
                 true,
+                &scratch.deferred,
             )?;
         }
+        // Complete the ownership handoff under the membership lock. Cold
+        // startup must not see this window gone while it still owns mirrors.
+        scratch.leases.clear();
         self.finished = true;
         self.lock.take();
         Ok(())
@@ -322,41 +380,19 @@ impl Runtime {
 
 pub(crate) struct Startup {
     pub(crate) config: config::Files,
-    pub(crate) persistence_path: PathBuf,
-    seed: Option<Vec<u8>>,
+    pub(crate) directory: PathBuf,
 }
 
 impl Startup {
-    fn prepare(config: config::Files, directory: &Path, requested: bool) -> std::io::Result<Self> {
-        // Migrate even on an update restart, when the window's private app.ron
-        // takes precedence and eframe won't need the shared seed.
-        let shared = config.read(config::LAST_SETTINGS);
-        let persistence_path = directory.join("app.ron");
-        if !requested
-            && shared
-                .as_ref()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            && !persistence_path.exists()
-            && config.data.join("app.ron").is_file()
-        {
-            // Pre-registry installations had no shared JSON seed.
-            std::fs::copy(config.data.join("app.ron"), &persistence_path)?;
-        }
-        let initial = directory.join("initial-settings.json");
-        let seed = if initial.is_file() {
-            std::fs::read(initial).ok()
-        } else {
-            shared.ok()
-        };
-        Ok(Self {
-            config,
-            persistence_path,
-            seed,
-        })
-    }
-
     pub(crate) fn seed(&self) -> Option<crate::LiteTextApp> {
-        serde_json::from_slice(self.seed.as_deref()?).ok()
+        // An explicit new window may inherit state from its parent.
+        let bytes = match config::read_file(&self.directory.join("initial-settings.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.config.read(config::LAST_SETTINGS).ok()?
+            }
+            result => result.ok()?,
+        };
+        serde_json::from_slice(&bytes).ok()
     }
 }
 
@@ -366,19 +402,29 @@ pub(crate) fn start_runtime(paths: &mut Vec<PathBuf>) -> std::io::Result<Option<
     let config = config::Files::for_user()
         .ok_or_else(|| std::io::Error::other("Application storage unavailable"))?;
     let requested = WINDOW.get().map(String::as_str);
-    let Some(runtime) = start_for_paths(config.data.clone(), requested, paths)? else {
+    let Some(runtime) = start_configured(config.data.clone(), requested, paths, Some(&config))?
+    else {
         return Ok(None);
     };
     let directory = runtime.root.join("windows").join(&runtime.id);
-    let startup = Startup::prepare(config, &directory, requested.is_some())?;
     let _ = RUNTIME.set(std::sync::Mutex::new(runtime));
-    Ok(Some(startup))
+    Ok(Some(Startup { config, directory }))
 }
 
+#[cfg(test)]
 fn start_for_paths(
     root: PathBuf,
     requested: Option<&str>,
+    paths: &mut Vec<PathBuf>,
+) -> std::io::Result<Option<Runtime>> {
+    start_configured(root, requested, paths, None)
+}
+
+fn start_configured(
+    root: PathBuf,
+    requested: Option<&str>,
     _paths: &mut Vec<PathBuf>,
+    files: Option<&config::Files>,
 ) -> std::io::Result<Option<Runtime>> {
     // Serialize ordinary file launches through registration. A second launch
     // can then reach the first window's inbox even while its GUI is starting.
@@ -392,7 +438,32 @@ fn start_for_paths(
     } else {
         None
     };
-    Runtime::start(root, requested).map(Some)
+    // Decide before taking ownership of snapshots, including the last shared copy.
+    let enabled = files.is_none_or(crate::preferences::startup_restore_enabled);
+    if files.is_some() {
+        Runtime::register(root, requested, enabled, true).map(Some)
+    } else {
+        Runtime::start_with_restore(root, requested, enabled).map(Some)
+    }
+}
+
+pub(crate) fn load_claim(
+    path: &std::path::Path,
+) -> std::io::Result<Option<crate::recovery::Session>> {
+    let job = RUNTIME.get().and_then(|runtime| {
+        let mut runtime = runtime.lock().unwrap();
+        if runtime.restore.as_deref() == Some(path) {
+            runtime.claim.take()
+        } else {
+            None
+        }
+    });
+    if let Some(job) = job {
+        return job
+            .join()
+            .map_err(|_| std::io::Error::other("Session merge stopped"))?;
+    }
+    crate::recovery::load(path)
 }
 
 pub(crate) fn restore_path() -> Option<PathBuf> {
@@ -414,12 +485,12 @@ pub(crate) fn other_windows_running() -> std::io::Result<bool> {
 }
 
 pub(crate) fn finish(
-    files: &[crate::LoadedFile],
-    active: Option<u64>,
-    persist: bool,
+    app: &mut crate::LiteTextApp,
 ) -> std::io::Result<()> {
     if let Some(runtime) = RUNTIME.get() {
-        runtime.lock().unwrap().finish(files, active, persist)?;
+        runtime.lock().unwrap().finish_workspace(
+            &app.files, app.active_id, app.restore_session_on_startup, &mut app.scratch,
+        )?;
     }
     Ok(())
 }
@@ -480,10 +551,14 @@ pub(crate) fn append_arguments(command: &mut std::process::Command) {
 }
 
 impl crate::LiteTextApp {
-    fn dirty_local_ids(&self) -> Vec<u64> {
+    pub(crate) fn unprotected_ids(&self) -> Vec<u64> {
         self.files
             .iter()
-            .filter(|f| !f.path.as_os_str().is_empty() && f.has_unsaved_changes())
+            .filter(|f| {
+                f.has_unsaved_changes()
+                    && (!f.path.as_os_str().is_empty()
+                        || (!self.restore_session_on_startup && !self.has_current_draft(f)))
+            })
             .map(|f| f.id)
             .collect()
     }
@@ -491,21 +566,34 @@ impl crate::LiteTextApp {
     pub(crate) fn needs_window_confirmation(&self, others: bool) -> bool {
         // With startup restore disabled there is no recovery snapshot to fall
         // back on, so closing the last window must ask before dropping edits.
-        (!self.restore_session_on_startup || others) && !self.dirty_local_ids().is_empty()
+        (!self.restore_session_on_startup || others) && !self.unprotected_ids().is_empty()
     }
 
     pub(crate) fn request_window_close(&mut self, ctx: &eframe::egui::Context) {
         self.finish_restore();
         use eframe::egui::ViewportCommand;
-        if self.save_failure.is_some() || self.reload_blocks_ui() || !self.finish_table_cell(ctx, true) {
+        if self.saves_busy() {
+            self.saves.close_requested = true;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            return;
+        }
+        if self.pending_save.is_some()
+            || self.save_failure.is_some()
+            || self.reload_blocks_ui()
+            || !self.finish_table_cell(ctx, true)
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             return;
         }
         if self.update_restarting {
-            if !self.backup_or_report() {
+            if let Err(error) = self.backup_for_update() {
+                self.io_error = Some(error.to_string());
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
             return;
+        }
+        if !self.restore_session_on_startup {
+            self.scratch_flush(None, true);
         }
         let others = match other_windows_running() {
             Ok(others) => others,
@@ -515,9 +603,7 @@ impl crate::LiteTextApp {
                 return;
             }
         };
-        if self.pending_window_close
-            || (!self.window_close_ready && self.needs_window_confirmation(others))
-        {
+        if self.pending_window_close || self.needs_window_confirmation(others) {
             self.pending_window_close = true;
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             return;
@@ -527,7 +613,7 @@ impl crate::LiteTextApp {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             return;
         }
-        if let Err(error) = finish(&self.files, self.active_id, self.restore_session_on_startup) {
+        if let Err(error) = finish(self) {
             self.window_close_ready = false;
             self.io_error = Some(format!("Unable to save final window session: {error}"));
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -536,6 +622,7 @@ impl crate::LiteTextApp {
 
     pub(crate) fn window_close_dialog(&mut self, ctx: &eframe::egui::Context) {
         if !self.pending_window_close
+            || self.large_save.is_some()
             || self.pending_save.is_some()
             || self.save_failure.is_some()
             || self.reload_blocks_ui()
@@ -550,13 +637,8 @@ impl crate::LiteTextApp {
             .resizable(false)
             .anchor(eframe::egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(t.close_unsaved);
-                for id in self.dirty_local_ids() {
-                    if let Some(file) = self.files.iter().find(|f| f.id == id) {
-                        ui.label(file.path.to_string_lossy());
-                    }
-                }
-                ui.horizontal(|ui| {
+                self.close_summary(ui, &self.unprotected_ids());
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(t.save_and_close).clicked() {
                         choice = 1;
                     }
@@ -576,27 +658,24 @@ impl crate::LiteTextApp {
             return;
         }
         if choice == 3 {
+            self.saves.closing = None;
             self.pending_window_close = false;
             self.window_close_ready = false;
             return;
         }
-        let ids = self.dirty_local_ids();
-        if choice == 1 && !ids.iter().all(|&id| self.save_file(id)) {
+        let ids = self.unprotected_ids();
+        if choice == 1 && !self.save_before_close(&ids) {
             return;
         }
         if choice == 2 {
             // Explicit discard must stay discarded even if another window exits
             // while this confirmation is open and this becomes the last window.
-            let mut removed = Vec::new();
-            self.files.retain(|f| {
-                let discard = ids.contains(&f.id);
-                if discard {
-                    removed.push(f.clone());
+            for file in std::mem::take(&mut self.files) {
+                if ids.contains(&file.id) {
+                    self.retire_file(file);
+                } else {
+                    self.files.push(file);
                 }
-                !discard
-            });
-            for file in removed {
-                self.retire_file(file);
             }
             if !self.files.iter().any(|f| Some(f.id) == self.active_id) {
                 self.active_id = self.files.first().map(|f| f.id);
@@ -663,11 +742,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_seed_precedes_legacy_ron_and_is_imported_even_for_a_private_window() {
+    fn background_claim_returns_only_after_a_private_session_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("recovery/session.json");
+        let mut app = crate::LiteTextApp::default();
+        app.new_document();
+        app.active_mut().unwrap().draft_text = Some("unsaved".into());
+        app.active_mut().unwrap().sync_draft();
+        crate::recovery::store_buffers(&shared, &app.files, app.active_id, true).unwrap();
+        let mut runtime = Runtime::register(dir.path().into(), None, true, true).unwrap();
+        let session = runtime
+            .claim
+            .take()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.restore()[0].draft_text.as_deref(), Some("unsaved"));
+        assert!(runtime.restore.as_ref().unwrap().is_file());
+        assert!(!shared.exists());
+    }
+
+    #[test]
+    fn cold_start_keeps_a_different_working_copy_for_the_same_file() {
+        for mirror in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = root.join("same.txt");
+            std::fs::write(&path, "base").unwrap();
+            let mut clean = crate::LiteTextApp::default();
+            clean.open_paths(vec![path.clone()]);
+            let published = root.join("recovery/session.json");
+            crate::recovery::store_buffers(&published, &clean.files, clean.active_id, true)
+                .unwrap();
+            let other = root.join("windows/other/recovery/session.json");
+            let mut dirty = crate::LiteTextApp {
+                scratch_dir: mirror.then(|| root.join("drafts")),
+                recovery_path_override: Some(other.clone()),
+                ..Default::default()
+            };
+            dirty.open_paths(vec![path.clone()]);
+            let file = dirty.active_mut().unwrap();
+            file.draft_text = Some("other edit".into());
+            file.sync_draft();
+            dirty.write_recovery().unwrap();
+            drop(dirty);
+            let mut off = Runtime::start_with_restore(root.into(), None, false).unwrap();
+            assert!(off.restore.is_none() && published.is_file() && other.is_file());
+            off.finish(&[], None, false).unwrap();
+            let cold = Runtime::start(root.into(), None).unwrap();
+            let files = crate::recovery::load(cold.restore.as_ref().unwrap())
+                .unwrap()
+                .unwrap()
+                .restore();
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].draft_text.as_deref(), Some("base"));
+            assert_eq!(files[1].draft_text.as_deref(), Some("other edit"));
+            assert!(files[1].path.as_os_str().is_empty());
+            assert_eq!(
+                files[1].source_path.as_ref(),
+                Some(&path.canonicalize().unwrap())
+            );
+            assert!(files[1].has_unsaved_changes());
+        }
+    }
+
+    #[test]
+    fn windows_use_only_their_private_seed_or_the_current_profile() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         let root = temp.path().join(".litetext");
-        let config = || config::Files {
+        let config = config::Files {
             data: data.clone(),
             root: root.clone(),
         };
@@ -682,25 +828,21 @@ mod tests {
             r#"{"workspace_font_size":18}"#,
         )
         .unwrap();
-        let shared = r#"{"workspace_font_size":20}"#;
-        std::fs::write(data.join(config::LAST_SETTINGS), shared).unwrap();
-        let restart = Startup::prepare(config(), &private, true).unwrap();
-        assert_eq!(
-            std::fs::read(&restart.persistence_path).unwrap(),
-            b"private"
-        );
-        assert_eq!(restart.seed().unwrap().workspace_font_size, 18.0);
-        assert_eq!(
-            std::fs::read_to_string(root.join(config::LAST_SETTINGS)).unwrap(),
-            shared
-        );
-        std::fs::remove_file(data.join(config::LAST_SETTINGS)).unwrap();
-        let ordinary = Startup::prepare(config(), &fresh, false).unwrap();
-        assert!(!ordinary.persistence_path.exists());
-        assert_eq!(ordinary.seed().unwrap().workspace_font_size, 20.0);
-        std::fs::remove_file(root.join(config::LAST_SETTINGS)).unwrap();
-        let legacy = Startup::prepare(config(), &fresh, false).unwrap();
-        assert_eq!(std::fs::read(legacy.persistence_path).unwrap(), b"legacy");
+        let mut startup = Startup {
+            config,
+            directory: fresh,
+        };
+        assert!(startup.seed().is_none());
+        assert!(!startup.directory.join("app.ron").exists());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join(config::LAST_SETTINGS),
+            r#"{"workspace_font_size":20}"#,
+        )
+        .unwrap();
+        assert_eq!(startup.seed().unwrap().workspace_font_size, 20.0);
+        startup.directory = private;
+        assert_eq!(startup.seed().unwrap().workspace_font_size, 18.0);
     }
 
     #[test]
@@ -800,6 +942,47 @@ mod tests {
             .restore();
         assert_eq!(files.len(), 1);
         assert!(matches!(files[0].draft_text.as_deref(), Some("A" | "B")));
+    }
+
+    #[test]
+    fn registry_timeout_keeps_membership_and_retry_releases_mirrors_before_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut window = Runtime::start(root.into(), None).unwrap();
+        let mut app = crate::LiteTextApp {
+            recovery_path_override: Some(root.join("windows").join(&window.id).join("recovery/session.json")),
+            scratch_dir: Some(root.join("drafts")),
+            ..Default::default()
+        };
+        let path = root.join("file.txt");
+        std::fs::write(&path, "base").unwrap();
+        app.open_paths(vec![path.clone()]);
+        let file = app.active_mut().unwrap();
+        file.draft_text = Some("pending".into());
+        file.sync_draft();
+        app.write_recovery().unwrap();
+        let mirror = app.active().unwrap().scratch_path.clone().unwrap();
+        let lock = registry_lock(root).unwrap();
+        let started = std::time::Instant::now();
+        let error = window.finish_workspace(&app.files,app.active_id,true,&mut app.scratch).unwrap_err();
+        assert_eq!(error.kind(),std::io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!window.finished && window.lock.is_some());
+        assert!(crate::scratch::claim(&mirror).is_err());
+        drop(lock);
+        window.finish_workspace(&app.files,app.active_id,true,&mut app.scratch).unwrap();
+        assert!(live_windows(root).unwrap().is_empty());
+        assert!(crate::scratch::claim(&mirror).is_ok());
+        let next = Runtime::start(root.into(),None).unwrap();
+        let mut restored = crate::LiteTextApp {
+            recovery_path_override: next.restore.clone(),
+            scratch_dir: app.scratch_dir.clone(),
+            ..Default::default()
+        };
+        restored.restore_session();
+        assert_eq!(restored.files.len(),1);
+        assert_eq!(restored.active().unwrap().draft_text.as_deref(),Some("pending"));
+        assert_eq!(std::fs::read(path).unwrap(),b"base");
     }
 
     #[test]

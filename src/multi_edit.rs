@@ -158,21 +158,24 @@ impl State {
         painter: &egui::Painter,
         output: &egui::text_edit::TextEditOutput,
         color: egui::Color32,
-        mut base: usize,
+        document_char: impl Fn(usize) -> usize,
     ) {
         let pos = output.galley_pos.to_vec2();
         let clip = painter.clip_rect().intersect(output.text_clip_rect);
         let view = clip.translate(-pos);
         let painter = painter.with_clip_rect(clip);
+        let mut local = 0;
         for row in &output.galley.rows {
             if row.rect.top() >= view.bottom() {
                 break;
             }
-            let start = base;
-            base += row.char_count_including_newline();
+            let row_start = local;
+            local += row.char_count_including_newline();
             if row.rect.bottom() <= view.top() || row.rect.height() <= 0.0 {
                 continue;
             }
+            let start = document_char(row_start);
+            let row_end = start + row.char_count_including_newline();
             let left = start + row.glyphs.partition_point(|g| g.max_x() < view.left());
             let right = start + row.glyphs.partition_point(|g| g.pos.x < view.right());
             let first = self.starts.partition_point(|p| p.ch + self.len.ch < left);
@@ -190,8 +193,8 @@ impl State {
                     rect.max.x = rect.min.x + 1.5;
                     painter.rect_filled(rect.translate(pos), 0.0, color);
                 } else if end > start {
-                    rect.max.x = row.x_offset(end.min(base) - start);
-                    if row.ends_with_newline && end >= base {
+                    rect.max.x = row.x_offset(end.min(row_end) - start);
+                    if row.ends_with_newline && end >= row_end {
                         rect.max.x += 4.0;
                     }
                     painter.rect_filled(rect.translate(pos), 0.0, color.gamma_multiply(0.35));

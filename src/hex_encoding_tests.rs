@@ -37,7 +37,7 @@ fn hex_encoding_eager_failure_has_no_utf8_or_stale_bytes_and_remains_modified() 
 
     file.draft_text = Some("café".to_owned());
     file.sync_draft();
-    assert_eq!(file.bytes, b"caf\xe9");
+    assert_eq!(&file.bytes[..], b"caf\xe9");
     assert!(file.hex_preview_error.is_none());
 }
 
@@ -73,7 +73,7 @@ fn hex_encoding_explicit_valid_conversion_restores_preview_without_changing_text
     file.change_encoding(recovery::Encoding::Utf8Bom).unwrap();
     assert!(file.hex_preview_error.is_none());
     assert_eq!(
-        file.bytes,
+        &file.bytes[..],
         b"\xef\xbb\xbf\xe4\xb8\xad\xe6\x96\x87\xf0\x9f\x99\x82"
     );
     assert_eq!(file.draft_text.as_deref(), Some("中文🙂"));
@@ -181,7 +181,7 @@ fn hex_encoding_unmodified_unknown_source_retains_original_read_only_preview() {
     let file = app.active_mut().unwrap();
     assert_eq!(file.encoding, recovery::Encoding::Lossy);
     file.ensure_bytes();
-    assert_eq!(file.bytes, original);
+    assert_eq!(&file.bytes[..], original);
     assert!(file.hex_preview_error.is_none());
     file.draft_text.as_mut().unwrap().push('x');
     file.sync_draft();

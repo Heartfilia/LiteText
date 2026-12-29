@@ -989,6 +989,12 @@ fn settings_shortcuts_entry_opens_secondary_page_and_back_preserves_settings() {
         };
         run(&mut app, vec![]);
         run(&mut app, vec![]);
+        let label = tr(lang).controls;
+        assert_eq!(label, if lang == Lang::ZhCn { "操控设置" } else { "Controls" });
+        for name in ["settings_scroll_feel", "settings_ui_motion"] {
+            assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(name).with("button_rect"))).is_none());
+        }
+        assert!(ctx.data(|d| d.get_temp::<(egui::Rect, egui::Rect)>(egui::Id::new("settings_scroll_speed"))).is_none());
         // Navigation is no longer the last card: stop at the visible entry,
         // rather than scrolling to the bottom and clicking a cached rectangle.
         let mut entry = None;
@@ -1002,7 +1008,6 @@ fn settings_shortcuts_entry_opens_secondary_page_and_back_preserves_settings() {
                 .unwrap();
             let candidate =
                 ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_shortcuts_rect")));
-            let label = tr(lang).shortcuts;
             if let Some(rect) = candidate
                 && home.contains_rect(rect)
                 && output.shapes.iter().any(|s| {
@@ -1033,14 +1038,32 @@ fn settings_shortcuts_entry_opens_secondary_page_and_back_preserves_settings() {
         }
         click(
             &mut app,
-            entry.expect("shortcut entry must be visibly reachable"),
+            entry.expect("controls entry must be visibly reachable"),
         );
         assert!(app.shortcuts_page && app.show_settings);
         for _ in 0..8 {
             run(&mut app, vec![]);
         }
         let output = run(&mut app, vec![]);
-        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == tr(lang).shortcuts_desc)));
+        for label in [tr(lang).controls, tr(lang).shortcuts, tr(lang).shortcuts_desc] {
+            assert!(output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)
+            }), "{label}");
+        }
+        app.scrolling.speed = 170;
+        app.scrolling.feel = crate::scroll_motion::Feel::Classic;
+        app.ui_motion = false;
+        app.tab_close_mode = TabCloseMode::MiddleClick;
+        app.shortcut_keys.clear(Action::Save);
+        let reset = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("shortcut_reset_rect")))
+            .unwrap();
+        click(&mut app, reset);
+        assert_eq!(app.shortcut_keys.binding(Action::Save), Some(Action::Save.binding()));
+        assert_eq!(app.scrolling.speed, 170);
+        assert_eq!(app.scrolling.feel, crate::scroll_motion::Feel::Classic);
+        assert!(!app.ui_motion);
+        assert_eq!(app.tab_close_mode, TabCloseMode::MiddleClick);
         let back = ctx
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("shortcuts_back_rect")))
             .unwrap();
@@ -1048,6 +1071,59 @@ fn settings_shortcuts_entry_opens_secondary_page_and_back_preserves_settings() {
         assert!(!app.shortcuts_page && app.show_settings);
         assert_eq!(app.lang, lang);
     }
+}
+
+#[test]
+fn controls_scroll_past_the_options_to_the_last_binding_in_a_short_window() {
+    let ctx = egui::Context::default();
+    crate::setup_fonts(&ctx);
+    let mut app = LiteTextApp {
+        lang: Lang::En,
+        show_settings: true,
+        shortcuts_page: true,
+        ..Default::default()
+    };
+    let frame = |app: &mut LiteTextApp, events| {
+        let mut raw = input(events);
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 420.)));
+        ctx.run(raw, |ctx| app.settings_window(ctx, &crate::DARK))
+    };
+    for _ in 0..5 {
+        frame(&mut app, vec![]);
+    }
+    let viewport = || ctx.data(|d| {
+        d.get_temp::<(egui::Rect, egui::Vec2)>(egui::Id::new("shortcut_scroll_geometry"))
+    }).unwrap().0;
+    let last = || ctx.data(|d| {
+        d.get_temp::<egui::Rect>(egui::Id::new(("shortcut_binding_rect", Action::MarkdownLink as usize)))
+    }).unwrap();
+    assert!(last().top() > viewport().bottom());
+    frame(&mut app, vec![
+        egui::Event::PointerMoved(viewport().center()),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., -3000.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..24 {
+        frame(&mut app, vec![]);
+    }
+    assert!(viewport().contains_rect(last()));
+    let pos = last().center();
+    frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(&mut app, vec![egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: Modifiers::NONE,
+        }]);
+    }
+    assert_eq!(app.shortcut_recording, Some(Action::MarkdownLink));
+    let output = frame(&mut app, vec![key(Action::Save)]);
+    let error = app.shortcut_error.as_deref().unwrap();
+    let top = viewport().top();
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == error && t.pos.y < top)
+    }));
 }
 
 #[test]
@@ -1141,6 +1217,18 @@ fn shortcuts_page_uses_at_most_two_columns_and_keeps_labels_next_to_controls() {
                 })
                 .expect("tab-close chip must be painted");
             assert!(chip.width() >= 230.0);
+            let control = |name| ctx.data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(name).with("button_rect"))
+            }).unwrap();
+            let (slider, reset) = ctx.data(|d| {
+                d.get_temp::<(egui::Rect, egui::Rect)>(egui::Id::new("settings_scroll_speed"))
+            }).unwrap();
+            let controls = [chip, control("settings_scroll_feel"), slider.union(reset), control("settings_ui_motion")];
+            for row in controls {
+                assert!(viewport.contains_rect(row), "{lang:?} {size:?} {row:?} in {viewport:?}");
+                assert!((row.left() - chip.left()).abs() < 1.0 && (row.right() - chip.right()).abs() < 1.0);
+            }
+            assert!(controls.windows(2).all(|rows| rows[0].bottom() < rows[1].top()));
             assert!(
                 chip.left() - label_right <= 40.0,
                 "close-tab label and options drifted apart: {label_right} vs {}",

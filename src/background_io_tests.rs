@@ -56,6 +56,89 @@ fn app(dir: &Path) -> LiteTextApp {
 }
 
 #[test]
+fn unavailable_pin_survives_restarts_and_retries_in_place_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive.txt");
+    let other = dir.path().join("second.txt");
+    std::fs::write(&path, "initial").unwrap();
+    std::fs::write(&other, "other").unwrap();
+    let mut initial = app(dir.path());
+    initial.open_paths(vec![path.clone(), other.clone()]);
+    let first = &mut initial.files[0];
+    first.pinned = true;
+    first.view = ViewMode::Hex;
+    first.language_override = Some("Rust".into());
+    let id = first.id;
+    let original_path = first.path.clone();
+    initial.active_id = Some(id);
+    initial.write_recovery().unwrap();
+    drop(initial);
+    std::fs::remove_file(&path).unwrap();
+    let ctx = egui::Context::default();
+    for directory in [false, true] {
+        if directory {
+            std::fs::create_dir(&path).unwrap();
+        }
+        let mut restored = app(dir.path());
+        restored.restore_session();
+        assert_eq!(restored.files.len(), 2);
+        assert_eq!(restored.active_id, Some(id));
+        let f = &restored.files[0];
+        assert_eq!(f.id, id);
+        assert_eq!(f.path, original_path);
+        assert!(f.pinned && f.disk.unavailable.is_some());
+        assert!(f.editor_state.read_only && f.draft_text.is_none());
+        assert!(!f.is_modified() && f.scratch_path.is_none());
+        assert!(f.view == ViewMode::Hex);
+        assert_eq!(f.language_override.as_deref(), Some("Rust"));
+        assert!(restored.tab_title(id).starts_with('!'));
+        assert!(restored.io_error.is_none());
+        let pal = restored.workspace_theme.palette(None);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(restored.unavailable_file_panel(ui, &pal));
+            });
+        });
+        restored.start_disk_checks(&ctx, true);
+        drain(&mut restored, &ctx);
+        restored.external_file_notifications(&ctx);
+        assert!(restored.reload_task.is_none());
+        let copy = dir.path().join("copy.txt");
+        assert!(!restored.save_file(id));
+        assert!(!restored.request_save_to(id, copy.clone()));
+        assert!(!copy.exists() && !path.is_file());
+        restored.write_recovery().unwrap();
+    }
+    let mut restored = app(dir.path());
+    restored.restore_session();
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "returned").unwrap();
+    assert!(!restored.save_file(id));
+    assert_eq!(std::fs::read(&path).unwrap(), b"returned");
+    let other_id = restored.files[1].id;
+    restored.active_id = Some(other_id);
+    restored.start_disk_checks(&ctx, false);
+    drain(&mut restored, &ctx);
+    restored.external_file_notifications(&ctx);
+    assert!(restored.reload_in_progress(id));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while restored.reload_in_progress(id) {
+        let _ = ctx.run(Default::default(), |ctx| restored.reload_dialog(ctx));
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(restored.active_id, Some(other_id));
+    assert_eq!(restored.files.len(), 2);
+    let f = &restored.files[0];
+    assert_eq!(f.id, id);
+    assert!(f.pinned && !f.editor_state.read_only && f.disk.unavailable.is_none());
+    assert!(f.view == ViewMode::Hex);
+    assert_eq!(f.language_override.as_deref(), Some("Rust"));
+    assert_eq!(f.draft_text.as_deref(), Some("returned"));
+    assert!(!f.has_unsaved_changes());
+}
+
+#[test]
 fn stable_loader_rejects_in_place_changes_and_path_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.txt");
@@ -67,7 +150,7 @@ fn stable_loader_rejects_in_place_changes_and_path_replacement() {
             &AtomicU64::new(0),
             &AtomicU64::new(0),
             &AtomicU8::new(0),
-            None,
+            ReadMode::Open(None),
             || {
                 if replace {
                     let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -273,6 +356,163 @@ fn restore_indexes_only_the_active_tab() {
 }
 
 #[test]
+fn completion_wakes_restore_and_unchanged_recovery_needs_no_extra_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    app.scratch_dir = Some(dir.path().join("drafts"));
+    let ctx = egui::Context::default();
+    let (send, receive) = mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        if info.delay.is_zero() {
+            let _ = send.send(());
+        }
+    });
+    app.start_restore_with_wake(dir.path().join("session.json"), None, Some(ctx.clone()));
+    receive
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    app.poll_background_io(&ctx);
+    assert!(!app.restoring());
+    app.new_document();
+    let file = app.active_mut().unwrap();
+    file.draft_text = Some("initial".into());
+    file.sync_draft();
+    app.scratch_flush(None, true);
+    assert!(app.start_background_recovery());
+    assert!(!app.start_background_recovery());
+    drain(&mut app, &ctx);
+    assert!(!app.start_background_recovery());
+    let file = app.active_mut().unwrap();
+    file.draft_text = Some("updated".into());
+    file.sync_draft();
+    assert!(app.scratch_stale());
+    assert!(!app.start_background_recovery());
+    app.scratch_flush(None, true);
+    assert!(app.start_background_recovery());
+    drain(&mut app, &ctx);
+    assert_eq!(
+        app.recovery_indicator(app.active().unwrap()),
+        crate::RecoveryIndicator::BackedUp
+    );
+}
+
+#[test]
+fn idle_disk_checks_only_wake_for_changes_including_returning_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.txt");
+    std::fs::write(&path, "base").unwrap();
+    let mut app = app(dir.path());
+    app.open_paths(vec![path.clone()]);
+    let ctx = egui::Context::default();
+    let (send, receive) = mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        if info.delay.is_zero() { let _ = send.send(()); }
+    });
+    app.start_disk_checks(&ctx, true);
+    drain(&mut app, &ctx);
+    app.start_disk_checks(&ctx, false);
+    drain(&mut app, &ctx);
+    assert!(receive.try_recv().is_err());
+    std::fs::write(&path, "changed").unwrap();
+    app.start_disk_checks(&ctx, false);
+    receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    drain(&mut app, &ctx);
+    assert_eq!(app.active().unwrap().disk.pending, Some(linkage::External::Changed));
+    let file = app.active_mut().unwrap();
+    file.disk = linkage::DiskState { unavailable: Some("missing".into()), ..Default::default() };
+    file.pinned = true;
+    std::fs::remove_file(&path).unwrap();
+    let ctx = egui::Context::default();
+    let (send, receive) = mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        if info.delay.is_zero() { let _ = send.send(()); }
+    });
+    app.start_disk_checks(&ctx, false);
+    drain(&mut app, &ctx);
+    assert!(receive.try_recv().is_err());
+    std::fs::write(&path, "back").unwrap();
+    app.start_disk_checks(&ctx, false);
+    receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    drain(&mut app, &ctx);
+    assert!(app.active().unwrap().disk.stamp.is_some());
+}
+
+#[test]
+fn forced_recheck_during_pending_metadata_pass_catches_same_stamp_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.log");
+    let mut source = vec![b'a'; 300_000];
+    std::fs::write(&path, &source).unwrap();
+    let mut app = app(dir.path());
+    let ctx = egui::Context::default();
+    app.queue_open(vec![path.clone()]);
+    drain(&mut app, &ctx);
+    app.start_disk_checks(&ctx, true);
+    drain(&mut app, &ctx);
+    let original = stamp(&path).unwrap();
+    source[256 * 1024] = b'b';
+    std::fs::write(&path, source).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(original.1))
+        .unwrap();
+    assert_eq!(stamp(&path), Some(original));
+    app.start_disk_checks(&ctx, false);
+    app.start_disk_checks(&ctx, true);
+    app.start_disk_checks(&ctx, true);
+    assert!(app.background_io.force_disk_recheck);
+    drain(&mut app, &ctx);
+    assert!(!app.background_io.force_disk_recheck);
+    let file = app.active().unwrap();
+    assert_eq!(file.disk.pending, Some(linkage::External::Changed));
+    assert_eq!(file.saved_bytes[256 * 1024], b'a');
+}
+
+#[test]
+fn loaded_views_share_disk_bytes_until_an_edit_and_keep_exact_line_baselines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.txt");
+    let ctx = egui::Context::default();
+    for (encoding, repeat) in [
+        (recovery::Encoding::Utf8, 3),
+        (recovery::Encoding::Utf8Bom, 28_000),
+        (recovery::Encoding::Utf16Le, 28_000),
+        (recovery::Encoding::Gbk, 28_000),
+    ] {
+        let text = "abc\t中文\r\nZ\n".repeat(repeat);
+        let original = encoding.encode(&text).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let mut file =
+            load_with_encoding(&path, &false.into(), &0.into(), &0.into(), Some(encoding)).unwrap();
+        assert!(file.shares_saved_bytes());
+        assert_eq!(file.character_count, text.chars().count());
+        assert_eq!(
+            file.newline_counts(),
+            crate::line_endings::Counts::of(&text)
+        );
+        assert_eq!(
+            file.editor_state.changes.baseline,
+            Some(crate::changes::lines(&text))
+        );
+        assert!(!file.is_modified());
+        let old_version = file.saved_bytes.clone();
+        crate::text_tools::replace_range(&mut file, &ctx, 0..1, "X".into());
+        file.ensure_bytes();
+        assert!(!file.shares_saved_bytes());
+        assert!(file.is_modified());
+        assert_eq!(file.saved_bytes, original);
+        let edited = file.bytes.clone();
+        recovery::save_document(&mut file, &path).unwrap();
+        assert!(file.shares_saved_bytes());
+        assert_eq!(file.saved_bytes, edited);
+        assert_eq!(old_version, original);
+        assert!(!file.is_modified());
+    }
+}
+
+#[test]
 fn background_open_wakes_the_ui_before_the_fallback_poll() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wake.txt");
@@ -390,7 +630,7 @@ fn reopen_large_binary_redetects_hex_and_uses_current_bytes() {
     let file = app.active().unwrap();
     assert!(file.is_binary && file.view == ViewMode::Hex);
     assert!(file.draft_text.is_none());
-    assert_eq!(file.bytes, current);
+    assert_eq!(&file.bytes[..], current);
 }
 
 #[test]
@@ -594,7 +834,7 @@ fn disk_check_results_cannot_apply_after_edit_save_or_detach() {
     let mut app = app(dir.path());
     app.open_paths(vec![source.clone()]);
     std::fs::write(&source, "external").unwrap();
-    app.start_disk_checks(true);
+    app.start_disk_checks(&egui::Context::default(), true);
     linkage::detach(app.active_mut().unwrap());
     drain(&mut app, &egui::Context::default());
     assert!(app.active().unwrap().disk.pending.is_none());
@@ -605,7 +845,7 @@ fn disk_check_results_cannot_apply_after_edit_save_or_detach() {
     app.open_paths(vec![source.clone()]);
     std::fs::write(&source, "external two").unwrap();
     let before = app.active().unwrap().content_revision;
-    app.start_disk_checks(true);
+    app.start_disk_checks(&egui::Context::default(), true);
     drain(&mut app, &egui::Context::default());
     assert!(app.active().unwrap().content_revision > before);
     assert_eq!(

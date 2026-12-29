@@ -459,6 +459,24 @@ pub(crate) struct SyntaxCache {
     markdown_parsed_lines: usize,
 }
 
+const MAX_CHECKPOINTS: usize = 512;
+const RECENT_TOKEN_BYTES: usize = 1024 * 1024;
+
+impl SyntaxCache {
+    fn checkpoint(&mut self, at: usize, state: Checkpoint) {
+        if self.checkpoints.len() >= MAX_CHECKPOINTS && !self.checkpoints.contains_key(&at) {
+            // Retain anchors throughout the document. Insert the current one
+            // last, so sliced prefix parsing can always resume on its next pass.
+            let mut keep = false;
+            self.checkpoints.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
+        }
+        self.checkpoints.insert(at, state);
+    }
+}
+
 struct MarkdownLine {
     text: String,
     before: Checkpoint,
@@ -879,16 +897,16 @@ impl Render {
             }
             position += line.len();
             if line_number % 128 == 127 {
-                cache.checkpoints.insert(position, state.clone());
+                cache.checkpoint(position, state.clone());
             }
             if (started.elapsed() >= std::time::Duration::from_millis(6) || line_number >= 511)
                 && position < offset
             {
-                cache.checkpoints.insert(position, state);
+                cache.checkpoint(position, state);
                 return false;
             }
         }
-        cache.checkpoints.insert(offset, state);
+        cache.checkpoint(offset, state);
         true
     }
 
@@ -1012,12 +1030,14 @@ impl Render {
 }
 
 fn remember_tokens(cache: &mut SyntaxCache, offset: usize, text: &str, tokens: Arc<Vec<Token>>) {
-    cache.last = Some((offset, text.to_owned(), tokens.clone()));
-    cache
-        .recent
-        .retain(|(at, cached, _)| !(*at == offset && cached == text));
-    cache.recent.push((offset, text.to_owned(), tokens));
-    if cache.recent.len() > 8 {
+    // Only called after a cache miss. Move the previous entry without
+    // duplicating its source. Keep the live layout even when it alone is large.
+    if let Some(previous) = cache.last.replace((offset, text.to_owned(), tokens)) {
+        cache.recent.push(previous);
+    }
+    while cache.recent.len() > 7 || cache.recent.iter().map(|(_, source, tokens)| {
+        source.capacity() + tokens.capacity() * std::mem::size_of::<Token>()
+    }).sum::<usize>() > RECENT_TOKEN_BYTES {
         cache.recent.remove(0);
     }
 }
@@ -2593,12 +2613,12 @@ mod tests {
                                 ))
                             })
                             .unwrap();
-                        let shortcuts = ctx
+                        let controls = ctx
                             .data(|d| {
                                 d.get_temp::<egui::Rect>(egui::Id::new("settings_shortcuts_rect"))
                             })
                             .unwrap();
-                        if home.shrink(8.0).contains_rect(entry.union(shortcuts)) {
+                        if home.shrink(8.0).contains_rect(entry.union(controls)) {
                             break;
                         }
                     }
@@ -2621,7 +2641,8 @@ mod tests {
                 let expected = if page {
                     vec!["恢复预设", "正文与结构", "语言语法"]
                 } else {
-                    vec!["全局主题", "快捷键"]
+                    let t = crate::tr(app.lang);
+                    vec![t.workspace_theme, t.controls]
                 };
                 for label in expected {
                     let text = labels
@@ -2821,6 +2842,32 @@ mod tests {
         assert_eq!(color_at(&job, "42"), colors.number);
         assert_eq!(color_at(&job, "true"), colors.keyword);
         assert_eq!(color_at(&job, "(hello)"), colors.string);
+    }
+
+    #[test]
+    fn many_viewports_bound_cached_tokens_and_preserve_multiline_syntax() {
+        let cache: Arc<Mutex<SyntaxCache>> = Default::default();
+        let render = Render::prepare(&Default::default(), true, "Python".into(), (0, 0), cache.clone());
+        let source = format!("value = \"\"\"\n{}\"\"\"\n", "inside\n".repeat(MAX_CHECKPOINTS * 2));
+        for (at, _) in source.match_indices("inside") {
+            assert!(render.prepare_prefix(&source, at));
+            let cache = cache.lock().unwrap();
+            assert!(cache.checkpoints.len() <= MAX_CHECKPOINTS);
+            assert!(cache.checkpoints.contains_key(&at));
+        }
+        for at in [source.find("inside").unwrap(), source.rfind("inside").unwrap()] {
+            while !render.prepare_prefix(&source, at) {}
+            let job = render.layout("inside\n", egui::FontId::monospace(14.), 300., at);
+            assert_eq!(color_at(&job, "inside"), render.colors.string);
+        }
+        let mut cache = cache.lock().unwrap();
+        let body = "a".repeat(RECENT_TOKEN_BYTES / 2);
+        for i in 0..20 {
+            remember_tokens(&mut cache, i, &body, Arc::default());
+        }
+        assert_eq!(cache.last.as_ref().unwrap().0, 19);
+        assert_eq!(cache.recent.len(), 2);
+        assert_eq!(cache.recent.last().unwrap().0, 18);
     }
 
     #[test]

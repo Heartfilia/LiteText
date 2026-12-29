@@ -34,6 +34,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 fs2 = "0.4"
 base64 = "0.22"
+bytes = "1"
 md-5 = "0.10"
 markup_fmt = "0.27.6"
 url = "2"
@@ -42,13 +43,16 @@ log = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sqlformat = "0.5"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSEvent", "NSWindow", "NSScreen", "NSColor", "NSAppearance", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSURL", "NSNotification", "NSAppleEventManager", "NSAppleEventDescriptor"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Dwm", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Dwm", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"

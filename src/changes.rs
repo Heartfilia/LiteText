@@ -11,6 +11,33 @@ pub(crate) fn lines(text: &str) -> Vec<u64> {
     text.split('\n').map(fingerprint).collect()
 }
 
+// Compare matching runs as slices. A single inserted line in a long log can
+// leave hundreds of thousands of matching fingerprints on either side.
+const BLOCK: usize = 512;
+
+fn common_prefix(mut a: &[u64], mut b: &[u64]) -> usize {
+    let len = a.len();
+    while a.len().min(b.len()) >= BLOCK && a[..BLOCK] == b[..BLOCK] {
+        a = &a[BLOCK..];
+        b = &b[BLOCK..];
+    }
+    len - a.len() + a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+fn common_suffix(mut a: &[u64], mut b: &[u64]) -> usize {
+    let len = a.len();
+    while a.len().min(b.len()) >= BLOCK && a[a.len() - BLOCK..] == b[b.len() - BLOCK..] {
+        a = &a[..a.len() - BLOCK];
+        b = &b[..b.len() - BLOCK];
+    }
+    len - a.len()
+        + a.iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count()
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Changes {
     pub baseline: Option<Vec<u64>>,
@@ -24,27 +51,28 @@ impl Changes {
             return;
         }
         self.revision = Some(revision);
-        self.marked = vec![false; current.len()];
+        self.marked.clear();
+        self.marked.resize(current.len(), false);
         let Some(baseline) = &self.baseline else {
             return;
         };
         if baseline.len() == current.len() {
-            for (mark, (old, new)) in self.marked.iter_mut().zip(baseline.iter().zip(current)) {
-                *mark = old != new;
+            for ((marks, old), new) in self
+                .marked
+                .chunks_mut(BLOCK)
+                .zip(baseline.chunks(BLOCK))
+                .zip(current.chunks(BLOCK))
+            {
+                if old != new {
+                    for (mark, (a, b)) in marks.iter_mut().zip(old.iter().zip(new)) {
+                        *mark = a != b;
+                    }
+                }
             }
             return;
         }
-        let prefix = baseline
-            .iter()
-            .zip(current)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suffix = baseline[prefix..]
-            .iter()
-            .rev()
-            .zip(current[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let prefix = common_prefix(baseline, current);
+        let suffix = common_suffix(&baseline[prefix..], &current[prefix..]);
         let end = current.len() - suffix;
         self.marked[prefix..end].fill(true);
         // Align unchanged lines inside a small insert/delete region. Bound the LCS table
@@ -110,6 +138,31 @@ impl Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_boundaries_preserve_line_marks_and_clear_stale_marks() {
+        let saved: Vec<_> = (0..(BLOCK * 4 + 5) as u64).collect();
+        for at in [0, BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK, saved.len() - 1] {
+            let mut state = Changes {
+                baseline: Some(saved.clone()),
+                ..Default::default()
+            };
+            let mut lines = saved.clone();
+            lines[at] = u64::MAX;
+            state.update(&lines, 1);
+            assert!(state.is_marked(at));
+            lines.insert(at + 1, saved[at]);
+            state.update(&lines, 2);
+            assert_eq!(state.marked.len(), lines.len());
+            assert_eq!(state.marked.iter().filter(|&&m| m).count(), 1);
+            assert!(state.is_marked(at));
+            lines.drain(at..=at + 1);
+            state.update(&lines, 3);
+            assert!(state.is_marked(at.min(lines.len() - 1)));
+            state.update(&saved, 4);
+            assert!(!state.marked.contains(&true));
+        }
+    }
 
     #[test]
     fn marks_edits_insertions_deletions_and_clears_on_reversion() {

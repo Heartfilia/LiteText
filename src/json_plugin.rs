@@ -229,19 +229,7 @@ impl Folds {
         let internal = std::mem::take(&mut self.internal_selection);
         let keyboard = ui.is_enabled()
             && ui.memory(|m| m.has_focus(id))
-            && ui.input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Text(_)
-                            | egui::Event::Paste(_)
-                            | egui::Event::Cut
-                            | egui::Event::Copy
-                            | egui::Event::Ime(_)
-                            | egui::Event::Key { pressed: true, .. }
-                    )
-                })
-            });
+            && ui.input(|i| i.events.iter().any(crate::editor::moves_cursor));
         if (pending && !internal) || keyboard {
             self.expand_all();
         }
@@ -825,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn folding_buttons_hide_rows_keep_data_and_expand_for_edit_search_and_copy() {
+    fn folding_buttons_keep_source_and_folds_for_copy_and_expand_for_search_and_edit() {
         for pal in [&DARK, &LIGHT] {
             for large in [false, true] {
                 let ctx = egui::Context::default();
@@ -914,8 +902,12 @@ mod tests {
                 app.active_mut().unwrap().editor_state.pending_selection = Some(30..32);
                 run(&mut app, vec![]);
                 assert!(!app.active().unwrap().editor_state.folds.collapsed(0));
+                // A search jump positions the large editor before layout.
+                // Let the viewport settle before hitting the fold control.
+                for _ in 0..3 { run(&mut app, vec![]); }
+                let header = fold_rect().center();
                 for pressed in [true, false] {
-                    run(&mut app, button(fold_rect().center(), pressed));
+                    run(&mut app, button(header, pressed));
                 }
                 run(&mut app, vec![]);
                 let editor_id = egui::Id::new(if large {
@@ -925,14 +917,19 @@ mod tests {
                 })
                 .with(id);
                 ctx.memory_mut(|m| m.request_focus(editor_id));
+                assert!(app.active().unwrap().editor_state.folds.collapsed(0), "before select all large={large}");
                 run(&mut app, key(egui::Key::A, egui::Modifiers::COMMAND));
+                assert!(app.active().unwrap().editor_state.folds.collapsed(0), "after select all large={large}");
                 let output = run(&mut app, vec![egui::Event::Copy]);
                 assert!(output.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(value) if value == &formatted)));
-                assert!(!app.active().unwrap().editor_state.folds.collapsed(0));
+                assert!(app.active().unwrap().editor_state.folds.collapsed(0));
                 assert_eq!(
                     app.active().unwrap().draft_text.as_deref(),
                     Some(formatted.as_str())
                 );
+                run(&mut app, vec![egui::Event::Text("x".into())]);
+                assert!(!app.active().unwrap().editor_state.folds.collapsed(0));
+                assert_eq!(app.active().unwrap().draft_text.as_deref(), Some("x"));
             }
         }
     }

@@ -43,38 +43,47 @@ pub(crate) fn word_class(c: char) -> WordClass {
 /// Character range of the word-like run at `index` (punctuation is its own
 /// one-character run, whitespace runs together).
 pub(crate) fn word_range(text: &str, index: usize) -> Range<usize> {
-    let chars: Vec<_> = text.chars().collect();
-    if index >= chars.len() {
-        return chars.len()..chars.len();
-    }
-    let class = word_class(chars[index]);
+    word_at_byte(text, byte_of_char(text, index), index)
+}
+
+/// The windowed editor already knows the hit's source byte. Scan just the
+/// adjacent run, even when it continues beyond both edges of the galley.
+pub(crate) fn word_at_byte(text: &str, byte: usize, index: usize) -> Range<usize> {
+    let Some(hit) = text[byte..].chars().next() else {
+        let end = text.chars().count();
+        return end..end;
+    };
+    let class = word_class(hit);
     if class == WordClass::Other {
         return index..index + 1;
     }
-    let mut start = index;
-    let mut end = index + 1;
-    while start > 0 && word_class(chars[start - 1]) == class {
-        start -= 1;
-    }
-    while end < chars.len() && word_class(chars[end]) == class {
-        end += 1;
-    }
-    start..end
+    let same = |c: &char| word_class(*c) == class;
+    let left = text[..byte].chars().rev().take_while(same).count();
+    let right = text[byte..].chars().take_while(same).count();
+    index - left..index + right
 }
 
-/// Override egui's ASCII-only word selection in both document editors. Rebuild
-/// only the double-click frame so selection paint, copy and cursor agree at once.
-pub(crate) fn select_word_on_double_click(
+pub(crate) fn char_selection(range: Range<usize>) -> egui::text::CCursorRange {
+    egui::text::CCursorRange::two(
+        egui::text::CCursor::new(range.start),
+        egui::text::CCursor::new(range.end),
+    )
+}
+
+/// Resolve multi-clicks against the document. The caller maps the resulting
+/// range back to this galley for painting; a chunk edge isn't a line break.
+pub(crate) fn select_on_click(
     ui: &egui::Ui,
     output: &mut egui::text_edit::TextEditOutput,
-    text: &str,
+    resolve: impl FnOnce(usize, bool) -> egui::text::CCursorRange,
     layout: impl FnOnce() -> std::sync::Arc<egui::Galley>,
-) {
-    if !output.response.double_clicked() || output.response.triple_clicked() {
-        return;
+) -> bool {
+    let line = output.response.triple_clicked();
+    if output.response.changed() || !(line || output.response.double_clicked()) {
+        return false;
     }
     let Some(pointer) = output.response.interact_pointer_pos() else {
-        return;
+        return false;
     };
     let local = pointer - output.galley_pos;
     let hit = output.galley.cursor_from_pos(local);
@@ -85,11 +94,11 @@ pub(crate) fn select_word_on_double_click(
     if hit.rcursor.column > 0 && local.x < row.x_offset(hit.rcursor.column) {
         index = index.saturating_sub(1);
     }
-    let range = word_range(text, index);
-    let cursor = egui::text::CCursorRange::two(
-        egui::text::CCursor::new(range.start),
-        egui::text::CCursor::new(range.end),
-    );
+    let cursor = resolve(index, line);
+    if output.state.cursor.char_range() == Some(cursor) {
+        return true;
+    }
+    let moved = output.cursor_range.is_some_and(|r| r.primary.ccursor.index != cursor.primary.index);
     output.state.cursor.set_char_range(Some(cursor));
     output.state.clone().store(ui.ctx(), output.response.id);
     output.cursor_range = Some(egui::text::CursorRange {
@@ -97,6 +106,20 @@ pub(crate) fn select_word_on_double_click(
         secondary: output.galley.from_ccursor(cursor.secondary),
     });
     let old = output.galley.clone();
+    // TextEdit painted its native selection before we resolved the click.
+    // Move its existing lit caret and the OS insertion point together on this
+    // release frame; later passes use the stored cursor and native blink clock.
+    let caret = (moved && output.response.has_focus()).then(|| {
+        let layer = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+        let rect = egui::text_selection::text_cursor_state::cursor_rect(
+            &old, &output.cursor_range.as_ref().unwrap().primary, 0.,
+        ).translate(output.galley_pos.to_vec2());
+        ui.output_mut(|o| o.ime.as_mut().map(|ime| {
+            let before = layer.inverse() * ime.cursor_rect;
+            ime.cursor_rect = layer * rect;
+            (before, rect)
+        }))
+    }).flatten();
     let mut galley = layout();
     egui::text_selection::visuals::paint_text_selection(
         &mut galley,
@@ -120,10 +143,21 @@ pub(crate) fn select_word_on_double_click(
                     t.galley = galley.clone();
                 }
             });
+            if let Some((before, rect)) = caret && index + 1 < list.next_idx().0 {
+                list.mutate_shape(egui::layers::ShapeIdx(index + 1), |shape| {
+                    if let egui::Shape::LineSegment { points, .. } = &mut shape.shape
+                        && points[0].distance(before.center_top()) < 0.01
+                        && points[1].distance(before.center_bottom()) < 0.01
+                    {
+                        *points = [rect.center_top(), rect.center_bottom()];
+                    }
+                });
+            }
         }
     });
     output.galley = galley;
     ui.ctx().request_repaint();
+    true
 }
 
 /// TextEdit hides selection on focus loss (e.g. opening the app/plugin menu).
@@ -209,9 +243,60 @@ pub(crate) fn minimap_pointer(
     })
 }
 
+pub(crate) fn select_all_key(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key {
+        key: egui::Key::A, pressed: true, modifiers, ..
+    } if modifiers.command)
+}
+
+/// Only edits and navigation need the caret's layout. Copy and Select All
+/// can use the document coordinates without moving or expanding the view.
+pub(crate) fn moves_cursor(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Ime(_) => true,
+        egui::Event::Key { pressed: true, .. } => !select_all_key(event),
+        _ => false,
+    }
+}
+
+/// A single shortcut can extend the selection far beyond the visible rows.
+/// Leave repeated single-character/row moves and edge dragging scrollable.
+pub(crate) fn extends_to_boundary(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    use egui::Key::*;
+    modifiers.shift && (matches!(key, Home | End)
+        || matches!(key, ArrowLeft | ArrowRight | ArrowUp | ArrowDown)
+            && (modifiers.command || modifiers.ctrl || modifiers.alt))
+}
+
+pub(crate) fn keep_native_selection(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    previous: Option<egui::text::CCursorRange>,
+) -> bool {
+    if !output.response.has_focus() { return false; }
+    let Some(cursor) = output.state.cursor.char_range() else { return false };
+    if cursor.primary.index == cursor.secondary.index
+        || (Some(cursor) == previous && !output.response.changed())
+    {
+        return false;
+    }
+    let selecting = ui.input(|i| {
+        let last = i.events.iter().rev().find(|e| moves_cursor(e) || select_all_key(e));
+        last.is_some_and(|e| select_all_key(e) || matches!(e,
+            egui::Event::Key { key, modifiers, .. } if extends_to_boundary(*key, *modifiers)))
+    });
+    if selecting {
+        // Replace the implicit TextEdit scroll target before the enclosing
+        // ScrollArea can start an animation to an offscreen endpoint.
+        ui.scroll_to_rect(egui::Rect::from_center_size(ui.clip_rect().center(), egui::Vec2::ZERO), None);
+        return true;
+    }
+    false
+}
+
 /// Apply select-all before TextEdit processes input. egui otherwise treats it
 /// as caret navigation and automatically reveals the document's final row.
-fn select_all_input(ui: &egui::Ui, id: egui::Id, text: &str) {
+fn select_all_input(ui: &egui::Ui, id: egui::Id, text: &str) -> bool {
     if ui.is_enabled() && ui.memory(|memory| memory.has_focus(id))
         && ui.input_mut(|input| {
             // TextEdit applies pointer interaction before keyboard events.
@@ -227,9 +312,7 @@ fn select_all_input(ui: &egui::Ui, id: egui::Id, text: &str) {
                     | egui::Event::Key { pressed: true, .. }
                     | egui::Event::PointerButton { pressed: true, .. }));
                 let Some(first) = first else { break };
-                if !matches!(&input.events[first], egui::Event::Key {
-                    key: egui::Key::A, pressed: true, modifiers, ..
-                } if modifiers.command) { break; }
+                if !select_all_key(&input.events[first]) { break; }
                 input.events.remove(first);
                 selected = true;
             }
@@ -239,12 +322,11 @@ fn select_all_input(ui: &egui::Ui, id: egui::Id, text: &str) {
         })
     {
         let mut edit = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-        edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(text.chars().count()),
-        )));
+        edit.cursor.set_char_range(Some(char_selection(0..text.chars().count())));
         edit.store(ui.ctx(), id);
+        return true;
     }
+    false
 }
 
 /// ScrollArea includes the frozen gutter in its viewport, but TextEdit does not
@@ -257,7 +339,10 @@ pub(crate) fn reveal_cursor(
     gutter_width: f32,
     explicit: bool,
 ) {
-    let cursor = output.state.cursor.char_range();
+    let composing = output.response.has_focus() && ui.input(|i| i.raw.events.iter().any(|event|
+        matches!(event, egui::Event::Ime(egui::ImeEvent::Preedit(s)) if !s.is_empty())));
+    let cursor = if composing { output.cursor_range.map(|r| r.as_ccursor_range()) }
+        else { output.state.cursor.char_range() };
     if (explicit
         || (output.response.has_focus() && (output.response.changed() || cursor != previous)))
         && let Some(cursor) = cursor
@@ -328,10 +413,79 @@ pub(crate) struct EditorState {
 }
 
 impl EditorState {
+    pub(crate) fn clear_line_selection(&mut self) {
+        self.selection = None;
+        self.anchor = None;
+    }
+
+    /// Gutter coordinates are inclusive logical lines, whereas the document
+    /// selection runs up to (and excludes) the next line's first character.
+    pub(crate) fn gutter_selection(
+        &mut self,
+        response: &egui::Response,
+        start: Option<usize>,
+        current: Option<usize>,
+        bookmark: bool,
+    ) -> Option<Range<usize>> {
+        let selecting = (!bookmark && response.clicked()) || response.drag_started();
+        if selecting && let Some(line) = start
+            && (!response.ctx.input(|i| i.modifiers.shift) || self.anchor.is_none() || self.selection.is_none())
+        {
+            self.anchor = Some(line);
+        }
+        if (selecting || response.dragged()) && let (Some(anchor), Some(line)) = (self.anchor, current) {
+            let first = anchor.min(line);
+            let last = anchor.max(line);
+            if self.selection != Some((first, last)) {
+                // TextEdit has already painted this pass, including during a drag.
+                response.ctx.request_repaint();
+            }
+            self.selection = Some((first, last));
+            self.multi = Default::default();
+            return Some(first..last + 1);
+        }
+        if !self.folds.enabled && response.secondary_clicked() && let Some(line) = current
+            && !self.selection.is_some_and(|(a, b)| a <= line && line <= b)
+        {
+            // A context-menu target alone keeps the existing Copy This Line
+            // semantics. An explicit selection always has a drag anchor.
+            self.selection = Some((line, line));
+            self.anchor = None;
+        }
+        None
+    }
+
+    pub(crate) fn select_lines(&mut self, start: usize, end: usize) -> egui::text::CCursorRange {
+        let backwards = self.selection.is_some_and(|(first, _)| self.anchor != Some(first));
+        let cursor = char_selection(if backwards { end..start } else { start..end });
+        self.cursor = Some(cursor);
+        cursor
+    }
+
+    pub(crate) fn single_editable_caret(&self) -> bool {
+        !self.read_only && !self.multi.active() && !self.caret_active && self.block.is_none()
+    }
+
     pub(crate) fn gutter_font(&self) -> FontId {
         let mut font = self.font();
         font.size -= 1.0;
         font
+    }
+
+    pub(crate) fn document_font(&self, ui: &egui::Ui) -> FontId {
+        let mono = self.font();
+        if self
+            .tools
+            .workspace
+            .as_ref()
+            .is_none_or(|render| matches!(render.language.as_str(), "Plain Text" | "text"))
+        {
+            let prose = crate::fonts::prose(ui, mono.size);
+            if prose.family != egui::FontFamily::Proportional {
+                return prose;
+            }
+        }
+        mono
     }
 
     pub(crate) fn font(&self) -> FontId {
@@ -401,8 +555,18 @@ pub(crate) fn scroll_style(ui: &mut egui::Ui, pal: &Palette) {
     let mut style = egui::style::ScrollStyle::solid();
     style.foreground_color = true;
     style.bar_width = 10.0;
-    ui.style_mut().spacing.scroll = style;
-    let v = ui.visuals_mut();
+    let editor_style = ui.style_mut();
+    editor_style.spacing.scroll = style;
+    // Fractional scroll offsets are expected. egui's debug-only alignment
+    // overlay otherwise flashes an orange line just inside the viewport.
+    #[cfg(debug_assertions)]
+    {
+        editor_style.debug.show_unaligned = false;
+    }
+    let v = &mut editor_style.visuals;
+    // ScrollArea normally extends its clip by 3 points for widget strokes.
+    // Keep moving text and row decorations out of the solid scrollbar gaps.
+    v.clip_rect_margin = 0.0;
     v.widgets.inactive.fg_stroke.color = pal.text_faint.gamma_multiply(0.45);
     v.widgets.hovered.fg_stroke.color = pal.text_faint.gamma_multiply(0.65);
     v.widgets.active.fg_stroke.color = pal.text_faint.gamma_multiply(0.85);
@@ -421,14 +585,18 @@ pub(crate) fn line_ranges(text: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
-pub(crate) fn copy_lines(text: &str, selection: (usize, usize)) -> String {
-    line_ranges(text)
-        .into_iter()
-        .skip(selection.0)
-        .take(selection.1 - selection.0 + 1)
-        .map(|range| &text[range])
-        .collect::<Vec<_>>()
-        .join("\n")
+pub(crate) fn line_bytes(text: &str, lines: Range<usize>) -> Range<usize> {
+    let mut starts = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1));
+    let start = starts.nth(lines.start).unwrap_or(text.len());
+    if lines.is_empty() { return start..start; }
+    let end = starts.nth(lines.len() - 1).unwrap_or(text.len());
+    start..end
+}
+
+fn line_content(text: &str, line: usize) -> &str {
+    let raw = &text[line_bytes(text, line..line + 1)];
+    let content = raw.strip_suffix('\n').unwrap_or(raw);
+    content.strip_suffix('\r').unwrap_or(content)
 }
 
 /// Clear selected line contents without deleting their line breaks or shifting other lines.
@@ -667,12 +835,19 @@ fn show_impl(
         });
     }
     if ui.is_enabled() {
+        if !state.read_only && !state.split_peer {
+            crate::ime::focus_on_composition_click(ui, editor_id);
+        }
         state.line_ending.remap_enter(
             ui.ctx(),
             editor_id,
             &mut state.composing,
-            text,
             state.cursor,
+            |character| {
+                let byte = crate::text_tools::byte_at(text, character);
+                let prefix = text[..byte].rsplit('\n').next().unwrap_or_default();
+                crate::indentation::inherited(prefix, prefix.len())
+            },
         );
     }
     let fold_selection =
@@ -685,7 +860,7 @@ fn show_impl(
     let folds = state.folds.clone();
     let fold_w = folds.width();
     scroll_style(ui, pal);
-    let font = state.font();
+    let font = state.document_font(ui);
     let metrics = crate::typography::Spacing::current(ui.ctx()).metrics(ui, &font);
     let gutter_font = state.gutter_font();
     let tools = state.tools.clone();
@@ -716,12 +891,16 @@ fn show_impl(
     ui.painter().rect_filled(gutter, 0.0, gutter_bg);
     let mut changed = false;
     let mut fold_pointer = false;
+    let mut keep_view = false;
     let mut viewport_offset = egui::Vec2::ZERO;
     let mut depth_action = None;
     let mut depth_offset = None;
     let mut minimap_galley: Option<std::sync::Arc<egui::Galley>> = None;
+    let salt = ("draft_scroll", file_id);
+    let resized = line_layout.is_none() && anchor_line_spacing(ui, file_id, state, metrics.height);
+    crate::scroll_motion::begin(ui, salt, resized || state.pending_selection.is_some());
     let mut scroll_area = egui::ScrollArea::both()
-        .id_salt(("draft_scroll", file_id))
+        .id_salt(salt)
         .drag_to_scroll(false)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .scroll_bar_rect(egui::Rect::from_min_max(
@@ -785,7 +964,7 @@ fn show_impl(
                     )));
                 edit.store(ui.ctx(), editor_id);
             }
-            select_all_input(ui, editor_id, text);
+            let selected_all = select_all_input(ui, editor_id, text);
             if state.split.is_none() && !state.split_peer {
                 crate::undo_settings::configure(ui.ctx(), editor_id, text);
             }
@@ -803,9 +982,16 @@ fn show_impl(
                         egui::pos2(gutter.right() + 1.0, bounds.top()),
                         viewport_clip.max,
                     )));
+                    let mut preview = crate::ime::Preview::begin(ui.ctx(), editor_id, text);
                     let mut frozen = text.as_str();
-                    let buffer: &mut dyn egui::TextBuffer = if state.read_only { &mut frozen } else { text };
-                    let mut output = egui::TextEdit::multiline(buffer)
+                    let mut editable;
+                    let buffer: &mut dyn egui::TextBuffer = if state.read_only {
+                        &mut frozen
+                    } else {
+                        editable = crate::line_endings::Buffer(preview.buffer(text));
+                        &mut editable
+                    };
+                    let edit = egui::TextEdit::multiline(buffer)
                         .id(editor_id)
                         .interactive(state.block.is_none() && !state.caret_active)
                         .font(font.clone())
@@ -815,11 +1001,22 @@ fn show_impl(
                         .desired_width(editor_rect.width())
                         .min_size(editor_rect.size())
                         .layouter(&mut layouter)
-                        .lock_focus(true)
-                        .show(ui);
-                    select_word_on_double_click(ui, &mut output, text, || {
-                        layouter(ui, text, editor_rect.width())
-                    });
+                        .lock_focus(true);
+                    let mut output = crate::caret_motion::paint_edit(ui, edit);
+                    if state.single_editable_caret() {
+                        crate::caret_motion::follow(ui, &output);
+                    }
+                    preview.finish(ui.ctx(), &mut output);
+                    keep_view = select_on_click(ui, &mut output, |index, line| {
+                        if line {
+                            let byte = byte_of_char(text, index);
+                            let span = crate::line_commands::line_span(text, byte..byte);
+                            let start = text[..span.start].chars().count();
+                            char_selection(start..start + text[span].chars().count())
+                        } else {
+                            char_selection(word_range(text, index))
+                        }
+                    }, || layouter(ui, text, editor_rect.width()));
                     output
                 });
             // Propagate the full text extent to the scroll area, not just the viewport-sized child.
@@ -974,20 +1171,17 @@ fn show_impl(
             }
             changed |= output.response.changed();
             state.cursor = output.state.cursor.char_range();
-            state.cursor_line = state.cursor.map_or(0, |c| {
-                text.chars()
-                    .take(c.primary.index)
-                    .filter(|&c| c == '\n')
-                    .count()
-            });
+            keep_view |= selected_all && !changed && previous == state.cursor;
+            keep_view |= pointer_press(&output.response) && !changed && !reveal;
+            keep_view |= !reveal && keep_native_selection(ui, &output, previous);
             if !state.split_peer { state.tools.handle_marker(ui, &output, text, 0); }
             if !state.multi.active() { crate::editing::highlight(&rule_painter, &output, pal.accent); }
-            if !fold_selection { reveal_cursor(ui, &output, previous, gutter_w, reveal); }
+            if !fold_selection && !keep_view { reveal_cursor(ui, &output, previous, gutter_w, reveal); }
             if tools.whitespace {
                 crate::text_tools::paint_whitespace(ui, &output.galley, output.galley_pos, pal, "");
             }
             if state.multi.active() {
-                state.multi.paint(&rule_painter, &output, colors.map_or(pal.accent, |c| c.cursor), 0);
+                state.multi.paint(&rule_painter, &output, colors.map_or(pal.accent, |c| c.cursor), |i| i);
             } else if tools.highlight_selection && state.block.is_none() && !state.caret_active {
                 crate::text_tools::selection_matches::paint(
                     &rule_painter, &output, colors.map_or(pal.accent, |c| c.cursor), None, &[]);
@@ -1010,9 +1204,8 @@ fn show_impl(
             if let Some((start, end)) = state.selection {
                 state.selection = Some((start.min(last_line), end.min(last_line)));
             }
-            if output.response.clicked() || output.response.changed() {
-                state.selection = None;
-                state.anchor = None;
+            if output.response.clicked() || changed || selected_all || reveal || state.cursor != previous {
+                state.clear_line_selection();
             }
 
             let number_gutter = egui::Rect::from_min_max(
@@ -1047,31 +1240,19 @@ fn show_impl(
                 pointer_line
             };
             let bookmark = crate::editing::gutter_click(&response);
-            if (!bookmark && response.clicked() || response.drag_started())
-                && let Some(line) = start_line
-            {
-                let anchor = if ui.input(|i| i.modifiers.shift) {
-                    state.anchor.unwrap_or(line)
-                } else {
-                    line
-                };
-                state.anchor = Some(anchor);
-                state.selection = Some((anchor.min(line), anchor.max(line)));
+            keep_view |= pointer_press(&response);
+            if let Some(lines) = state.gutter_selection(&response, start_line, pointer_line, bookmark) {
+                let bytes = line_bytes(text, lines);
+                let start = text[..bytes.start].chars().count();
+                let cursor = state.select_lines(start, start + text[bytes].chars().count());
+                output.state.cursor.set_char_range(Some(cursor));
+                output.state.clone().store(ui.ctx(), editor_id);
+                output.response.request_focus();
+                keep_view = true;
             }
-            if response.dragged()
-                && let (Some(anchor), Some(line)) = (state.anchor, pointer_line)
-            {
-                state.selection = Some((anchor.min(line), anchor.max(line)));
-            }
-            if !folds.enabled && response.secondary_clicked()
-                && let Some(line) = pointer_line
-                && !state
-                    .selection
-                    .is_some_and(|(start, end)| start <= line && line <= end)
-            {
-                state.selection = Some((line, line));
-                state.anchor = Some(line);
-            }
+            state.cursor_line = state.cursor.map_or(0, |c| {
+                text.chars().take(c.primary.index).filter(|&c| c == '\n').count()
+            });
 
             let painter = ui.painter().with_clip_rect(gutter_clip);
             let line_box = native_row_height(ui, &font);
@@ -1203,12 +1384,13 @@ fn show_impl(
                             .map(|l| l.chars().count())
                             .sum::<usize>();
                         state.pending_selection = Some(start..start);
-                        state.selection = None;
+                        state.clear_line_selection();
                         ui.ctx().request_repaint();
                     }
                 }
             }
 
+            let mut menu_select_all = false;
             if !folds.enabled { response.context_menu(|menu| {
                 let selection = state.selection.unwrap_or((0, 0));
                 let label = if selection.0 == selection.1 {
@@ -1217,24 +1399,18 @@ fn show_impl(
                     t.copy_lines
                 };
                 line_menu_style(menu, t.select_all, t.clear_content);
+                let copied = || if state.anchor.is_some() {
+                    text[line_bytes(text, selection.0..selection.1 + 1)].to_owned()
+                } else {
+                    line_content(text, selection.0).to_owned()
+                };
                 if line_menu_button(menu, label).clicked() {
-                    menu.ctx().copy_text(copy_lines(text, selection));
+                    menu.ctx().copy_text(copied());
                     menu.close_menu();
                 }
-                if !state.read_only && line_menu_button(menu, t.cut).clicked() {
-                    menu.ctx().copy_text(copy_lines(text, selection));
-                    let before = text.clone();
-                    let cursor = output.state.cursor.char_range().unwrap_or_default();
-                    let mut undoer = output.state.undoer();
-                    undoer.add_undo(&(cursor, before.clone()));
-                    let index = clear_lines(text, selection);
-                    let cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(index));
-                    output.state.cursor.set_char_range(Some(cursor));
-                    undoer.add_undo(&(cursor, text.clone()));
-                    output.state.set_undoer(undoer);
-                    output.state.clone().store(menu.ctx(), editor_id);
-                    changed |= *text != before;
-                    menu.close_menu();
+                let cut = !state.read_only && line_menu_button(menu, t.cut).clicked();
+                if cut {
+                    menu.ctx().copy_text(copied());
                 }
                 if !state.read_only && line_menu_button(menu, t.paste).clicked() {
                     // Ask the platform for the clipboard contents and deliver
@@ -1245,19 +1421,12 @@ fn show_impl(
                     menu.close_menu();
                 }
                 if line_menu_button(menu, t.select_all).clicked() {
-                    let mut edit = output.state.clone();
-                    let chars = text.chars().count();
-                    edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        egui::text::CCursor::new(chars),
-                    )));
-                    state.cursor = edit.cursor.char_range();
-                    edit.store(menu.ctx(), editor_id);
-                    state.selection = None;
+                    menu_select_all = true;
                     menu.close_menu();
                 }
                 menu.separator();
-                if !state.read_only && line_menu_button(menu, t.clear_content).clicked() {
+                let clear = !state.read_only && line_menu_button(menu, t.clear_content).clicked();
+                if cut || clear {
                     let before = text.clone();
                     let cursor = output.state.cursor.char_range().unwrap_or_default();
                     let mut undoer = output.state.undoer();
@@ -1268,6 +1437,8 @@ fn show_impl(
                     undoer.add_undo(&(cursor, text.clone()));
                     output.state.set_undoer(undoer);
                     output.state.clone().store(menu.ctx(), editor_id);
+                    state.cursor = Some(cursor);
+                    state.clear_line_selection();
                     changed |= *text != before;
                     menu.close_menu();
                 }
@@ -1294,7 +1465,7 @@ fn show_impl(
                         .as_ref()
                         .map(|range| text[range.clone()].to_owned())
                         .unwrap_or_else(|| {
-                            copy_lines(text, (state.cursor_line, state.cursor_line))
+                            line_content(text, state.cursor_line).to_owned()
                         });
                     menu.ctx().copy_text(copied);
                     menu.close_menu();
@@ -1311,7 +1482,7 @@ fn show_impl(
                         (index, copied)
                     } else {
                         let line = (state.cursor_line, state.cursor_line);
-                        (clear_lines(text, line), copy_lines(&before, line))
+                        (clear_lines(text, line), line_content(&before, line.0).to_owned())
                     };
                     menu.ctx().copy_text(copied);
                     let cursor = egui::text::CCursorRange::one(
@@ -1321,6 +1492,8 @@ fn show_impl(
                     undoer.add_undo(&(cursor, text.clone()));
                     output.state.set_undoer(undoer);
                     output.state.clone().store(menu.ctx(), editor_id);
+                    state.cursor = Some(cursor);
+                    state.clear_line_selection();
                     changed = true;
                     menu.close_menu();
                 }
@@ -1331,15 +1504,7 @@ fn show_impl(
                     menu.close_menu();
                 }
                 if line_menu_button(menu, t.select_all).clicked() {
-                    let mut edit = output.state.clone();
-                    let chars = text.chars().count();
-                    edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        egui::text::CCursor::new(chars),
-                    )));
-                    state.cursor = edit.cursor.char_range();
-                    edit.store(menu.ctx(), editor_id);
-                    state.selection = None;
+                    menu_select_all = true;
                     menu.close_menu();
                 }
                 menu.separator();
@@ -1364,7 +1529,7 @@ fn show_impl(
                     output.state.set_undoer(undoer);
                     output.state.clone().store(menu.ctx(), editor_id);
                     state.cursor = Some(after);
-                    state.selection = None;
+                    state.clear_line_selection();
                     menu.ctx().memory_mut(|memory| memory.request_focus(editor_id));
                     changed = true;
                     menu.close_menu();
@@ -1408,13 +1573,22 @@ fn show_impl(
                     )));
                     let cursor = edit.cursor.char_range();
                     edit.store(menu.ctx(), editor_id);
-                    state.selection = None;
+                    state.clear_line_selection();
                     state.cursor = cursor;
                     state.pending_selection = Some(next);
                     menu.ctx().request_repaint();
                     menu.close_menu();
                 }
             });
+            if menu_select_all {
+                keep_view = true;
+                state.clear_line_selection();
+                state.cursor = Some(char_selection(0..text.chars().count()));
+                state.cursor_line = line_count - 1;
+                output.state.cursor.set_char_range(state.cursor);
+                output.state.clone().store(ui.ctx(), editor_id);
+                output.response.request_focus();
+            }
             if let Some((line, row_index)) = depth_action {
                 state.folds.toggle_depth(line);
                 log::info!(target: "litetext::fold", "Toggle depth: tab_id={file_id}; line={}; collapsed={}", line + 1, state.folds.collapsed(line));
@@ -1446,10 +1620,12 @@ fn show_impl(
                 )));
             }
         });
-    let mut scroll_output = finish_fold_scroll(
+    crate::scroll_motion::finish(ui, &scroll_output);
+    let mut scroll_output = finish_scroll(
         ui.ctx(),
         scroll_output,
         depth_offset.or((fold_pointer || fold_selection).then_some(viewport_offset)),
+        keep_view.then_some(viewport_offset),
     );
     if state.minimap_enabled
         && let Some(galley) = minimap_galley
@@ -1556,8 +1732,6 @@ fn show_impl(
     let _ = scroll_output;
     state.selected_characters = if state.multi.active() {
         state.multi.selected_characters()
-    } else if let Some(selection) = state.selection {
-        copy_lines(text, selection).chars().count()
     } else {
         state
             .cursor
@@ -1577,15 +1751,51 @@ fn show_impl(
     changed
 }
 
-/// TextEdit may request an implicit cursor reveal even on the press frame of a
-/// gutter click. A display-only fold must cancel that target and its animation,
-/// not just restore the numeric offset while leaving a pending target alive.
-pub(crate) fn finish_fold_scroll<R>(
+/// Keep the row crossing the top of each viewport in place when adjusting
+/// leading. The 12 points above row zero are fixed padding, not part of a row.
+pub(crate) fn anchor_line_spacing(
+    ui: &egui::Ui,
+    file_id: u64,
+    state: &mut EditorState,
+    height: f32,
+) -> bool {
+    let id = ui.make_persistent_id(egui::Id::new(("draft_scroll", file_id)));
+    let key = id.with("line_spacing");
+    let mode = crate::typography::LineSpacing::current(ui.ctx());
+    let (previous, old_height) = ui.ctx().data_mut(|data| {
+        let entry = data.get_temp_mut_or(key, (mode, height));
+        std::mem::replace(entry, (mode, height))
+    });
+    if previous == mode || old_height == height || old_height <= 0. {
+        return false;
+    }
+    if let Some(mut scroll) = egui::scroll_area::State::load(ui.ctx(), id) {
+        let old = scroll.offset.y;
+        if old > 12. {
+            scroll.offset.y = 12. + (old - 12.) / old_height * height;
+            if state.fold_scroll_extent > 0. {
+                state.fold_scroll_extent += scroll.offset.y - old;
+            }
+            scroll.store(ui.ctx(), id);
+        }
+    }
+    true
+}
+
+pub(crate) fn pointer_press(response: &egui::Response) -> bool {
+    response.hovered() && response.ctx.input(|i| i.pointer.any_pressed())
+}
+
+/// The viewport used for painting precedes the current scroll animation step.
+/// Cancel a moving target as well as its offset. Keep the scrollbar's hover,
+/// visibility and drag state intact when selection didn't cause any movement.
+pub(crate) fn finish_scroll<R>(
     ctx: &egui::Context,
     mut output: egui::scroll_area::ScrollAreaOutput<R>,
-    offset: Option<egui::Vec2>,
+    fold_offset: Option<egui::Vec2>,
+    selection_offset: Option<egui::Vec2>,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
-    if let Some(offset) = offset {
+    if let Some(offset) = fold_offset.or(selection_offset.filter(|&p| p != output.state.offset)) {
         output.state = egui::scroll_area::State::default();
         output.state.offset = offset;
         output.state.store(ctx, output.id);
@@ -1671,6 +1881,8 @@ mod scroll_tail_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod selection;
 
     #[test]
     fn split_gutter_numbers_follow_the_top_aligned_source_line() {
@@ -2213,12 +2425,10 @@ mod tests {
     #[test]
     fn line_actions_preserve_unicode_empty_lines_and_line_breaks() {
         assert_eq!(line_ranges(""), vec![0..0]);
-        assert_eq!(
-            copy_lines("第一行\n第二行\n\nlast", (0, 2)),
-            "第一行\n第二行\n"
-        );
+        let source = "第一行\n第二行\n\nlast";
+        assert_eq!(&source[line_bytes(source, 0..3)], "第一行\n第二行\n\n");
         let mut text = "keep\r\n中文🙂\r\nthird\r\nlast".to_owned();
-        assert_eq!(copy_lines(&text, (1, 2)), "中文🙂\nthird");
+        assert_eq!(&text[line_bytes(&text, 1..3)], "中文🙂\r\nthird\r\n");
         assert_eq!(clear_lines(&mut text, (1, 2)), 6);
         assert_eq!(text, "keep\r\n\r\n\r\nlast");
         let mut text = "only".to_owned();
@@ -2550,7 +2760,7 @@ mod tests {
                 assert_eq!(copy.galley.job.sections[0].format.font_id.size, 13.0);
                 let result = harness.click_menu(output, t.copy_lines);
                 assert!(result.platform_output.commands.iter().any(|cmd|
-                    matches!(cmd, egui::OutputCommand::CopyText(text) if text == "alpha\nbeta")));
+                    matches!(cmd, egui::OutputCommand::CopyText(text) if text == "alpha\nbeta\n")));
             }
         }
     }
@@ -3003,7 +3213,7 @@ mod tests {
         let menu = harness.open_menu(1);
         let result = harness.click_menu(menu, "Copy Contents");
         assert!(result.platform_output.commands.iter().any(
-            |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == "beta\ngamma")
+            |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == "beta\ngamma\n")
         ));
         let menu = harness.open_menu(2);
         harness.click_menu(menu, "Clear Contents");

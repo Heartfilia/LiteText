@@ -23,6 +23,8 @@ struct Metadata<F> {
     saved_large_revision: Option<u64>,
     pending: Option<linkage::External>,
     retained: bool,
+    #[serde(default)]
+    unverified: bool,
     reload_error: Option<String>,
     view: DiskView,
     split: Option<(split::Direction, f32)>,
@@ -45,12 +47,17 @@ struct Metadata<F> {
 pub(super) struct Snapshot {
     meta: Metadata<serde_json::Value>,
     text: Option<String>,
-    baseline: Option<Vec<u8>>,
-    current: Option<Vec<u8>>,
+    baseline: Option<bytes::Bytes>,
+    current: Option<bytes::Bytes>,
 }
 
 impl Snapshot {
     pub(super) fn capture(ctx: &Context, file: &LoadedFile) -> io::Result<Self> {
+        if file.disk.unavailable.is_some() {
+            return Err(io::Error::other(
+                "文件暂不可用，请先重新加载 / Reload the unavailable file before moving it",
+            ));
+        }
         let state = &file.editor_state;
         let widget = egui::Id::new("draft_editor").with(file.editor_key());
         let undo = if state.large.active {
@@ -60,7 +67,9 @@ impl Snapshot {
         };
         // LoadedFile's existing preferences representation deliberately omits all
         // live buffers. Use that same metadata without cloning editor caches.
-        let current = (!file.bytes_dirty && file.bytes != file.saved_bytes).then_some(&file.bytes);
+        let current =
+            (!file.bytes_dirty && !file.shares_saved_bytes() && file.bytes != file.saved_bytes)
+                .then_some(&file.bytes);
         let meta = Metadata {
             file: serde_json::to_value(file)?,
             source: file.source_path.clone(),
@@ -69,6 +78,7 @@ impl Snapshot {
             saved_large_revision: file.saved_large_revision,
             pending: file.disk.pending.clone(),
             retained: file.disk.retained,
+            unverified: file.disk.unverified,
             reload_error: file.disk.reload_error.clone(),
             view: DiskView::capture(file),
             split: state.split.as_ref().map(|s| s.layout()),
@@ -80,7 +90,7 @@ impl Snapshot {
             undo,
             text_len: file.draft_text.as_ref().map(String::len),
             saved_len: file.saved_bytes.len(),
-            current_len: current.map(Vec::len),
+            current_len: current.map(bytes::Bytes::len),
             bytes_dirty: file.bytes_dirty,
             preview_error: file.hex_preview_error.clone(),
         };
@@ -146,12 +156,13 @@ pub(super) fn read(path: &Path) -> io::Result<Prepared> {
     file.saved_large_revision = meta.saved_large_revision;
     file.disk.pending = meta.pending;
     file.disk.retained = meta.retained;
+    file.disk.unverified = meta.unverified;
     file.disk.reload_error = meta.reload_error;
-    file.saved_bytes = payload(path, "baseline", meta.saved_len)?;
+    file.saved_bytes = payload(path, "baseline", meta.saved_len)?.into();
     file.bytes_dirty = meta.bytes_dirty;
     file.bytes = match meta.current_len {
-        Some(len) => payload(path, "bytes", len)?,
-        None if file.bytes_dirty => Vec::new(),
+        Some(len) => payload(path, "bytes", len)?.into(),
+        None if file.bytes_dirty => Default::default(),
         None => file.saved_bytes.clone(),
     };
     file.hex_preview_error = meta.preview_error;
@@ -174,7 +185,6 @@ pub(super) fn read(path: &Path) -> io::Result<Prepared> {
             large.restore_history(history);
         } else {
             file.character_count = text.chars().count();
-            file.lines = text.split('\n').map(str::to_owned).collect();
         }
         file.draft_text = Some(text);
     }

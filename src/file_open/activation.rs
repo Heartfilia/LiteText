@@ -33,9 +33,9 @@ pub(crate) fn route(root: &Path, paths: &mut Vec<PathBuf>) -> io::Result<fs::Fil
         .read(true)
         .write(true)
         .open(root.join("file-open.lock"))?;
-    FileExt::lock_exclusive(&guard)?;
+    crate::config::lock_for(&guard, Duration::from_secs(10))?;
     let windows = {
-        let _registry = new_window::registry_lock(root)?;
+        let _registry = new_window::registry_lock_for(root, Duration::from_secs(10))?;
         new_window::live_windows(root)?
     };
     if windows.is_empty() {

@@ -65,7 +65,7 @@ def smoke_updater(work, arch, helper, launcher, logs):
             lock.touch()
             plan = dict(target=str(original), staged=str(staged), managed=managed, version=new,
                         backup=str(stage / "previous"), lock=str(lock),
-                        **{key: str(root / key) for key in ["status", "runtime_lock"]},
+                        status=str(root / "startup-result"), runtime_lock=str(root / "runtime_lock"),
                         ack=str(root / "startup-ack"))
             (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
             env = os.environ.copy()
@@ -76,7 +76,7 @@ def smoke_updater(work, arch, helper, launcher, logs):
             try:
                 subprocess.run([original, "handoff", helper], cwd=root, env=env, check=True, timeout=25)
                 expected = old if fail else new
-                status = root / "status"
+                status = root / "startup-result"
                 receipt = root / ("reopened" if fail else "confirmed")
                 deadline = time.monotonic() + 55
                 while time.monotonic() < deadline:
@@ -88,6 +88,11 @@ def smoke_updater(work, arch, helper, launcher, logs):
                     raise RuntimeError(f"{name}: missing update result or restart: {detail}")
                 message = status.read_text(encoding="utf-8")
                 check(("rolled back" if fail else f"Updated to {new}") in message, f"{name}: {message}")
+                shared = scratch / "update-result.txt"
+                if fail:
+                    check(shared.read_text(encoding="utf-8") == message, "Missing rollback notice")
+                else:
+                    check(not shared.exists(), "Shared status must not expose the success receipt")
                 check_tag(root / "candidate", new)
                 check_tag(receipt, expected)
                 subprocess.run([entry, "--litetext-print-version", root / "version"], cwd=root, check=True, timeout=15)

@@ -2,6 +2,63 @@
 use crate::{Lang, LoadedFile, Palette};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
+
+/// Only a single-character delete at a collapsed caret joins lines. Explicit
+/// selections, paste and undo always address their exact source range.
+pub(crate) fn join_range(text: &str, mut bytes: Range<usize>) -> Range<usize> {
+    if bytes.len() == 1 {
+        if text[bytes.start..].starts_with("\r\n") {
+            bytes.end += 1;
+        } else if text[..bytes.end].ends_with("\r\n") {
+            bytes.start -= 1;
+        }
+    }
+    bytes
+}
+
+/// Let TextEdit resolve clicks, movement and event order before deciding
+/// whether the next single-character deletion touches a CRLF pair.
+pub(crate) struct Buffer<'a>(pub &'a mut String);
+
+impl Buffer<'_> {
+    fn delete_one(&mut self, index: usize) -> egui::text::CCursor {
+        let start = crate::text_tools::byte_at(self.0, index);
+        let mut cursor = egui::text::CCursor::new(index);
+        cursor.prefer_next_row = true;
+        if let Some(ch) = self.0[start..].chars().next() {
+            let range = join_range(self.0, start..start + ch.len_utf8());
+            cursor.index -= start - range.start;
+            self.0.replace_range(range, "");
+        }
+        cursor
+    }
+}
+
+impl egui::TextBuffer for Buffer<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+    fn as_str(&self) -> &str {
+        self.0
+    }
+    fn insert_text(&mut self, text: &str, index: usize) -> usize {
+        self.0.insert_text(text, index)
+    }
+    fn delete_char_range(&mut self, range: Range<usize>) {
+        self.0.delete_char_range(range);
+    }
+    fn delete_previous_char(&mut self, cursor: egui::text::CCursor) -> egui::text::CCursor {
+        if cursor.index == 0 {
+            cursor
+        } else {
+            self.delete_one(cursor.index - 1)
+        }
+    }
+    fn delete_next_char(&mut self, cursor: egui::text::CCursor) -> egui::text::CCursor {
+        self.delete_one(cursor.index)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum LineEnding {
@@ -66,68 +123,77 @@ impl LineEnding {
         }
     }
 
-    pub(crate) fn remap_enter(
+    pub(crate) fn remap_enter<'a>(
         self,
         ctx: &egui::Context,
         id: egui::Id,
         composing: &mut bool,
-        text: &str,
         cursor: Option<egui::text::CCursorRange>,
+        indentation: impl Fn(usize) -> &'a str,
     ) {
         if !ctx.memory(|m| m.has_focus(id)) {
             *composing = false;
             return;
         }
         ctx.input_mut(|i| {
-            // IME confirmation and its Enter can arrive in the same frame.
-            let ime_frame = i
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Ime(_)));
-            if ime_frame || *composing {
-                // IME commits its own text. Do not also insert a document line
-                // break from the physical key used to confirm the candidate.
-                i.events.retain(|event| {
-                    !matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Enter,
-                            pressed: true,
-                            ..
-                        }
-                    )
-                });
-            }
+            protect_composition(&mut i.events, composing);
             for event in &mut i.events {
-                match event {
-                    egui::Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_)) => {
-                        *composing = true
-                    }
-                    egui::Event::Ime(egui::ImeEvent::Disabled | egui::ImeEvent::Commit(_)) => {
-                        *composing = false
-                    }
-                    egui::Event::Key {
-                        key: egui::Key::Enter,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if modifiers.is_none() && !*composing && !ime_frame => {
-                        let cursor = cursor.unwrap_or_default();
-                        let indent = crate::indentation::inherited(
-                            text,
-                            cursor.primary.index.min(cursor.secondary.index),
-                        );
-                        // Paste is an editor insertion event, not a clipboard read.
-                        *event = egui::Event::Paste(format!(
-                            "{}{indent}",
-                            if self == Self::Crlf { "\r\n" } else { "\n" }
-                        ));
-                    }
-                    _ => {}
+                if let egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                    && modifiers.is_none()
+                {
+                    let cursor = cursor.unwrap_or_default();
+                    let indent = indentation(cursor.primary.index.min(cursor.secondary.index));
+                    *event = egui::Event::Paste(self.newline(indent));
                 }
             }
         });
     }
+
+    pub(crate) fn newline(self, indent: &str) -> String {
+        format!("{}{indent}", if self == Self::Crlf { "\r\n" } else { "\n" })
+    }
+}
+
+/// The IME can send Disabled before the physical confirmation key. Keep
+/// editing keys protected for the rest of that frame, including focus clicks.
+pub(crate) fn protect_composition(events: &mut Vec<egui::Event>, composing: &mut bool) {
+    use egui::{Event, ImeEvent, Key};
+    if !*composing && !events.iter().any(|e| matches!(e, Event::Ime(_))) {
+        return;
+    }
+    let mut marked = *composing;
+    events.retain(|event| {
+        match event {
+            Event::Ime(ImeEvent::Enabled | ImeEvent::Preedit(_)) => {
+                marked = true;
+                *composing = true;
+            }
+            Event::Ime(ImeEvent::Disabled | ImeEvent::Commit(_)) => *composing = false,
+            Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                ..
+            } => return false,
+            Event::Key {
+                key:
+                    Key::Backspace
+                    | Key::Delete
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight,
+                pressed: true,
+                ..
+            } if marked => return false,
+            _ => {}
+        }
+        true
+    });
 }
 
 pub(crate) fn convert(file: &mut LoadedFile, ctx: &egui::Context, ending: LineEnding) {

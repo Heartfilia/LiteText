@@ -196,12 +196,16 @@ fn switching_workspace_font_remeasures_all_families() {
         index: 0,
     };
     for selected in [false, true, false] {
-        let result = crate::fonts::apply(&ctx, selected.then_some(&choice));
-        assert_eq!(result == crate::fonts::Applied::Selected, selected);
+        let profile = if selected {
+            crate::fonts::Profile::with_prose(choice.clone())
+        } else {
+            crate::fonts::Profile::default()
+        };
+        profile.apply(&ctx);
         for scale in [1., 1.25, 1.5, 1.75, 2.] {
             let output = ctx.run(input(scale), |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    for family in ["brand", "bold", "cjktext", "workspace"] {
+                    for family in ["brand", "bold", "cjktext", "workspace", "reading-prose"] {
                         for size in [10., 13.5, 14., 20., 32.] {
                             let font = if family == "workspace" {
                                 FontId::monospace(size)
@@ -215,7 +219,7 @@ fn switching_workspace_font_remeasures_all_families() {
                     }
                 });
             });
-            for family in ["brand", "bold", "cjktext", "workspace"] {
+            for family in ["brand", "bold", "cjktext", "workspace", "reading-prose"] {
                 for size in [10., 13.5, 14., 20., 32.] {
                     painted(&output, &format!("H0中 {family} {size}pt"));
                 }
@@ -294,7 +298,7 @@ fn status_path_and_font_settings_use_the_same_alignment() {
         lang: crate::Lang::ZhCn,
         show_settings: true,
         font_page: true,
-        workspace_font: Some(crate::fonts::Choice {
+        font_roles: crate::fonts::Profile::with_prose(crate::fonts::Choice {
             family: "示例 H0中".into(),
             path: "test.ttf".into(),
             index: 0,

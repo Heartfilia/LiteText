@@ -16,6 +16,7 @@ use std::{
 };
 
 mod cleanup;
+mod startup;
 #[path = "update_handoff.rs"]
 mod handoff;
 #[cfg(any(windows, test))]
@@ -87,6 +88,13 @@ pub(crate) struct State {
     message: String,
     message_failed: bool,
     pending: Option<handoff::Pending>,
+    snapshot: Option<(PathBuf, crate::linkage::ReadStamp)>,
+    pub(crate) restored_snapshot: Option<(PathBuf, crate::linkage::ReadStamp)>,
+    startup_checked: bool,
+    pending_ack: Option<PathBuf>,
+    restore_failed: bool,
+    receipt: Option<startup::Receipt>,
+    restoring_signaled: bool,
     prepared: Option<Prepared>,
     restart: bool,
     // Held until the GUI process exits; the installer waits on this exact lock.
@@ -99,6 +107,31 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn begin_startup(&mut self) {
+        self.pending_ack = startup::ack_argument();
+    }
+
+    pub(crate) fn unconfirmed_candidate(&self) -> bool {
+        self.pending_ack.is_some()
+    }
+
+    pub(crate) fn restore_failed(&mut self) {
+        self.restore_failed = self.unconfirmed_candidate();
+    }
+
+    pub(crate) fn candidate_failed(&self) -> bool {
+        self.unconfirmed_candidate() && (self.restore_failed || self.startup_checked)
+    }
+
+    pub(crate) fn awaiting_receipt(&self) -> bool {
+        self.receipt.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn skip_status_file(&mut self) {
+        self.status_loaded = true;
+    }
+
     pub(crate) fn diagnostic_status(&self) -> &str {
         &self.message
     }
@@ -839,7 +872,7 @@ fn prepare(settings: &Settings, release: &Release, progress: impl Fn(String)) ->
         lock: lock_path,
         ack: root.path().join("startup-ack"),
         version: release.tag_name.clone(),
-        status: status_path().ok_or("Application storage unavailable")?,
+        status: root.path().join(startup::RESULT),
         runtime_lock: runtime_lock_path(),
         managed,
     };
@@ -858,6 +891,9 @@ fn launch(target: &Path, ack: Option<&Path>) -> Result<Option<std::process::Chil
         command.arg("--litetext-update-ack").arg(ack);
     }
     crate::new_window::append_arguments(&mut command);
+    if ack.is_some() {
+        command.arg(startup::LOCAL_RECEIPT);
+    }
     Ok(Some(
         command
             .stdin(Stdio::null())
@@ -877,31 +913,37 @@ fn move_path(source: &Path, destination: &Path) -> std::io::Result<()> {
         if !matches!(error.raw_os_error(), Some(17) | Some(18)) {
             return Err(error);
         }
-        let incoming = destination.with_file_name(".litetext-incoming");
-        let _ = remove_tree(&incoming);
-        copy_tree(source, &incoming)?;
-        if let Err(error) = fs::rename(&incoming, destination) {
-            let _ = remove_tree(&incoming);
-            return Err(error);
-        }
-        // Best effort: the swap already succeeded and the source may be a
-        // file Windows has not fully released yet.
-        let _ = remove_tree(source);
+        copy_across_volumes(source, destination)?;
     }
     Ok(())
 }
 
 #[cfg(any(not(windows), test))]
+fn copy_across_volumes(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let parent = destination.parent().ok_or_else(|| std::io::Error::other("Missing destination directory"))?;
+    let stage = tempfile::Builder::new().prefix(".litetext-incoming-").tempdir_in(parent)?;
+    let incoming = stage.path().join("payload");
+    copy_tree(source, &incoming)?;
+    // TempDir only cleans this transaction's private directory on failure.
+    fs::rename(&incoming, destination)?;
+    let _ = remove_tree(source);
+    Ok(())
+}
+
+#[cfg(any(not(windows), test))]
 fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
-    if fs::symlink_metadata(source)?.is_dir() {
+    let meta = fs::symlink_metadata(source)?;
+    if meta.is_dir() {
         fs::create_dir_all(destination)?;
         for entry in fs::read_dir(source)? {
             let entry = entry?;
             copy_tree(&entry.path(), &destination.join(entry.file_name()))?;
         }
         Ok(())
-    } else {
+    } else if meta.is_file() {
         fs::copy(source, destination).map(|_| ())
+    } else {
+        Err(std::io::Error::other("Unsupported update entry"))
     }
 }
 
@@ -957,19 +999,7 @@ fn install_windows(
     let mut child = None;
     let result = (|| -> Result<()> {
         child = launch(&candidate, Some(&plan.ack))?;
-        let deadline = Instant::now() + startup_timeout;
-        while Instant::now() < deadline {
-            if fs::read_to_string(&plan.ack).is_ok_and(|v| v == plan.version) {
-                return Ok(());
-            }
-            if let Some(process) = &mut child
-                && let Some(status) = process.try_wait()?
-            {
-                return Err(format!("New version exited before startup: {status}").into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Err("Startup acknowledgement timed out".into())
+        startup::wait(plan, &mut child, startup_timeout)
     })();
     let Err(error) = result else {
         // An acknowledged app may already have accepted user input. Never
@@ -996,7 +1026,7 @@ fn install_windows(
 }
 
 fn install(plan: &Plan) -> Result<()> {
-    install_with(plan, launch, Duration::from_secs(45))
+    install_with(plan, launch, startup::STARTUP_TIMEOUT)
 }
 fn install_with(
     plan: &Plan,
@@ -1067,14 +1097,8 @@ fn install_unix(
     // New GUI needs to acquire its shared runtime lock before acknowledging.
     drop(runtime_lock);
     let mut result = launch(&plan.target, Some(&plan.ack));
-    let deadline = Instant::now() + startup_timeout;
-    if result.is_ok() {
-        while Instant::now() < deadline {
-            if fs::read_to_string(&plan.ack).is_ok_and(|v| v == plan.version) {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+    if let Ok(child) = &mut result && startup::wait(plan, child, startup_timeout).is_ok() {
+        return Ok(());
     }
     if let Ok(Some(child)) = &mut result {
         // Stop the unacknowledged new process before restoring the old executable.
@@ -1125,7 +1149,7 @@ pub(crate) fn run_helper_if_requested() -> bool {
         install_log(&plan, &message);
         // The new process reads this receipt concurrently. An empty/partial
         // result must not suppress the real success notification and cleanup.
-        if let Err(error) = crate::recovery::atomic_write(&plan.status, message.as_bytes()) {
+        if let Err(error) = startup::write_result(&plan, &message, result.is_ok()) {
             install_log(&plan, &format!("unable to write result: {error}"));
         }
         result
@@ -1144,19 +1168,66 @@ fn status_path() -> Option<PathBuf> {
         .parent()
         .map(|p| p.join("update-result.txt"))
 }
-pub(crate) fn acknowledge_startup() {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
+impl LiteTextApp {
+    pub(crate) fn acknowledge_startup(&mut self) {
+        if self.updater.startup_checked {
+            return;
+        }
+        if self.restoring() {
+            if !self.updater.restoring_signaled {
+                self.updater.restoring_signaled = true;
+                if let Some(path) = &self.updater.pending_ack && startup::local_receipt() {
+                    startup::signal_restoring(path);
+                }
+            }
+            return;
+        }
+        if self.update_restore.is_some() || self.updater.candidate_failed() {
+            return;
+        }
+        self.updater.startup_checked = true;
+        if let Some(path) = self.updater.pending_ack.clone() {
+            match self.publish_startup_ack(&path) {
+                Ok(()) => self.updater.pending_ack = None,
+                Err(error) => {
+                    self.io_error = Some(format!("启动确认失败 / Startup acknowledgement failed: {error}"));
+                }
+            }
+        } else {
+            // A rollback is launched without an ack. Its first complete frame
+            // is the final consumer; no helper can still roll it back.
+            self.retire_update_snapshot();
+        }
     }
-    let args: Vec<_> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|a| a == "--litetext-update-ack")
-        && let Some(path) = args.get(2).map(PathBuf::from)
-        && path.file_name().is_some_and(|p| p == "startup-ack")
-        && let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path)
-    {
-        let _ = file.write_all(VERSION.as_bytes());
-        let _ = file.sync_all();
+
+    pub(crate) fn publish_startup_ack(&mut self, path: &Path) -> std::io::Result<()> {
+        if !startup::valid_ack(path) {
+            return Err(std::io::Error::other("Invalid startup acknowledgement path"));
+        }
+        let receipt = startup::Receipt::new(path, startup::local_receipt(), status_path());
+        startup::publish_once(path, VERSION)?;
+        // A late ack can race the helper's timeout. Only its success receipt
+        // proves it saw the ack and will no longer kill the candidate.
+        self.updater.receipt = Some(receipt);
+        self.updater.last_status_check = None;
+        self.updater.status_loaded = false;
+        Ok(())
+    }
+
+    pub(crate) fn retire_update_snapshot(&mut self) {
+        if let Some((path, stamp)) = self.updater.restored_snapshot.take()
+            && crate::linkage::ReadStamp::path(&path).ok() == Some(stamp)
+            && let Err(error) = fs::remove_file(path)
+        {
+            self.io_error = Some(format!("Unable to retire update snapshot: {error}"));
+        }
+    }
+
+    pub(crate) fn confirm_update_receipt(&mut self, message: &str) {
+        if self.updater.awaiting_receipt() && message == format!("更新完成 / Updated to {VERSION}") {
+            self.updater.receipt = None;
+            self.retire_update_snapshot();
+        }
     }
 }
 
@@ -1398,10 +1469,10 @@ impl LiteTextApp {
         }
     }
     fn read_update_result(&mut self) {
-        if let Some(path) = status_path()
-            && let Ok(message) = fs::read_to_string(&path)
-            && !message.is_empty()
-        {
+        if self.updater.unconfirmed_candidate() {
+            return;
+        }
+        if let Some((path, message)) = self.updater.read_receipt(status_path()) {
             let outcome = if message.starts_with("更新完成 / Updated to ") {
                 "installed"
             } else if message.ends_with("; rolled back") {
@@ -1413,22 +1484,32 @@ impl LiteTextApp {
                 .diagnostics
                 .record("installer / 安装助手", outcome, None);
             self.updater.message_failed = outcome != "installed";
-            if VERSION != "dev" && message == format!("更新完成 / Updated to {VERSION}") {
-                cleanup::after_success();
-            }
+            let waiting = self.updater.awaiting_receipt();
+            self.confirm_update_receipt(&message);
+            let cleanup = waiting && !self.updater.awaiting_receipt() && VERSION != "dev";
+            self.updater.receipt = None;
             self.updater.message = message;
             let _ = fs::remove_file(path);
+            if cleanup { cleanup::after_success(); }
             self.updater.status_loaded = true;
             self.updater.next_auto_check = Some(Instant::now() + RUNNING_CHECK_INTERVAL);
         }
     }
     pub(crate) fn finish_update_restart(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.saves_busy() || self.pending_save.is_some() || self.save_failure.is_some() {
+            return;
+        }
         if !self.updater.restart && self.updater.pending.is_none() {
             return;
         }
         self.updater.restart = false;
         if let Err(error) = self.advance_install(ctx, frame) {
             self.updater.pending = None;
+            if let Some((path, stamp)) = self.updater.snapshot.take()
+                && crate::linkage::ReadStamp::path(&path).ok() == Some(stamp)
+            {
+                let _ = fs::remove_file(path);
+            }
             if let Some(prepared) = &self.updater.prepared {
                 install_log(&prepared.plan, &format!("handoff cancelled: {error}"));
             }
@@ -1441,11 +1522,17 @@ impl LiteTextApp {
     }
 
     fn save_before_install(&mut self, frame: &mut eframe::Frame) -> Result<()> {
-        if !self.backup_or_report() {
+        if let Err(error) = self.backup_for_update() {
             self.updater
                 .diagnostics
                 .record("handoff / 安装交接", "workspace backup failed", None);
-            return Err("工作区备份失败 / Workspace backup failed".into());
+            return Err(format!("工作区备份失败 / Workspace backup failed: {error}").into());
+        }
+        if !self.restore_session_on_startup
+            && let Some(path) = self.update_snapshot_path()
+        {
+            let stamp = crate::linkage::ReadStamp::path(&path)?;
+            self.updater.snapshot = Some((path, stamp));
         }
         if let Err(error) = self.save_preferences(true) {
             self.updater
@@ -2989,6 +3076,30 @@ mod tests {
         fs::write(&plan.lock, "").unwrap();
         plan
     }
+    #[test]
+    fn cross_volume_staging_never_removes_a_preexisting_incoming_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let unrelated = root.join(".litetext-incoming");
+        fs::create_dir(&unrelated).unwrap();
+        let document = unrelated.join("keep");
+        fs::write(&document, "untouched").unwrap();
+        let source = root.join("bundle");
+        let destination = root.join("installed");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("bin"), "version").unwrap();
+        fs::write(&destination, "busy").unwrap();
+        assert!(copy_across_volumes(&source,&destination).is_err());
+        assert_eq!(fs::read(&document).unwrap(),b"untouched");
+        assert_eq!(fs::read(&destination).unwrap(),b"busy");
+        assert_eq!(fs::read_dir(root).unwrap().count(),3);
+        fs::remove_file(&destination).unwrap();
+        copy_across_volumes(&source,&destination).unwrap();
+        assert_eq!(fs::read(destination.join("bin")).unwrap(),b"version");
+        assert_eq!(fs::read(&document).unwrap(),b"untouched");
+        assert_eq!(fs::read_dir(root).unwrap().count(),2);
+    }
+
     #[test]
     fn transaction_waits_for_exit_and_keeps_backup_only_until_ack() {
         let temp = tempfile::tempdir().unwrap();
