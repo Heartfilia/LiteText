@@ -137,6 +137,48 @@ fn explorer_multi_select_routes_only_matches_and_respects_explicit_windows() {
 }
 
 #[test]
+fn active_window_accepts_new_file_associations_before_a_second_window_is_created() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_owned();
+    let existing = document(&root, "existing");
+    let incoming = document(&root, "incoming");
+    let runtime = Runtime::start(root.clone(), None).unwrap();
+    fs::write(directory(&runtime).join(ACTIVE), []).unwrap();
+    let mut app = LiteTextApp::default();
+    app.open_paths(vec![existing]);
+    let ctx = Context::default();
+    app.activation_frame_focused(&directory(&runtime), &ctx);
+    let launch_root = root.clone();
+    let launch_path = incoming.clone();
+    let launch = std::thread::spawn(move || {
+        let mut paths = vec![launch_path];
+        let runtime = start_for_paths(launch_root, None, &mut paths).unwrap();
+        (runtime, paths)
+    });
+    let dir = directory(&runtime);
+    wait_for(|| {
+        app.activation_frame_focused(&dir, &ctx);
+        app.poll_background_io(&ctx);
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().starts_with(crate::file_open::activation::PREFIX))
+            && launch.is_finished()
+    });
+    let (new_runtime, paths) = launch.join().unwrap();
+    assert!(new_runtime.is_none());
+    assert!(paths.is_empty());
+    wait_for(|| {
+        app.poll_background_io(&ctx);
+        app.activation_frame_focused(&dir, &ctx);
+        !app.opening_files()
+    });
+    assert_eq!(app.files.len(), 2);
+    assert_eq!(crate::linkage::resolved(&app.active().unwrap().path), crate::linkage::resolved(&incoming));
+    assert_eq!(app.active_id, Some(app.files.last().unwrap().id));
+}
+
+#[test]
 fn explorer_concurrent_cold_launch_and_pending_read_have_one_owner() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

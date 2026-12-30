@@ -1940,7 +1940,7 @@ impl LiteTextApp {
     }
 
     /// 打开文件（多选）：已存在的只激活，其余追加为新标签并激活。
-    fn open_paths(&mut self, paths: Vec<PathBuf>) {
+    pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>) {
         #[cfg(not(test))]
         {
             self.queue_open(paths);

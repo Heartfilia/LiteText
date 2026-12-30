@@ -42,17 +42,24 @@ pub(crate) fn route(root: &Path, paths: &mut Vec<PathBuf>) -> io::Result<fs::Fil
         return Ok(guard);
     }
 
-    let keys: Vec<_> = paths
-        .iter()
-        .map(|path| key(&linkage::resolved(path)))
-        .collect();
+    let resolved: Vec<_> = paths.iter().map(|path| linkage::resolved(path)).collect();
+    let keys: Vec<_> = resolved.iter().map(|path| key(path)).collect();
     let mut handled = vec![false; keys.len()];
     // A sleeping or busy window must not delay replies from other windows.
-    let mut pending: Vec<_> = windows
-        .into_iter()
+    let mut dirs: Vec<_> = windows
+        .iter()
         .map(|id| root.join("windows").join(id))
-        .filter(|dir| dir.join(new_window::ACTIVATION).is_file())
-        .filter_map(|dir| query(&dir, &keys).ok())
+        .collect::<Vec<_>>();
+    dirs.sort_by_key(|dir| !dir.join(new_window::ACTIVE).is_file());
+    let mut pending: Vec<_> = dirs
+        .into_iter()
+        .filter_map(|dir| {
+            let active = dir.join(new_window::ACTIVE).is_file();
+            dir.join(new_window::ACTIVATION)
+                .is_file()
+                .then_some((active, dir))
+        })
+        .filter_map(|(active, dir)| query(&dir, &keys, Some(&resolved), active).ok())
         .collect();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !pending.is_empty() && Instant::now() < deadline {
@@ -67,7 +74,7 @@ pub(crate) fn route(root: &Path, paths: &mut Vec<PathBuf>) -> io::Result<fs::Fil
                 .read_to_end(&mut bytes)
                 .is_ok()
                 && bytes.len() == keys.len()
-                && bytes.iter().all(|&b| b <= 1)
+                && bytes.iter().all(|&b| b <= 2)
             {
                 #[cfg(all(windows, not(test)))]
                 if bytes.contains(&1)
@@ -76,7 +83,7 @@ pub(crate) fn route(root: &Path, paths: &mut Vec<PathBuf>) -> io::Result<fs::Fil
                     foreground(dir);
                 }
                 for (flag, answer) in handled.iter_mut().zip(bytes) {
-                    *flag |= answer == 1;
+                    *flag |= answer != 0;
                 }
             }
             false
@@ -92,12 +99,21 @@ pub(crate) fn route(root: &Path, paths: &mut Vec<PathBuf>) -> io::Result<fs::Fil
     Ok(guard)
 }
 
-fn query(dir: &Path, keys: &[Key]) -> io::Result<(fs::File, tempfile::TempDir)> {
+fn query(
+    dir: &Path,
+    keys: &[Key],
+    paths: Option<&[PathBuf]>,
+    accept_new: bool,
+) -> io::Result<(fs::File, tempfile::TempDir)> {
     let offer = tempfile::Builder::new().prefix(PREFIX).tempdir_in(dir)?;
     let dir = offer.path();
     let lease = fs::File::create_new(dir.join("lease"))?;
     lease.try_lock_exclusive()?;
     fs::write(dir.join("keys"), keys.as_flattened())?;
+    if let Some(paths) = paths {
+        fs::write(dir.join("paths"), serde_json::to_vec(paths).map_err(io::Error::other)?)?;
+    }
+    if accept_new { fs::File::create_new(dir.join("accept-new"))?; }
     fs::File::create_new(dir.join("ready"))?;
     Ok((lease, offer))
 }
@@ -124,6 +140,8 @@ fn foreground(dir: &Path) {
 pub(crate) struct Request {
     dir: PathBuf,
     keys: Vec<Key>,
+    paths: Option<Vec<PathBuf>>,
+    accept_new: bool,
 }
 
 impl Request {
@@ -138,9 +156,27 @@ impl Request {
         if keys.is_empty() || !tail.is_empty() {
             return Err(io::Error::other("Invalid activation request"));
         }
+        let paths = match fs::symlink_metadata(dir.join("paths")) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX => {
+                let bytes = fs::read(dir.join("paths"))?;
+                let paths: Vec<PathBuf> = serde_json::from_slice(&bytes)
+                    .map_err(|_| io::Error::other("Invalid activation paths"))?;
+                if paths.len() != keys.len() || paths.iter().any(|path| !path.is_absolute()) {
+                    return Err(io::Error::other("Invalid activation paths"));
+                }
+                let valid = paths.iter().zip(keys).all(|(path, fingerprint)| key(path) == *fingerprint);
+                if !valid { return Err(io::Error::other("Activation path fingerprint mismatch")); }
+                Some(paths)
+            }
+            Ok(_) => return Err(io::Error::other("Invalid activation paths")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             dir: dir.to_owned(),
             keys: keys.to_owned(),
+            paths,
+            accept_new: fs::symlink_metadata(dir.join("accept-new")).is_ok_and(|meta| meta.is_file()),
         })
     }
 
@@ -189,7 +225,11 @@ impl State {
             let flags: Vec<_> = request
                 .keys
                 .iter()
-                .map(|k| u8::from(tabs.contains_key(k)))
+                .map(|k| {
+                    if tabs.contains_key(k) { 1 }
+                    else if request.accept_new { 2 }
+                    else { 0 }
+                })
                 .collect();
             // A queued explicit open can be acknowledged immediately, even
             // while a large session is restoring. Other tabs aren't known yet.
@@ -202,6 +242,18 @@ impl State {
                 self.reveal = Some(matched);
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            if request.accept_new && let Some(paths) = &request.paths {
+                let paths: Vec<_> = paths
+                    .iter()
+                    .zip(&flags)
+                    .filter_map(|(path, flag)| (*flag == 2).then_some(path.clone()))
+                    .collect();
+                if !paths.is_empty() {
+                    app.open_paths(paths);
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
             }
             false
         });

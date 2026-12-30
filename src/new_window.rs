@@ -7,6 +7,16 @@ pub(crate) mod outputs;
 static WINDOW: OnceLock<String> = OnceLock::new();
 static RUNTIME: OnceLock<std::sync::Mutex<Runtime>> = OnceLock::new();
 pub(crate) const ACTIVATION: &str = "file-activation-v1";
+pub(crate) const ACTIVE: &str = "active-window-v1";
+
+pub(crate) fn mark_active(active: bool) {
+    let Some(dir) = directory() else { return; };
+    if active {
+        let _ = std::fs::File::create(dir.join(ACTIVE));
+    } else {
+        let _ = std::fs::remove_file(dir.join(ACTIVE));
+    }
+}
 
 struct Runtime {
     root: PathBuf,

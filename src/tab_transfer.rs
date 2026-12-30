@@ -436,6 +436,7 @@ impl LiteTextApp {
             self.tab_transfer.inbox = Inbox::start(dir.clone(), false).ok();
             self.tab_transfer.directory = Some(dir);
         }
+        new_window::mark_active(ctx.input(|input| input.focused));
         // AppKit may not assign a window number until the first presentation.
         if let Some(dir) = &self.tab_transfer.directory
             && let Some(id) = native::id(frame)
