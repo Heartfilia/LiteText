@@ -229,7 +229,7 @@ impl Runtime {
         std::fs::write(directory.join(outputs::INDEX), b"loading")?;
         // Advertise before releasing the registry lock so a concurrent
         // Explorer launch can already queue a request during GUI startup.
-        #[cfg(any(windows, test))]
+        #[cfg(any(unix, windows, test))]
         let _ = std::fs::File::create_new(directory.join(ACTIVATION));
         let own_session = directory.join("recovery/session.json");
         let mut claim = None;
@@ -428,7 +428,7 @@ fn start_configured(
 ) -> std::io::Result<Option<Runtime>> {
     // Serialize ordinary file launches through registration. A second launch
     // can then reach the first window's inbox even while its GUI is starting.
-    #[cfg(any(windows, test))]
+    #[cfg(any(unix, windows, test))]
     let _launch = if requested.is_none() && !_paths.is_empty() {
         let guard = crate::file_open::activation::route(&root, _paths).ok();
         if _paths.is_empty() {

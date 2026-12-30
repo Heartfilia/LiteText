@@ -1,7 +1,7 @@
 //! OS requests only enter the normal open path; they never save recovered buffers.
 use std::path::PathBuf;
 
-#[cfg(any(windows, test))]
+#[cfg(any(unix, windows, test))]
 pub(crate) mod activation;
 
 pub(crate) fn argument_paths(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<PathBuf> {

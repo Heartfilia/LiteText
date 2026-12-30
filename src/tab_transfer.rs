@@ -27,7 +27,7 @@ pub(crate) struct State {
     deferred_release: Option<Event>,
     sending: Option<mpsc::Receiver<io::Result<Pending>>>,
     pending: Option<Pending>,
-    #[cfg(any(windows, test))]
+    #[cfg(any(unix, windows, test))]
     activation: crate::file_open::activation::State,
     #[cfg(test)]
     pub(crate) outside: Option<(u64, Pos2)>,
@@ -48,7 +48,7 @@ struct Incoming {
 
 enum Payload {
     Tab(io::Result<Box<packet::Prepared>>),
-    #[cfg(any(windows, test))]
+    #[cfg(any(unix, windows, test))]
     Activate(crate::file_open::activation::Request),
 }
 
@@ -144,10 +144,8 @@ fn scan_offers<'a>(dir: &'a Path, writing: &'a mut bool) -> impl Iterator<Item =
             let name = entry.file_name();
             let name = name.to_str()?;
             let tab = name.starts_with(OFFER);
-            #[cfg(any(windows, test))]
+            #[cfg(any(unix, windows, test))]
             let supported = tab || name.starts_with(crate::file_open::activation::PREFIX);
-            #[cfg(not(any(windows, test)))]
-            let supported = tab;
             if !supported || !entry.file_type().ok()?.is_dir() {
                 return None;
             }
@@ -164,7 +162,7 @@ fn scan_offers<'a>(dir: &'a Path, writing: &'a mut bool) -> impl Iterator<Item =
                 return None;
             }
             fs::rename(ready, path.join("claimed")).ok()?;
-            #[cfg(any(windows, test))]
+            #[cfg(any(unix, windows, test))]
             if !tab {
                 let request = crate::file_open::activation::Request::read(&path).ok()?;
                 return Some(Incoming {
@@ -459,7 +457,7 @@ impl LiteTextApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.finish_offer(ctx);
-        #[cfg(any(windows, test))]
+        #[cfg(any(unix, windows, test))]
         self.poll_file_activation(ctx);
     }
 
@@ -555,7 +553,7 @@ impl LiteTextApp {
             }
             let result = match payload {
                 Payload::Tab(tab) => tab.and_then(|tab| self.accept_tab(ctx, *tab)),
-                #[cfg(any(windows, test))]
+                #[cfg(any(unix, windows, test))]
                 Payload::Activate(request) => {
                     self.tab_transfer.activation.push(request);
                     continue;
@@ -572,7 +570,7 @@ impl LiteTextApp {
         }
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(unix, windows, test))]
     fn poll_file_activation(&mut self, ctx: &Context) {
         if self.tab_transfer.activation.is_empty() {
             return;
