@@ -129,7 +129,7 @@ fn explorer_multi_select_routes_only_matches_and_respects_explicit_windows() {
         launch.is_finished()
     });
     let (window, paths) = launch.join().unwrap();
-    assert!(window.is_some());
+    assert!(window.is_some(), "paths left for new window: {paths:?}");
     assert_eq!(paths, [expected]);
     assert_eq!(left.active_id, original);
     assert_eq!(right.reveal_tab, right.active_id);

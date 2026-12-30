@@ -221,13 +221,14 @@ impl State {
                 tabs.entry(key(path)).or_insert(None);
             }
         }
+        let focused = ctx.input(|input| input.focused);
         self.requests.retain(|request| {
             let flags: Vec<_> = request
                 .keys
                 .iter()
                 .map(|k| {
                     if tabs.contains_key(k) { 1 }
-                    else if request.accept_new { 2 }
+                    else if request.accept_new && focused { 2 }
                     else { 0 }
                 })
                 .collect();
