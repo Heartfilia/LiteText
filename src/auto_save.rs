@@ -44,6 +44,8 @@ impl crate::LiteTextApp {
                 || file.draft_text.is_none()
                 || !file.has_unsaved_changes()
                 || file.disk.pending.is_some()
+                || self.auto_save_blocked.contains(&file.id)
+                || self.auto_save_blocked.contains(&file.id)
             {
                 continue;
             }
@@ -66,7 +68,7 @@ impl crate::LiteTextApp {
             }
         }
         self.auto_save_state.retain(|id, _| seen.contains(id));
-        for (id, signature) in candidates {
+        for (id, _signature) in candidates {
             if self
                 .save_failure
                 .as_ref()
@@ -95,9 +97,29 @@ impl crate::LiteTextApp {
             if self.commit_save_with_intent(id, &target, None, true) {
                 self.auto_save_state.remove(&id);
             } else {
-                // Keep the idle clock so a transient failure is retried after
-                // another full interval instead of on every frame.
-                self.auto_save_state.insert(id, (signature, Instant::now()));
+                self.auto_save_state.remove(&id);
+                if self
+                    .save_failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.document_id() == id)
+                {
+                    self.scratch_flush(None, true);
+                    if self
+                        .files
+                        .iter()
+                        .find(|file| file.id == id)
+                        .is_some_and(|file| file.scratch_path.is_some())
+                    {
+                        self.auto_save_blocked.insert(id);
+                        self.save_failure = None;
+                        self.io_error = Some(if self.lang == crate::Lang::ZhCn {
+                            "原文件未修改；已保存到恢复副本，自动保存已暂停".into()
+                        } else {
+                            "Original file unchanged; saved to a recovery copy. Auto-save paused"
+                                .into()
+                        });
+                    }
+                }
             }
         }
         if pending_idle {

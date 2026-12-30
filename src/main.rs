@@ -703,6 +703,8 @@ struct LiteTextApp {
     json_view: json_view::State,
     #[serde(skip)]
     auto_save_state: std::collections::HashMap<u64, (u64, std::time::Instant)>,
+    #[serde(skip)]
+    auto_save_blocked: std::collections::HashSet<u64>,
     /// Optional visual feedback in source editors; legacy configurations stay off.
     #[serde(default)]
     typing_effects: bool,
@@ -940,6 +942,7 @@ impl Default for LiteTextApp {
             save_all: Default::default(),
             json_view: Default::default(),
             auto_save_state: Default::default(),
+            auto_save_blocked: Default::default(),
             typing_effects: false,
             typing_feel: Default::default(),
             scrolling: Default::default(),
@@ -1676,6 +1679,7 @@ impl LiteTextApp {
     }
 
     fn after_save(&mut self, id: u64, capture: Option<local_history::Capture>) {
+        self.auto_save_blocked.remove(&id);
         let Some(file) = self.files.iter().find(|file| file.id == id) else {
             return;
         };
