@@ -94,7 +94,9 @@ impl Encoding {
         let invalid = if errors || !legacy_round_trip(encoding, text, &bytes) {
             text.chars()
                 .filter(|c| {
-                    if c.is_ascii() { return false; }
+                    if c.is_ascii() {
+                        return false;
+                    }
                     let mut buffer = [0; 4];
                     let scalar = c.encode_utf8(&mut buffer);
                     let (encoded, _, errors) = encoding.encode(scalar);
@@ -231,7 +233,8 @@ impl Encoding {
 /// Some encoders deliberately accept aliases (e.g. Shift_JIS yen → 0x5c).
 /// A successful conversion must preserve the actual Unicode text as well.
 fn legacy_round_trip(encoding: &'static encoding_rs::Encoding, text: &str, bytes: &[u8]) -> bool {
-    encoding.decode_without_bom_handling_and_without_replacement(bytes)
+    encoding
+        .decode_without_bom_handling_and_without_replacement(bytes)
         .is_some_and(|decoded| decoded == text)
 }
 
@@ -263,6 +266,8 @@ struct Record {
     baseline_hash: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unverified: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_save_blocked: bool,
     #[serde(
         default,
         with = "base64_option",
@@ -313,8 +318,11 @@ impl Deferred {
     }
 
     pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> + Clone {
-        self.0.iter().flat_map(|r| r.mirror.iter().chain([&r.path]).chain(&r.source_path))
-            .filter(|p| !p.as_os_str().is_empty()).map(PathBuf::as_path)
+        self.0
+            .iter()
+            .flat_map(|r| r.mirror.iter().chain([&r.path]).chain(&r.source_path))
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::as_path)
     }
 }
 
@@ -505,6 +513,7 @@ impl Capture {
                     baseline: (inline && modified).then(|| file.saved_bytes.clone()),
                     baseline_hash: mirror_baseline(file),
                     unverified: file.disk.unverified,
+                    auto_save_blocked: file.disk.auto_save_blocked,
                     raw: preserve_binary_copy(file).then(|| file.bytes.clone()),
                     line_ending: file.line_ending,
                     markdown_mode: Some(file.markdown_mode),
@@ -642,6 +651,7 @@ impl Session {
                         baseline: (inline && f.is_modified()).then(|| f.saved_bytes.clone()),
                         baseline_hash: mirror_baseline(f),
                         unverified: f.disk.unverified,
+                        auto_save_blocked: f.disk.auto_save_blocked,
                         raw: preserve_binary_copy(f).then(|| f.bytes.clone()),
                         line_ending: f.line_ending,
                         markdown_mode: Some(f.markdown_mode),
@@ -680,10 +690,14 @@ impl Session {
             }
             let result = loop {
                 let result = crate::scratch::claim(path);
-                if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == fs2::lock_contended_error().raw_os_error())
-                    && record.text.is_none()
-                    && std::time::Instant::now() < *retry_until.get_or_insert_with(||
-                        std::time::Instant::now() + std::time::Duration::from_millis(200))
+                if result.as_ref().is_err_and(|e| {
+                    e.kind() == io::ErrorKind::WouldBlock
+                        || e.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                }) && record.text.is_none()
+                    && std::time::Instant::now()
+                        < *retry_until.get_or_insert_with(|| {
+                            std::time::Instant::now() + std::time::Duration::from_millis(200)
+                        })
                 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
@@ -722,7 +736,8 @@ impl Session {
                     true
                 }
                 Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
                 {
                     if record.text.is_some() || record.raw.is_some() {
                         record.mirror = None;
@@ -807,6 +822,7 @@ impl Session {
                     if file.disk.pending.is_some() {
                         file.disk.retained = true;
                     }
+                    file.disk.auto_save_blocked = record.auto_save_blocked;
                     return Some(file);
                 }
                 // Never present a blank tab or the unedited original as a
@@ -1315,7 +1331,15 @@ pub(crate) fn store_handoff(
     files: &[LoadedFile],
     active_id: Option<u64>,
 ) -> io::Result<()> {
-    store_buffers_inner(path, files, active_id, true, false, true, &Deferred::default())
+    store_buffers_inner(
+        path,
+        files,
+        active_id,
+        true,
+        false,
+        true,
+        &Deferred::default(),
+    )
 }
 
 #[cfg(test)]
@@ -1324,7 +1348,15 @@ pub(crate) fn archive_buffers(
     files: &[LoadedFile],
     active_id: Option<u64>,
 ) -> io::Result<()> {
-    store_buffers_inner(path, files, active_id, false, true, false, &Deferred::default())
+    store_buffers_inner(
+        path,
+        files,
+        active_id,
+        false,
+        true,
+        false,
+        &Deferred::default(),
+    )
 }
 
 fn store_buffers_inner(
@@ -1895,7 +1927,10 @@ mod tests {
         let file = app.active_mut().unwrap();
         assert!(file.is_modified());
         assert!(file.bytes.is_empty());
-        assert_eq!(file.line_count(), file.draft_text.as_ref().unwrap().split('\n').count());
+        assert_eq!(
+            file.line_count(),
+            file.draft_text.as_ref().unwrap().split('\n').count()
+        );
         assert!(file.bytes_dirty);
         let expected = file.draft_text.clone().unwrap();
         assert_eq!(file.character_count, expected.chars().count());
@@ -2652,6 +2687,7 @@ mod tests {
                 baseline: Some(baseline.clone().into()),
                 baseline_hash: None,
                 unverified: false,
+                auto_save_blocked: false,
                 raw: None,
                 line_ending: crate::line_endings::LineEnding::Lf,
                 markdown_mode: None,

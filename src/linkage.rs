@@ -33,6 +33,7 @@ pub(crate) struct DiskState {
     pub retained: bool,
     /// Hide this notification until explicitly revisited (never a modal loop).
     pub notice_dismissed: bool,
+    pub auto_save_blocked: bool,
     /// An automatic read failure is reported once, not automatically retried.
     pub reload_error: Option<String>,
 }

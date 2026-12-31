@@ -71,6 +71,7 @@ impl CommentStyle {
             // formats. Unknown custom languages retain plain-text convention.
             "text"
             | "Python"
+            | "Bash"
             | "Bourne Again Shell (bash)"
             | "Shell-Unix-Generic"
             | "commands-builtin-shell-bash"
@@ -269,7 +270,9 @@ pub(crate) fn commit_edits(
     edits: Vec<(Range<usize>, String)>,
     selected: Option<Range<usize>>,
 ) {
-    if file.editor_state.read_only {return;}
+    if file.editor_state.read_only {
+        return;
+    }
     if ctx.data(|data| {
         data.get_temp::<std::sync::Arc<std::sync::Mutex<Option<PendingBatch>>>>(egui::Id::new(
             "prepared_line_batch",
@@ -482,7 +485,8 @@ impl crate::LiteTextApp {
         match job.receiver.try_recv() {
             Ok(Some(prepared)) => {
                 if let Some(file) = self.files.iter_mut().find(|file| {
-                    file.id == job.id && !file.editor_state.read_only
+                    file.id == job.id
+                        && !file.editor_state.read_only
                         && (file.content_revision, file.editor_state.large.revision) == job.revision
                 }) {
                     apply_batch(file, ctx, job.edits, prepared);

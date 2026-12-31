@@ -17,8 +17,8 @@ mod legacy;
 mod migration;
 mod rewrite;
 mod worker;
-pub(crate) use rewrite::Pending as PendingRewrites;
 pub(crate) use legacy::{DraftIndex, Import, Imports};
+pub(crate) use rewrite::Pending as PendingRewrites;
 use std::{
     collections::HashMap,
     io,
@@ -83,14 +83,25 @@ impl State {
         !enabled && self.published.contains_key(path)
     }
 
-    fn defer(&mut self, id: u64, path: PathBuf) {
+    pub(crate) fn defer_mirror(&mut self, id: u64, path: PathBuf) {
         self.pending_retire.push(path);
+        self.written.remove(&id);
+    }
+
+    fn defer(&mut self, id: u64, path: PathBuf) {
+        self.defer_mirror(id, path);
+    }
+
+    pub(crate) fn mirror_is_current(&self, id: u64, path: &Path, revision: (u64, u64)) -> bool {
+        self.written.get(&id) == Some(&revision) && path.exists()
+    }
+    pub(crate) fn forget_written(&mut self, id: u64) {
         self.written.remove(&id);
     }
 
     pub(crate) fn retire_reloaded(&mut self, id: u64, path: &Path) {
         if self.published.contains_key(path) {
-            self.defer(id, path.to_path_buf());
+            self.defer_mirror(id, path.to_path_buf());
             return;
         }
         let key = crate::linkage::resolved(path);
@@ -100,6 +111,7 @@ impl State {
         self.leases.remove(&key);
         self.owned.remove(path);
         self.written.remove(&id);
+        remove_sidecar(path);
     }
 
     fn still_owned(&self, path: &Path) -> bool {
@@ -111,11 +123,15 @@ impl State {
     // Used for retirement, replacement and synchronous recovery barriers.
     // Keep the periodic ownership probe inexpensive.
     fn matches_proof(&self, path: &Path) -> bool {
-        let Some(proof) = self.owned.get(path) else { return false };
+        let Some(proof) = self.owned.get(path) else {
+            return false;
+        };
         if !self.still_owned(path) {
             return false;
         }
-        let Ok(mut file) = std::fs::File::open(path) else { return false };
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
         let mut hash = Sha256::new();
         crate::linkage::ReadStamp::file(&file).as_ref().ok() == Some(&proof.stamp)
             && io::copy(&mut file, &mut hash).is_ok()
@@ -192,7 +208,9 @@ pub(crate) fn claim(path: &Path) -> io::Result<std::fs::File> {
     let _namespace_gate = edit_claim_gate(parent).map_err(|err| {
         if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             io::Error::new(io::ErrorKind::WouldBlock, "Draft directory busy")
-        } else { err }
+        } else {
+            err
+        }
     })?;
     let name = path
         .file_name()
@@ -589,9 +607,21 @@ fn maintain_edits(root: &Path, referenced: &std::collections::HashSet<PathBuf>) 
 /// Callers hold the returned file until the sidecar is acquired or moved.
 pub(crate) fn edit_claim_gate(parent: &Path) -> io::Result<Option<std::fs::File>> {
     use fs2::FileExt;
-    let edits = parent.parent().filter(|p| p.file_name().is_some_and(|n| n == "edits"));
-    let gate_path = match edits { Some(edits) => edits.join(".namespace-cleanup.lock"), None if parent.file_name().is_some_and(|n|n=="edits") => parent.join(".namespace-cleanup.lock"), None => parent.join(".litetext-claims.lock") };
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+    let edits = parent
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "edits"));
+    let gate_path = match edits {
+        Some(edits) => edits.join(".namespace-cleanup.lock"),
+        None if parent.file_name().is_some_and(|n| n == "edits") => {
+            parent.join(".namespace-cleanup.lock")
+        }
+        None => parent.join(".litetext-claims.lock"),
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
         .open(gate_path)?;
     file.try_lock_exclusive()?;
     // A cleanup could have removed this directory before the gate was acquired.
@@ -603,50 +633,108 @@ pub(crate) fn edit_claim_gate(parent: &Path) -> io::Result<Option<std::fs::File>
 /// mirror content are retained; no recursive deletion is used.
 fn remove_empty_edit_dirs(root: &Path) {
     let edits = root.join("edits");
-    if !std::fs::symlink_metadata(&edits).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) { return; }
+    if !std::fs::symlink_metadata(&edits)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+    {
+        return;
+    }
     use fs2::FileExt;
-    let Ok(gate) = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(edits.join(".namespace-cleanup.lock")) else { return; };
-    if gate.try_lock_exclusive().is_err() { return; }
+    let Ok(gate) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(edits.join(".namespace-cleanup.lock"))
+    else {
+        return;
+    };
+    if gate.try_lock_exclusive().is_err() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(&edits) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let known_namespace = name.to_str().is_some_and(|name| name.starts_with("window-") || name.starts_with("process-"));
+        let known_namespace = name
+            .to_str()
+            .is_some_and(|name| name.starts_with("window-") || name.starts_with("process-"));
         if !known_namespace || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let directory = entry.path();
         // Resolve and check the exact deletion boundary before any removal.
-        let Ok(resolved) = std::fs::canonicalize(&directory) else { continue; };
-        let Ok(resolved_edits) = std::fs::canonicalize(&edits) else { continue; };
-        if resolved.parent() != Some(resolved_edits.as_path()) { continue; }
-        let Ok(children) = std::fs::read_dir(&resolved) else { continue; };
+        let Ok(resolved) = std::fs::canonicalize(&directory) else {
+            continue;
+        };
+        let Ok(resolved_edits) = std::fs::canonicalize(&edits) else {
+            continue;
+        };
+        if resolved.parent() != Some(resolved_edits.as_path()) {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(&resolved) else {
+            continue;
+        };
         let mut locks = Vec::new();
         let mut finder_metadata = Vec::new();
         let mut safe = true;
         for child in children {
-            let Ok(child) = child else { safe=false;break; };
+            let Ok(child) = child else {
+                safe = false;
+                break;
+            };
             let path = child.path();
-            if child.file_name()==".DS_Store" && child.file_type().is_ok_and(|kind|kind.is_file()) {
-                finder_metadata.push(path);continue;
+            if child.file_name() == ".DS_Store"
+                && child.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                finder_metadata.push(path);
+                continue;
             }
-            let known = child.file_name().to_str().is_some_and(|name| name.starts_with('.') && name.ends_with(".litetext-lock"));
-            if !known || !child.file_type().is_ok_and(|kind| kind.is_file())
-                || !child.metadata().is_ok_and(|meta| meta.len()==0) { safe=false;break; }
-            let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {safe=false;break;};
-            if file.try_lock_exclusive().is_err() {safe=false;break;}
-            locks.push((path,file));
+            let known = child
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.') && name.ends_with(".litetext-lock"));
+            if !known
+                || !child.file_type().is_ok_and(|kind| kind.is_file())
+                || !child.metadata().is_ok_and(|meta| meta.len() == 0)
+            {
+                safe = false;
+                break;
+            }
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            else {
+                safe = false;
+                break;
+            };
+            if file.try_lock_exclusive().is_err() {
+                safe = false;
+                break;
+            }
+            locks.push((path, file));
         }
-        if !safe {continue;}
+        if !safe {
+            continue;
+        }
         // Gate excludes new claims. All sidecar locks were acquired together;
         // release handles for Windows before unlinking, while retaining gate.
-        let paths: Vec<_> = locks.into_iter().map(|(path,file)| {drop(file);path}).chain(finder_metadata).collect();
+        let paths: Vec<_> = locks
+            .into_iter()
+            .map(|(path, file)| {
+                drop(file);
+                path
+            })
+            .chain(finder_metadata)
+            .collect();
         for path in paths {
-            if path.parent()==Some(resolved.as_path()) {let _=std::fs::remove_file(path);}
+            if path.parent() == Some(resolved.as_path()) {
+                let _ = std::fs::remove_file(path);
+            }
         }
-        let _=std::fs::remove_dir(&resolved);
+        let _ = std::fs::remove_dir(&resolved);
     }
 }
 
@@ -702,6 +790,16 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+fn remove_sidecar(path: &Path) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let mut sidecar = std::ffi::OsString::from(".");
+    sidecar.push(name);
+    sidecar.push(".litetext-lock");
+    let _ = std::fs::remove_file(path.with_file_name(sidecar));
+}
+
 impl LoadedFile {
     /// Untitled scratch documents have no user path and no detached source.
     pub(crate) fn is_untitled(&self) -> bool {
@@ -745,9 +843,11 @@ fn wants_markdown(file: &LoadedFile) -> bool {
 impl LiteTextApp {
     fn reserved_document_path(&self, path: &Path) -> bool {
         let target = crate::linkage::resolved(path);
-        self.scratch.deferred.reserve(&target) || self.files
-            .iter()
-            .any(|file| !file.path.as_os_str().is_empty() && file.path == target)
+        self.scratch.deferred.reserve(&target)
+            || self
+                .files
+                .iter()
+                .any(|file| !file.path.as_os_str().is_empty() && file.path == target)
             || self.pending_open_paths().any(|p| p == target)
     }
 
@@ -853,6 +953,9 @@ impl LiteTextApp {
         if file.path.as_os_str().is_empty() {
             return file.scratch_path.is_some();
         }
+        if file.disk.auto_save_blocked {
+            return false;
+        }
         let wanted = self.restore_session_on_startup
             && file.draft_text.is_some()
             && file.encoding != recovery::Encoding::Lossy
@@ -876,9 +979,12 @@ impl LiteTextApp {
     /// inline snapshot instead of blocking recovery.
     pub(crate) fn scratch_stale(&self) -> bool {
         let root = self.scratch_root();
-        self.files
-            .iter()
-            .any(|file| file.scratch_path.is_some() && root.as_deref().is_none_or(|root| self.scratch_needs_write(file, root)))
+        self.files.iter().any(|file| {
+            file.scratch_path.is_some()
+                && root
+                    .as_deref()
+                    .is_none_or(|root| self.scratch_needs_write(file, root))
+        })
     }
 
     /// Persist per-draft pin/language/Markdown state beside the drafts. This is
@@ -1335,7 +1441,8 @@ impl LiteTextApp {
             let hash = Sha256::digest(&bytes).into();
             let write = if previous.as_deref() == Some(path.as_path()) {
                 recovery::stage_output(&path, |w| w.write_all(&bytes)).and_then(|temp| {
-                    self.scratch.replace_mirror(&self.files[index], &path, temp, hash)
+                    self.scratch
+                        .replace_mirror(&self.files[index], &path, temp, hash)
                 })
             } else {
                 create_mirror(&path, &bytes).and_then(|()| {
@@ -1638,6 +1745,7 @@ impl LiteTextApp {
                 self.scratch.leases.remove(&key);
             }
             self.scratch.owned.remove(&path);
+            remove_sidecar(&path);
         }
     }
 
@@ -1672,6 +1780,9 @@ impl LiteTextApp {
             self.scratch.owned.remove(path);
         }
         self.scratch.written.remove(&file.id);
+        if let Some(path) = file.scratch_path.as_ref() {
+            remove_sidecar(path);
+        }
     }
 
     /// A successful Save As turns the draft into a real file; its mirror is no
@@ -1706,6 +1817,7 @@ impl LiteTextApp {
             self.scratch.leases.remove(&crate::linkage::resolved(&path));
             self.scratch.written.remove(&id);
             self.scratch.owned.remove(&path);
+            remove_sidecar(&path);
         }
     }
 
@@ -1753,44 +1865,63 @@ mod tests {
 
     #[test]
     fn lock_only_namespaces_are_removed_but_live_locks_and_mirrors_survive() {
-        let root=tempfile::tempdir().unwrap();
-        let stale=root.path().join("edits/window-stale");
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join("edits/window-stale");
         std::fs::create_dir_all(&stale).unwrap();
-        std::fs::write(stale.join(".old.txt.litetext-lock"),[]).unwrap();
-        let live=root.path().join("edits/window-live/mirror.txt");
-        let held=claim(&live).unwrap();
-        let unknown=root.path().join("edits/window-unknown");
+        std::fs::write(stale.join(".old.txt.litetext-lock"), []).unwrap();
+        let live = root.path().join("edits/window-live/mirror.txt");
+        let held = claim(&live).unwrap();
+        let unknown = root.path().join("edits/window-unknown");
         std::fs::create_dir_all(&unknown).unwrap();
-        std::fs::write(unknown.join(".foreign-lock"),[]).unwrap();
-        let data=root.path().join("edits/window-data");std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("mirror.txt"),"unsaved").unwrap();
+        std::fs::write(unknown.join(".foreign-lock"), []).unwrap();
+        let data = root.path().join("edits/window-data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("mirror.txt"), "unsaved").unwrap();
         remove_empty_edit_dirs(root.path());
-        assert!(!stale.exists());assert!(live.parent().unwrap().exists());assert!(unknown.exists());
-        assert_eq!(std::fs::read_to_string(data.join("mirror.txt")).unwrap(),"unsaved");
+        assert!(!stale.exists());
+        assert!(live.parent().unwrap().exists());
+        assert!(unknown.exists());
+        assert_eq!(
+            std::fs::read_to_string(data.join("mirror.txt")).unwrap(),
+            "unsaved"
+        );
         drop(held);
         remove_empty_edit_dirs(root.path());
         assert!(!live.parent().unwrap().exists());
         // A future claim recreates the namespace under the same gate.
-        let _again=claim(&live).unwrap();
+        let _again = claim(&live).unwrap();
         assert!(live.parent().unwrap().exists());
     }
 
     #[test]
-    fn finder_only_namespace_is_empty_but_real_content_is_retained(){
-        let root=tempfile::tempdir().unwrap();
-        let empty=root.path().join("edits/window-finder");let kept=root.path().join("edits/window-content");
-        for dir in [&empty,&kept]{std::fs::create_dir_all(dir).unwrap();std::fs::write(dir.join(".DS_Store"),"finder").unwrap();}
-        std::fs::write(kept.join("content.txt"),"unsaved").unwrap();
+    fn finder_only_namespace_is_empty_but_real_content_is_retained() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = root.path().join("edits/window-finder");
+        let kept = root.path().join("edits/window-content");
+        for dir in [&empty, &kept] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(".DS_Store"), "finder").unwrap();
+        }
+        std::fs::write(kept.join("content.txt"), "unsaved").unwrap();
         remove_empty_edit_dirs(root.path());
-        assert!(!empty.exists());assert!(kept.join(".DS_Store").exists());
-        assert_eq!(std::fs::read_to_string(kept.join("content.txt")).unwrap(),"unsaved");
+        assert!(!empty.exists());
+        assert!(kept.join(".DS_Store").exists());
+        assert_eq!(
+            std::fs::read_to_string(kept.join("content.txt")).unwrap(),
+            "unsaved"
+        );
     }
 
     #[test]
     fn startup_maintenance_removes_only_empty_known_edit_namespaces() {
         let temp = tempfile::tempdir().unwrap();
         let edits = temp.path().join("edits");
-        for name in ["window-empty", "process-123", "window-kept", "personal-folder"] {
+        for name in [
+            "window-empty",
+            "process-123",
+            "window-kept",
+            "personal-folder",
+        ] {
             std::fs::create_dir_all(edits.join(name)).unwrap();
         }
         std::fs::write(edits.join("window-kept/mirror.txt"), "unsaved").unwrap();
@@ -1799,7 +1930,10 @@ mod tests {
         assert!(!edits.join("window-empty").exists());
         assert!(!edits.join("process-123").exists());
         assert!(edits.join("personal-folder").is_dir());
-        assert_eq!(std::fs::read_to_string(edits.join("window-kept/mirror.txt")).unwrap(), "unsaved");
+        assert_eq!(
+            std::fs::read_to_string(edits.join("window-kept/mirror.txt")).unwrap(),
+            "unsaved"
+        );
         app.scratch_maintenance();
         assert!(edits.join("window-kept").is_dir());
     }
@@ -2073,7 +2207,10 @@ mod tests {
 
         let id = app.active_id.unwrap();
         app.close_tab(id);
-        assert!(mirror.exists(), "the previous snapshot still references this mirror");
+        assert!(
+            mirror.exists(),
+            "the previous snapshot still references this mirror"
+        );
         app.write_recovery().unwrap();
         assert!(!mirror.exists(), "committed close removes the mirror");
     }

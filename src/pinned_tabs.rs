@@ -207,7 +207,8 @@ impl LiteTextApp {
                             )
                             .on_hover_ui(|ui| self.tab_hover_ui(ui, id));
                         let painter = ui.painter_at(rect);
-                        let (face, fill) = crate::ui_motion::tab(ui, &response, active, pal, false, index as f32);
+                        let (face, fill) =
+                            crate::ui_motion::tab(ui, &response, active, pal, false, index as f32);
                         painter.rect_filled(
                             face,
                             egui::CornerRadius {
@@ -245,6 +246,7 @@ impl LiteTextApp {
                         };
                         let (title_rect, mut action) = self.split_icon(ui, id, rect, pal);
                         crate::paint_tab_label(&painter, rect, title_rect, &label, color);
+                        crate::paint_recovery_marker(&painter, rect, file.disk.auto_save_blocked);
                         if response.clicked() && !active && action.is_none() {
                             self.active_id = Some(id);
                             self.selection = None;

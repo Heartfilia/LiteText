@@ -44,7 +44,7 @@ impl crate::LiteTextApp {
                 || file.draft_text.is_none()
                 || !file.has_unsaved_changes()
                 || file.disk.pending.is_some()
-                || self.auto_save_blocked.contains(&file.id)
+                || file.disk.auto_save_blocked
                 || self.auto_save_blocked.contains(&file.id)
             {
                 continue;
@@ -104,20 +104,38 @@ impl crate::LiteTextApp {
                     .is_some_and(|failure| failure.document_id() == id)
                 {
                     self.scratch_flush(None, true);
-                    if self
+                    let revision = self
                         .files
                         .iter()
                         .find(|file| file.id == id)
-                        .is_some_and(|file| file.scratch_path.is_some())
-                    {
+                        .map(|file| (file.content_revision, file.editor_state.large.revision));
+                    let mirror_is_current = self
+                        .files
+                        .iter()
+                        .find(|file| file.id == id)
+                        .and_then(|file| file.scratch_path.as_ref())
+                        .is_some_and(|path| {
+                            revision.is_some_and(|revision| {
+                                self.scratch.mirror_is_current(id, path, revision)
+                            })
+                        });
+                    if !mirror_is_current {
+                        if let Some(file) = self.files.iter_mut().find(|file| file.id == id) {
+                            if let Some(path) = file.scratch_path.take() {
+                                self.scratch.defer_mirror(id, path);
+                            }
+                            file.mirror_proof = None;
+                        }
+                        self.scratch.forget_written(id);
+                    }
+                    if self.files.iter().any(|file| file.id == id) {
+                        if let Some(file) = self.files.iter_mut().find(|file| file.id == id) {
+                            file.disk.retained = true;
+                            file.disk.auto_save_blocked = true;
+                        }
                         self.auto_save_blocked.insert(id);
                         self.save_failure = None;
-                        self.io_error = Some(if self.lang == crate::Lang::ZhCn {
-                            "原文件未修改；已保存到恢复副本，自动保存已暂停".into()
-                        } else {
-                            "Original file unchanged; saved to a recovery copy. Auto-save paused"
-                                .into()
-                        });
+                        self.io_error = None;
                     }
                 }
             }

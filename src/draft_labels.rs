@@ -64,6 +64,16 @@ impl LiteTextApp {
         if let Some(path) = &file.scratch_path {
             ui.small(path.display().to_string());
         }
+        if file.disk.auto_save_blocked {
+            ui.separator();
+            ui.label(if self.lang == Lang::ZhCn {
+                if file.scratch_path.is_some() { "原文件无法覆盖保存；当前修改已保存为恢复副本，自动保存已暂停。" }
+                else { "原文件无法覆盖保存；当前修改已保留在会话恢复记录中，自动保存已暂停。" }
+            } else {
+                if file.scratch_path.is_some() { "The original file could not be replaced. Current changes are saved as a recovery copy; auto-save is paused." }
+                else { "The original file could not be replaced. Current changes are retained in session recovery; auto-save is paused." }
+            });
+        }
         if file.is_untitled() {
             let text = file.draft_text.as_deref().unwrap_or_default();
             ui.separator();

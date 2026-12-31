@@ -116,7 +116,9 @@ impl LiteTextApp {
                                 .unwrap();
                             if let Some(drag) = self.tab_drag.map(|drag| drag.id)
                                 && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
-                                && rect.expand2(egui::vec2(0.0, ui.spacing().item_spacing.y * 0.5)).contains(pos)
+                                && rect
+                                    .expand2(egui::vec2(0.0, ui.spacing().item_spacing.y * 0.5))
+                                    .contains(pos)
                                 && ui.clip_rect().contains(pos)
                                 && drag != id
                             {
@@ -155,11 +157,21 @@ impl LiteTextApp {
                         // rows or extend the scrollable content beyond it.
                         let blank = egui::Rect::from_min_max(
                             ui.cursor().min,
-                            egui::pos2(ui.max_rect().right(), ui.clip_rect().bottom().max(ui.cursor().top())),
-                        ).intersect(ui.clip_rect());
+                            egui::pos2(
+                                ui.max_rect().right(),
+                                ui.clip_rect().bottom().max(ui.cursor().top()),
+                            ),
+                        )
+                        .intersect(ui.clip_rect());
                         if blank.is_positive() {
-                            let response = ui.interact(blank,egui::Id::new("vertical_tabs_blank_new"),egui::Sense::click());
-                            ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("vertical_tabs_blank_new_rect"),blank));
+                            let response = ui.interact(
+                                blank,
+                                egui::Id::new("vertical_tabs_blank_new"),
+                                egui::Sense::click(),
+                            );
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(egui::Id::new("vertical_tabs_blank_new_rect"), blank)
+                            });
                             create = crate::tab_clicks::new_tab_double_click(&response, !blocked);
                         }
                     });
@@ -216,7 +228,14 @@ impl LiteTextApp {
         }
         let response = response.on_hover_ui(|ui| self.tab_hover_ui(ui, id));
         let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
-        let (face, fill) = crate::ui_motion::tab(ui, &response, active, pal, true, rect.top() - ui.max_rect().top());
+        let (face, fill) = crate::ui_motion::tab(
+            ui,
+            &response,
+            active,
+            pal,
+            true,
+            rect.top() - ui.max_rect().top(),
+        );
         painter.rect_filled(face, 5.0, fill);
         if dirty {
             painter.rect_filled(
@@ -256,9 +275,12 @@ impl LiteTextApp {
                 pal.text_faint
             },
         );
-        if !pinned && action.is_none()
+        crate::paint_recovery_marker(&painter, rect, file.disk.auto_save_blocked);
+        if !pinned
+            && action.is_none()
             && (button_close
-                || (self.tab_close_mode.allows_double() && crate::split::double_close(&response, id))
+                || (self.tab_close_mode.allows_double()
+                    && crate::split::double_close(&response, id))
                 || (self.tab_close_mode.allows_middle()
                     && response.clicked_by(egui::PointerButton::Middle)))
         {
