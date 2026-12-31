@@ -5,7 +5,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontFamily, FontId, RichText, Stroke};
 use i18n::{Lang, tr};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod advanced_search;
@@ -2515,6 +2515,27 @@ fn file_parent_folder(path: &std::path::Path) -> std::io::Result<PathBuf> {
     Ok(parent.to_path_buf())
 }
 
+/// Windows may use an extended-length prefix internally for long paths. Keep
+/// that form for filesystem operations, while showing the familiar spelling
+/// in the status bar and copied path.
+fn strip_windows_extended_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return rest.to_owned();
+    }
+    path.to_owned()
+}
+
+fn display_path(path: &Path) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = absolute.to_string_lossy();
+    strip_windows_extended_prefix(&text)
+}
+
 fn path_copy_label(ui: &mut egui::Ui, path: &str, pal: &Palette, hint: &str) -> egui::Response {
     let font = FontId::proportional(12.0);
     let galley = ui
@@ -4096,15 +4117,9 @@ impl LiteTextApp {
         };
         let indicator = self.recovery_indicator(file);
         let path = if !file.path.as_os_str().is_empty() {
-            std::path::absolute(&file.path)
-                .unwrap_or_else(|_| file.path.clone())
-                .to_string_lossy()
-                .into_owned()
+            display_path(&file.path)
         } else if let Some(scratch) = &file.scratch_path {
-            std::path::absolute(scratch)
-                .unwrap_or_else(|_| scratch.clone())
-                .to_string_lossy()
-                .into_owned()
+            display_path(scratch)
         } else {
             String::new()
         };
@@ -7631,10 +7646,7 @@ mod tests {
         } else {
             "/example/directory/document.txt"
         });
-        let displayed_path = std::path::absolute(&file.path)
-            .unwrap()
-            .display()
-            .to_string();
+        let displayed_path = display_path(&file.path);
         file.name = "document.txt".to_owned();
         file.draft_text = Some("中文hello".to_owned());
         file.sync_draft();
@@ -7726,6 +7738,22 @@ mod tests {
             }
         }
         assert_eq!(app.active().unwrap().character_count, 7);
+    }
+
+    #[test]
+    fn windows_extended_paths_are_normalized_for_display() {
+        assert_eq!(
+            strip_windows_extended_prefix(r"\\?\D:\code\phones\config\adb-ports.json"),
+            r"D:\code\phones\config\adb-ports.json"
+        );
+        assert_eq!(
+            strip_windows_extended_prefix(r"\\?\UNC\server\share\file.txt"),
+            r"\\server\share\file.txt"
+        );
+        assert_eq!(
+            strip_windows_extended_prefix(r"\\?\Volume{1234}\file.txt"),
+            r"\\?\Volume{1234}\file.txt"
+        );
     }
 
     #[test]
